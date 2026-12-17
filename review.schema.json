@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "properties": {
+    "sketch": {"type":"object","additionalProperties":false,"properties":{"before":{"type":"string"},"after":{"type":"string"},"from":{"type":"string","enum":["none","sequence","grid","focus","parallel"]},"to":{"type":"string","enum":["none","sequence","grid","focus","parallel"]},"unit":{"type":"string","enum":["book","step","item"]},"items":{"type":"array","items":{"type":"string"}}},"required":["before","after","from","to","unit","items"]},
+    "mark": {"type":"string"},
+    "angle": {"type":"string","enum":["none","oppose","reframe","drift","blind","choose","focus"]},
+    "decision": {
+      "type": "string",
+      "enum": [
+        "keep",
+        "improve",
+        "explore",
+        "challenge"
+      ]
+    },
+    "goal": {
+      "type": "string"
+    },
+    "why": {
+      "type": "string"
+    },
+    "change": {
+      "type": "string"
+    },
+    "draft": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "sketch",
+    "mark",
+    "angle",
+    "decision",
+    "goal",
+    "why",
+    "change",
+    "draft"
+  ],
+  "additionalProperties": false
+}

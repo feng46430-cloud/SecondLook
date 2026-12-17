@@ -1,0 +1,76 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "sketch",
+    "angle",
+    "kind",
+    "goal",
+    "current",
+    "finding",
+    "test",
+    "draft",
+    "origin",
+    "evidence",
+    "verdict",
+    "comparison",
+    "blindspot",
+    "counter"
+  ],
+  "properties": {
+    "sketch": {"type":"object","additionalProperties":false,"properties":{"before":{"type":"string"},"after":{"type":"string"},"from":{"type":"string","enum":["none","sequence","grid","focus","parallel"]},"to":{"type":"string","enum":["none","sequence","grid","focus","parallel"]},"unit":{"type":"string","enum":["book","step","item"]},"items":{"type":"array","items":{"type":"string"}}},"required":["before","after","from","to","unit","items"]},
+    "angle": {"type":"string","enum":["none","oppose","reframe","drift","blind","choose","focus"]},
+    "kind": {
+      "type": "string",
+      "enum": [
+        "drift",
+        "blindspot",
+        "alternative",
+        "idea",
+        "ontrack",
+        "clarify"
+      ]
+    },
+    "goal": {
+      "type": "string"
+    },
+    "current": {
+      "type": "string"
+    },
+    "finding": {
+      "type": "string"
+    },
+    "test": {
+      "type": "string"
+    },
+    "draft": {
+      "type": "string"
+    },
+    "origin": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "方向一致",
+        "各有取舍",
+        "当前回答更合适",
+        "独立版更合适",
+        "可以结合",
+        "无法直接对照"
+      ]
+    },
+    "comparison": {
+      "type": "string"
+    },
+    "blindspot": {
+      "type": "string"
+    },
+    "counter": {
+      "type": "string"
+    }
+  }
+}

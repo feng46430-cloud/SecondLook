@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Version>1.0.0-rc.1</Version>
+    <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <DefaultItemExcludes>$(DefaultItemExcludes);local\**</DefaultItemExcludes>
+    <Nullable>enable</Nullable>
+    <AssemblyName>SecondLook</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Interop.Automation"><HintPath>local\Interop.Automation.dll</HintPath></Reference>
+    <None Update="context.py;continuity.py;review.py;review.txt;review.schema.json;live_codex.py;live.txt;perspective.py;perspective.txt;perspective.schema.json;compare.txt;compare.schema.json;directions.json;discussion.txt;discussion.schema.json;experiment.txt;experiment.schema.json;agy-readonly-settings.json;doctor.py" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true"/>
+  </ItemGroup>
+  <Target Name="ImportAutomation" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('local\Interop.Automation.dll')">
+    <Exec Command="&quot;$(MSBuildProgramFiles32)\Microsoft SDKs\Windows\v10.0A\bin\NETFX 4.8 Tools\x64\TlbImp.exe&quot; &quot;$(SystemRoot)\System32\UIAutomationCore.dll&quot; /out:local\Interop.Automation.dll /namespace:NativeUI /silent"/>
+  </Target>
+</Project>

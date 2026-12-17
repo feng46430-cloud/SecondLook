@@ -1,0 +1,53 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "angle",
+    "kind",
+    "goal",
+    "current",
+    "finding",
+    "alternative",
+    "test",
+    "draft",
+    "origin",
+    "counter"
+  ],
+  "properties": {
+    "angle": {"type":"string","enum":["none","oppose","reframe","drift","blind","choose","focus"]},
+    "kind": {
+      "type": "string",
+      "enum": [
+        "blindspot",
+        "alternative",
+        "idea",
+        "ontrack",
+        "clarify"
+      ]
+    },
+    "goal": {
+      "type": "string"
+    },
+    "current": {
+      "type": "string"
+    },
+    "finding": {
+      "type": "string"
+    },
+    "alternative": {
+      "type": "string"
+    },
+    "test": {
+      "type": "string"
+    },
+    "draft": {
+      "type": "string"
+    },
+    "origin": {
+      "type": "string"
+    },
+    "counter": {
+      "type": "string"
+    }
+  }
+}

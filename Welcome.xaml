@@ -1,0 +1,38 @@
+<Window x:Class="SecondLook.Welcome" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:SecondLook"
+ Title="另想 · 开始使用" WindowStartupLocation="CenterScreen" Width="536" SizeToContent="Height"
+ Background="#FBFCFA" Foreground="{StaticResource Ink}" FontFamily="{StaticResource TideFont}" FontSize="15"
+ Language="zh-CN" TextOptions.TextFormattingMode="Ideal" UseLayoutRounding="True" ResizeMode="CanMinimize">
+ <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+  <StackPanel>
+   <Grid Height="103">
+    <local:TideScene x:Name="SeaView"/>
+    <StackPanel Margin="26,17,0,0">
+     <TextBlock Foreground="#CAF1E8" FontSize="14" Text="另想    /    SECONDLOOK"/>
+     <TextBlock Foreground="White" FontSize="23" FontWeight="Medium" Margin="0,6,0,0" Text="发送前，多一个角度"/>
+    </StackPanel>
+   </Grid>
+   <StackPanel Margin="25,18,25,22">
+    <TextBlock Style="{StaticResource TideText}" LineHeight="24" Text="打开 Codex 桌面对话，在输入框右侧点「另想一下」。它会先独立思考，有授权的回答时再做对照。只有你点采纳才会改写输入框，始终由你发送。"/>
+    <Border Background="#EAF3EF" Padding="14,12" CornerRadius="12" Margin="0,15">
+     <StackPanel>
+      <TextBlock Foreground="{StaticResource Sea}" FontWeight="Medium" Text="哪些内容会交给 AI？"/>
+      <TextBlock Margin="0,5,0,0" Style="{StaticResource TideText}" LineHeight="23" FontSize="14" Text="启用后在本机识别前台对话。仅手动时，主动请求才会把未发送草稿、偏好及所选前文交给该平台的云端模型，消耗你的额度。开启实时建议后，停笔也会自动提交。请勿输入秘密或凭据。"/>
+     </StackPanel>
+    </Border>
+    <TextBlock Name="Health" Style="{StaticResource TideText}" Foreground="{StaticResource Sub}" FontSize="14" LineHeight="22"/>
+    <WrapPanel Margin="0,12,0,0">
+     <CheckBox Name="History" Content="实时附 Codex 前文" Margin="0,0,7,5"/>
+     <CheckBox Name="Experimental" Content="启用 AGY（实验性）" Margin="0,0,0,5"/>
+    </WrapPanel>
+    <TextBlock Style="{StaticResource TideText}" Foreground="{StaticResource Sub}" FontSize="13" LineHeight="21" Margin="0,5,0,15" Text="AGY 可能另存记录。偏好和统计在本机加密保存。以后可从系统托盘调整、暂停或撤销授权。"/>
+    <Grid>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <Button Content="先退出" IsCancel="True" Background="Transparent" Padding="9,10"/>
+     <Button Grid.Column="2" Name="Manual" Content="仅手动" Click="Choose" Margin="0,0,9,0"/>
+     <Button Grid.Column="3" Name="Live" Content="开启实时建议" Click="Choose" Style="{StaticResource Strong}"/>
+    </Grid>
+   </StackPanel>
+  </StackPanel>
+ </ScrollViewer>
+</Window>

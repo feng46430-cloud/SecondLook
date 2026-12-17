@@ -1,0 +1,388 @@
+<Window xmlns:local="clr-namespace:SecondLook" x:Class="SecondLook.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="另想  ·  发送前" Width="504" SizeToContent="Height" MaxHeight="785" AllowsTransparency="True" TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Grayscale"
+ WindowStartupLocation="Manual" Topmost="True" ShowInTaskbar="False" WindowStyle="None" ShowActivated="False" ResizeMode="NoResize" Background="Transparent" Foreground="{StaticResource Ink}"
+ Language="zh-CN" FontFamily="{StaticResource TideFont}" FontSize="15" UseLayoutRounding="True" PreviewKeyDown="Keys">
+ <Grid>
+  <Grid.LayoutTransform><ScaleTransform x:Name="DockZoom"/></Grid.LayoutTransform>
+ <Border Name="Surface" Margin="11" Background="#FBFCFA" CornerRadius="19" BorderBrush="#D5E3DE" BorderThickness="1">
+  <Border.Effect><DropShadowEffect BlurRadius="18" Color="#0B3438" Opacity=".20" ShadowDepth="4"/></Border.Effect>
+  <Grid>
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <Grid>
+   <local:TideScene x:Name="Sky"/>
+   <StackPanel>
+   <Grid Margin="25,13,15,0" Height="34">
+    <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+     <TextBlock FontSize="18" Text="另想" FontWeight="Bold" Foreground="#F7FFFB" VerticalAlignment="Center"/>
+     <Border Name="BriefAccent" Width="5" Height="5" CornerRadius="3" Background="#9EDBCC" Margin="12,1,10,0" VerticalAlignment="Center"/>
+     <TextBlock x:Name="Hint" MaxWidth="127" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" FontSize="15" Foreground="#D1EDE7" Margin="0,0,0,0" VerticalAlignment="Center"/>
+    </StackPanel>
+    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Right" Orientation="Horizontal">
+     <Button x:Name="ParkButton" Click="Park" Content="收起" Style="{StaticResource SmallAction}" Background="#F4FFFCF8" Margin="0,0,5,0" Visibility="Collapsed" ToolTip="后台继续，回到同一输入框后可从右侧找回"/>
+     <Button x:Name="ChangeMode" Click="ChooseMode" Content="换思路 ▾" Style="{StaticResource SmallAction}" Background="#F4FFFCF8" Margin="0,0,5,0" Visibility="Collapsed" ToolTip="重新开始，替换此卡片，最多使用两次平台额度"/>
+     <Button x:Name="RethinkBack" Content="返回" Style="{StaticResource SmallAction}" Click="BackFromRethink" Visibility="Collapsed" Background="#F4FFFCF8"/>
+     <StackPanel x:Name="HeaderActions" Orientation="Horizontal">
+     <Button x:Name="RethinkButton" Style="{StaticResource SecondOpinionAction}" Background="#08665E" Margin="0,0,5,0" Click="RequestRethink"/>
+     <Button x:Name="HelpButton" Content="?" Click="Help" Padding="0" FontSize="15" Width="27" Height="27" Background="#C8FFFFFF" ToolTip="使用说明"/>
+     </StackPanel>
+     <Button x:Name="CloseButton" Content="×" Click="Dismiss" Padding="0" FontSize="18" Width="27" Height="27" Margin="6,0,0,0" Background="#62113135" Foreground="#F0FFFB" ToolTip="收起 · Esc" AutomationProperties.Name="收起另想"/>
+    </StackPanel>
+   </Grid>
+   <TextBlock x:Name="Headline" Style="{StaticResource TideHeadline}" Margin="25,7,126,34" Visibility="Collapsed" Text="{Binding ElementName=Why,Path=Text}"/>
+   <Border Name="Brief" Visibility="Collapsed" Margin="25,7,117,37"
+           Cursor="Hand" MouseLeftButtonUp="OpenBrief" Background="Transparent"
+           ToolTip="移入查看完整建议，继续输入即收起">
+    <StackPanel>
+     <TextBlock Name="BriefWhy" Margin="0,0,9,0" Style="{StaticResource TideHeadline}"/>
+     <TextBlock Name="BriefNext" HorizontalAlignment="Left" TextTrimming="CharacterEllipsis" MaxHeight="78" LineStackingStrategy="BlockLineHeight" Foreground="#E3F3EE" FontSize="16.5" LineHeight="26" Margin="0,9,0,0"/>
+    </StackPanel>
+   </Border>
+   <Border x:Name="Horizon" Height="39"/>
+   </StackPanel>
+  </Grid>
+  <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" x:Name="Scroll" Margin="23,18,15,0" HorizontalScrollBarVisibility="Disabled">
+   <StackPanel Margin="1,1,6,6">
+    <StackPanel x:Name="Intro">
+    <DockPanel>
+     <Button DockPanel.Dock="Right" Content="刷新" FontSize="14" ToolTip="重新读取原框与对话" Padding="12,6" Click="Refresh" x:Name="RefreshButton" Margin="8,0,0,0"/>
+     <Grid>
+      <ComboBox x:Name="Threads" AutomationProperties.Name="当前平台会话" Padding="9,7" DisplayMemberPath="Display" SelectionChanged="Choose" MaxDropDownHeight="340"/>
+      <TextBlock x:Name="SelectHint" Text="选择正在使用的对话" VerticalAlignment="Center" Foreground="{StaticResource Sub}" Margin="10,0,28,0" IsHitTestVisible="False"/>
+     </Grid>
+    </DockPanel>
+    <TextBlock x:Name="Model" Foreground="{StaticResource Sea}" Margin="1,8,0,14" Text="跟随所选对话最近记录的模型" FontSize="13.5"/>
+    <Border CornerRadius="13" Padding="14,12" Background="White" BorderBrush="#D1DDD7" BorderThickness="1">
+     <StackPanel>
+      <DockPanel>
+       <TextBlock DockPanel.Dock="Right" x:Name="Count" Foreground="{StaticResource Sub}" FontSize="13.5"/>
+       <TextBlock Text="手动复核设置" FontWeight="Bold" FontSize="16"/>
+      </DockPanel>
+      <WrapPanel Margin="0,12,0,0">
+       <CheckBox Content="手动附近期问答" ToolTip="适用于本页的手动复核和另想一下。实时建议的前文开关在托盘菜单。" Name="History" Click="ReadContext" VerticalAlignment="Center" Margin="0,3,6,3"/>
+       <CheckBox Content="实时建议" ToolTip="在已匹配的同平台对话中，停笔后自动使用平台额度，切换为手动则需点按" Name="Auto" Click="Arm" VerticalAlignment="Center" Margin="0,3,6,3"/>
+       <Button Content="本对话偏好" Click="TogglePref" Padding="8,6" FontSize="13.5" Name="PrefButton"/>
+      </WrapPanel>
+      <Expander x:Name="Peek" Visibility="Collapsed" Header="本次附带的内容" Margin="0,9,0,0">
+       <TextBox x:Name="Recent" MaxHeight="135" Margin="0,6" FontSize="13.5" IsReadOnly="True"/>
+      </Expander>
+      <StackPanel Name="Prefs" Visibility="Collapsed" Margin="0,8,0,0">
+       <TextBlock Text="只记在这条对话里，复核时会发给所选平台。留空保存可清除。" FontSize="13.5" Foreground="{StaticResource Sub}"/>
+       <Border Background="#EFF4F2" CornerRadius="7" Padding="6" Margin="0,6">
+        <TextBox x:Name="Preference" MaxLength="500" FontSize="13" MinHeight="40" MaxHeight="80" AutomationProperties.Name="对话偏好"/>
+       </Border>
+       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button Content="清空" Style="{StaticResource SmallAction}" Click="EmptyPref" ToolTip="保存后才清除本地偏好" Margin="0,0,6,0"/>
+        <Button Content="保存偏好" Style="{StaticResource Strong}" Click="SavePref" Padding="9,5"/>
+       </StackPanel>
+      </StackPanel>
+     </StackPanel>
+    </Border>
+    <DockPanel Margin="0,16,0,10">
+     <Button x:Name="Review" DockPanel.Dock="Right" MinWidth="120" Style="{StaticResource Strong}" Content="手动复核" Click="Start" IsEnabled="False"/>
+     <TextBlock VerticalAlignment="Center" Foreground="{StaticResource Sub}" Margin="0,0,10,0" FontSize="13.5" Text="仅同平台复核 · 使用平台额度"/>
+    </DockPanel>
+    <ProgressBar Name="Progress" Visibility="Collapsed" Height="3" IsIndeterminate="True" Margin="0,0,0,10"/>
+    </StackPanel>
+    <Border x:Name="Card" Background="#FBFCFA" Padding="1,1,1,12" Visibility="Collapsed">
+     <StackPanel>
+      <Grid Margin="2,0,2,15">
+       <Grid.ColumnDefinitions><ColumnDefinition Width="6"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+       <Border Name="Accent" Background="#C68145" Height="6" VerticalAlignment="Top" Margin="0,10,0,0" CornerRadius="3"/>
+       <StackPanel Grid.Column="1" Margin="12,0,0,0">
+        <TextBlock Name="Why" FontSize="18" FontWeight="Normal" LineHeight="28"/>
+        <TextBlock Name="Change" HorizontalAlignment="Left" FontSize="16" Foreground="#334F4D" LineHeight="26" Margin="0,1,0,0"/>
+       </StackPanel>
+      </Grid>
+      <Border HorizontalAlignment="Left" x:Name="Excerpt" Visibility="Collapsed" Background="#FFF0C9" CornerRadius="7" Margin="0,0,0,11" Padding="9,4"><TextBlock Name="Phrase" Foreground="#765027" FontSize="14"/></Border>
+      <local:SketchView x:Name="AdviceSketch"/>
+      <Border x:Name="Rewrite" BorderThickness="1" CornerRadius="14" Padding="15,10,15,13">
+       <Border.Style>
+        <Style TargetType="Border">
+         <Setter Property="Background" Value="#ECF6F1"/>
+         <Setter Property="BorderBrush" Value="#D0E6DC"/>
+         <Style.Triggers>
+          <Trigger Property="Tag" Value="explore">
+           <Setter Property="Background" Value="#F0F5FC"/>
+           <Setter Property="BorderBrush" Value="#D5E0F0"/>
+          </Trigger>
+          <Trigger Property="IsKeyboardFocusWithin" Value="True">
+           <Setter Property="BorderBrush" Value="#468B82"/>
+          </Trigger>
+         </Style.Triggers>
+        </Style>
+       </Border.Style>
+       <StackPanel>
+        <DockPanel Margin="0,0,0,8" Background="Transparent">
+         <Button x:Name="Compare" DockPanel.Dock="Right" Style="{StaticResource OnDemand}" Background="White" Click="ShowComparison" Content="对照原文"/>
+         <Button x:Name="UndoEdit" DockPanel.Dock="Right" Style="{StaticResource SmallAction}" Visibility="Collapsed" Content="还原建议" Click="UndoChanges" Margin="0,0,5,0"/>
+         <Path x:Name="Branch" Width="17" Height="18" Margin="0,0,6,0" Stroke="{StaticResource ExploreInk}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Visibility="Collapsed" Data="M4,16 V2 M1,5 L4,2 L7,5 M4,15 C4,8 14,13 14,3 M11,6 L14,3 L17,6"/>
+         <TextBlock x:Name="DraftLabel" Text="建议稿 · 可编辑" FontSize="13" FontWeight="Medium" VerticalAlignment="Center" Foreground="#17675D"/>
+        </DockPanel>
+        <TextBox x:Name="Proposed" TextChanged="Edited" MinHeight="32" MaxHeight="230" FontSize="17" TextBlock.LineHeight="28" AutomationProperties.Name="建议稿"/>
+        <ScrollViewer x:Name="FullPreview" MaxHeight="235" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="Collapsed" AutomationProperties.Name="整段预览">
+         <TextBlock Name="Merged" FontSize="16" LineHeight="26"/>
+        </ScrollViewer>
+        <StackPanel Name="Comparison" Visibility="Collapsed">
+         <TextBlock FontSize="13" Foreground="#914225" Text="原文 · 删去的部分" FontWeight="Medium"/>
+         <TextBlock Name="Before" FontSize="15" LineHeight="25" Margin="0,4,0,12"/>
+         <Separator Background="#C9DFD5" Margin="0,0,0,12"/>
+         <TextBlock FontSize="13" Foreground="#156051" Text="当前稿 · 新增的部分" FontWeight="Medium"/>
+         <TextBlock Name="After" FontSize="15" LineHeight="25" Margin="0,4,0,0"/>
+        </StackPanel>
+       <TextBlock Name="ExploreTip" Text="原话保留在前，补句另起一行。" FontSize="13" Foreground="#4B6882" Margin="0,8,0,0" Visibility="Collapsed"/>
+       </StackPanel>
+      </Border>
+      <DockPanel Margin="3,13,3,1">
+       <TextBlock Text="你的目标" Margin="0,0,12,0" FontWeight="Medium" Foreground="#516862" FontSize="13" LineHeight="21"/>
+       <TextBlock Name="Goal" Foreground="#516862" FontSize="13" LineHeight="21"/>
+      </DockPanel>
+     </StackPanel>
+    </Border>
+
+   </StackPanel>
+  </ScrollViewer>
+  <DockPanel Name="Receipt" Visibility="Collapsed" Grid.Row="2" Margin="22,16,22,18">
+   <Button Content="撤回补句" DockPanel.Dock="Right" Style="{StaticResource Strong}" Name="UndoAppend" Click="UndoAddition"/>
+   <TextBlock Name="ReceiptText" Text="已补进草稿，尚未发送" VerticalAlignment="Center" Foreground="{StaticResource Sea}"/>
+  </DockPanel>
+  <DockPanel Name="AdviceFooter" Background="Transparent" Grid.Row="2" Margin="24,5,24,19">
+   <Button x:Name="AppendNew" Content="采纳" MinWidth="88" DockPanel.Dock="Right" Style="{StaticResource Strong}" Padding="12,9" Margin="6,0,0,0" Click="Append" Visibility="Collapsed" ToolTip="只把建议补进草稿，保留原文，不发送"/>
+   <StackPanel Name="ClipTools" DockPanel.Dock="Right" Orientation="Horizontal">
+    <StackPanel.Style>
+     <Style TargetType="StackPanel">
+      <Style.Triggers>
+       <MultiDataTrigger>
+        <MultiDataTrigger.Conditions>
+         <Condition Binding="{Binding ElementName=AppendNew,Path=Visibility}" Value="Visible"/>
+         <Condition Binding="{Binding ElementName=Proposed,Path=IsKeyboardFocusWithin}" Value="False"/>
+         <Condition Binding="{Binding RelativeSource={RelativeSource Self},Path=Tag}" Value="{x:Null}"/>
+         <Condition Binding="{Binding ElementName=AdviceFooter,Path=IsMouseOver}" Value="False"/>
+         <Condition Binding="{Binding RelativeSource={RelativeSource Self},Path=IsKeyboardFocusWithin}" Value="False"/>
+        </MultiDataTrigger.Conditions>
+        <Setter Property="Opacity" Value="0"/>
+        <Setter Property="IsHitTestVisible" Value="False"/>
+       </MultiDataTrigger>
+      </Style.Triggers>
+     </Style>
+    </StackPanel.Style>
+   <Button Content="复制建议" x:Name="CopyNew" Style="{StaticResource SmallAction}" Click="Copy" Visibility="Collapsed" Margin="8,0,0,0"/>
+   <Button x:Name="CopyFull" Content="复制整段" Style="{StaticResource SmallAction}" Background="#E2EBF6" Foreground="{StaticResource ExploreInk}" Click="Copy" Visibility="Collapsed" Margin="8,0,0,0" ToolTip="复制原文和当前补句，不改动输入框"/>
+
+   </StackPanel>
+   <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="13" Foreground="{StaticResource Sub}" LineHeight="21" VerticalAlignment="Center" ToolTipService.InitialShowDelay="180"/>
+  </DockPanel>
+  <DockPanel Grid.Row="1" Name="Reading" Visibility="Collapsed">
+   <Border DockPanel.Dock="Top" Name="Pages" Visibility="Collapsed" Background="#E7EFEC" CornerRadius="12" Padding="3" Margin="23,15,23,0">
+    <UniformGrid Columns="4">
+     <RadioButton Style="{StaticResource PageTab}" Content="看方案" Name="PlanTab" Click="SelectPage" IsChecked="True"/>
+     <RadioButton Style="{StaticResource PageTab}" Content="追问" Name="AskTab" Click="SelectPage"/>
+     <RadioButton Style="{StaticResource PageTab}" Content="推演" Name="TryTab" Click="SelectPage"/>
+     <RadioButton Style="{StaticResource PageTab}" Content="偏好" Name="RateTab" Click="SelectPage"/>
+    </UniformGrid>
+   </Border>
+   <Grid>
+  <ScrollViewer Name="RethinkScroll" ScrollChanged="UpdateJump" Margin="23,13,15,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Visibility="Collapsed">
+   <StackPanel Margin="1,1,7,6">
+    <StackPanel x:Name="Thinking">
+     <TextBlock x:Name="FirstStep" Text="只看你的话，先独立想一版" FontSize="18" FontWeight="Medium" Margin="1,2,0,6"/>
+     <TextBlock Text="如果有你授权的 AI 回答，下一步会对照两版。最多使用两次平台额度。" FontSize="14" Foreground="{StaticResource Sub}" LineHeight="22" Margin="1,0,0,12"/>
+     <ProgressBar Height="3" IsIndeterminate="True" Foreground="{StaticResource Sea}"/>
+    </StackPanel>
+    <TextBlock Name="RethinkError" Visibility="Collapsed" FontSize="16" LineHeight="26" Foreground="#864727"/>
+    <StackPanel Name="PerspectiveCard" Visibility="Collapsed">
+     <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+
+      <TextBlock Name="TargetLabel" Text="你的目标" FontWeight="Medium" Foreground="{StaticResource Sea}" FontSize="14" LineHeight="24" Margin="0,0,12,7"/>
+      <TextBlock Name="TargetText" Grid.Column="1" Text="{Binding goal}" FontSize="17" LineHeight="26" FontWeight="Normal" Margin="0,0,0,7"/>
+     </Grid>
+     <Border Name="AlternativeCard" CornerRadius="14" Background="#EBF6F1" BorderThickness="1" BorderBrush="#CEE7DA" Padding="14,11,13,13" Margin="0,6,0,6">
+      <StackPanel>
+       <DockPanel Margin="0,0,0,5" Background="Transparent">
+   <Button Name="CopyAlternative" DockPanel.Dock="Right" Content="复制独立版" Style="{StaticResource OnDemand}" Click="CopyPerspective" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="只复制独立版，不代发"/>
+        <Button x:Name="ExpandDraft" DockPanel.Dock="Right" Content="展开全文" Padding="8,2" Style="{StaticResource SmallAction}" Background="White" Click="ExpandIndependent" Visibility="Collapsed"/>
+        <Path Data="M1,12 Q2,4 12,1 Q13,12 1,12 M1,12 L8,6" Stroke="{StaticResource Sea}" StrokeThickness="1.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+        <TextBlock Name="AlternativeTitle" Text="另想的独立版" FontSize="15" FontWeight="Normal" Foreground="{StaticResource Sea}" VerticalAlignment="Center"/>
+       </DockPanel>
+       <ScrollViewer Name="AlternativeScroll" ScrollChanged="IndependentScrolled" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <ScrollViewer.Style>
+         <Style TargetType="ScrollViewer"><Setter Property="MaxHeight" Value="190"/></Style>
+        </ScrollViewer.Style>
+        <TextBlock Name="AlternativeText" Text="{Binding alternative}" FontSize="17" LineHeight="29"/>
+       </ScrollViewer>
+      </StackPanel>
+     </Border>
+     <Border Name="CounterBand" Background="#F4F4EF" CornerRadius="12" Padding="14,10,14,12" Margin="0,2,0,7">
+      <StackPanel>
+       <TextBlock Text="独立版也可能错在哪" FontSize="14" FontWeight="Medium" Foreground="#6B5735" Margin="0,0,0,4"/>
+       <TextBlock Text="{Binding counter}" FontSize="16" LineHeight="26"/>
+      </StackPanel>
+     </Border>
+     <local:SketchView x:Name="CompareSketch"/>
+     <Border Name="CurrentCard" CornerRadius="14" Background="#EDF3FB" BorderThickness="1" BorderBrush="#D6E1F1" Padding="14,11,13,13" Margin="0,3,0,7">
+      <StackPanel>
+       <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+        <Path Data="M1,1 H13 V10 H7 L3,13 V10 H1 Z M4,5 H10 M4,7 H8" Stroke="{StaticResource ExploreInk}" StrokeLineJoin="Round" StrokeThickness="1.3" VerticalAlignment="Center" Margin="0,0,6,0"/>
+        <TextBlock Name="CurrentLabel" FontWeight="Normal" Foreground="{StaticResource ExploreInk}" FontSize="14"/>
+       </StackPanel>
+       <TextBlock Name="CurrentText" Text="{Binding current}" FontSize="16" LineHeight="25"/>
+      </StackPanel>
+     </Border>
+     <Border Name="SharedRisk" CornerRadius="12" Padding="14,10,14,12" Background="#FFF1DF" Margin="0,1,0,7">
+      <StackPanel>
+       <TextBlock Text="两边都可能漏掉的事" FontSize="14" FontWeight="Medium" Foreground="#92461F" Margin="0,0,0,4"/>
+       <TextBlock Text="{Binding blindspot}" FontSize="16" LineHeight="24"/>
+      </StackPanel>
+     </Border>
+     <Border Name="FindingBand" BorderBrush="#CB8244" BorderThickness="3,0,0,0" Padding="10,0,0,0" Margin="0,7,0,9">
+      <TextBlock Name="FindingText" Text="{Binding finding}" FontSize="16" LineHeight="25"/>
+     </Border>
+     <DockPanel Name="TestRow" Margin="0,7,0,6">
+      <TextBlock Text="怎么验证" FontWeight="Medium" FontSize="14" Foreground="{StaticResource Sea}" LineHeight="23" Margin="0,0,12,0"/>
+      <TextBlock Text="{Binding test}" LineHeight="23"/>
+     </DockPanel>
+     <Expander Name="Quotes" Header="查看对话原文" Foreground="{StaticResource Sub}" FontSize="14" Margin="0,6,0,5">
+      <Border Background="#F0F3F0" CornerRadius="10" Padding="12,7,12,10" Margin="0,7,0,0">
+       <StackPanel>
+        <StackPanel Name="UserQuote">
+         <TextBlock Text="你说过" Foreground="{StaticResource Sea}" FontWeight="Medium" Margin="0,4,0,2"/>
+         <TextBlock Text="{Binding origin}" LineHeight="22"/>
+        </StackPanel>
+        <StackPanel Name="ReplyQuote">
+         <TextBlock Text="AI 回复" FontWeight="Medium" Margin="0,4,0,2"/>
+         <TextBlock Text="{Binding evidence}" LineHeight="22"/>
+        </StackPanel>
+       </StackPanel>
+      </Border>
+     </Expander>
+     <Border Name="FollowUpCard" CornerRadius="12" Background="#F6F3EB" Padding="14,11,14,13" Margin="0,9,0,4">
+      <StackPanel>
+       <TextBlock Text="下一句可以这样问" FontWeight="Medium" FontSize="14" Foreground="#805326" Margin="0,0,0,4"/>
+       <TextBlock Name="FollowUpText" Text="{Binding draft}" FontSize="16" LineHeight="25"/>
+       <DockPanel Background="Transparent" Margin="0,9,0,0" LastChildFill="False">
+<Button x:Name="AppendNext" Content="采纳" MinWidth="83" DockPanel.Dock="Right" Style="{StaticResource Strong}" Padding="12,6" Margin="6,0,0,0" Click="Append" Visibility="Collapsed" ToolTip="只追加下一句，不发送"/>
+
+   <Button Name="CopyFollowUp" DockPanel.Dock="Right" Content="复制下一句" Style="{StaticResource OnDemand}" Background="Transparent" Foreground="{StaticResource ExploreInk}" Click="CopyPerspective" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="只复制给 AI 的下一句话，不代发"/>
+       </DockPanel>
+      </StackPanel>
+     </Border>
+    </StackPanel>
+   </StackPanel>
+  </ScrollViewer>
+  <ScrollViewer Name="Conversation" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="23,14,15,0">
+   <StackPanel Margin="1,0,7,7">
+    <Border Name="ChatIntro" Background="#F0F5F2" CornerRadius="12" Padding="14,12" Margin="0,0,0,7">
+     <StackPanel>
+      <TextBlock Text="沿着这次的结果继续问" FontSize="16" FontWeight="Medium"/>
+      <TextBlock Text="可以补个限制、让另想举反例，或拿实测结果追问。会附带本卡内最近三轮追问。" Margin="0,5,0,0" FontSize="14" LineHeight="22" Foreground="{StaticResource Sub}"/>
+     </StackPanel>
+    </Border>
+    <StackPanel Name="Messages"/>
+   </StackPanel>
+  </ScrollViewer>
+  <ScrollViewer Name="Sandbox" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="23,14,15,0">
+   <StackPanel Margin="1,0,7,8">
+    <TextBlock Text="让两种办法遇到同一件事" FontSize="17" FontWeight="Medium"/>
+    <TextBlock Text="根据本次内容生成情境，亲自选一步，看两种做法各会发生什么。推演结果仍需实际验证。" Name="TryIntro" Foreground="{StaticResource Sub}" FontSize="14" LineHeight="22" Margin="0,6,0,4"/>
+    <StackPanel Name="TryBody" Visibility="Collapsed">
+     <TextBlock Name="Scenario" Text="{Binding scene}" LineHeight="24" FontSize="16" Margin="0,8,0,4"/>
+     <TextBlock Text="{Binding criterion}" FontWeight="Medium" Foreground="{StaticResource Sea}" LineHeight="23" Margin="0,0,0,6"/>
+     <ItemsControl Name="Routes">
+      <ItemsControl.ItemTemplate>
+       <DataTemplate>
+        <Border Background="{Binding Surface}" CornerRadius="13" Margin="0,5" Padding="13,10,13,12">
+         <StackPanel>
+          <TextBlock Text="{Binding Heading}" FontWeight="Medium" FontSize="16" Foreground="{Binding Ink}" LineHeight="23"/>
+          <TextBlock Text="{Binding Route.start}" Margin="0,4,0,5" LineHeight="23"/>
+          <ItemsControl ItemsSource="{Binding Route.options}">
+           <ItemsControl.ItemTemplate>
+            <DataTemplate>
+             <Button Margin="0,3" Padding="11,8" Click="ChooseOutcome" Background="White" Tag="{Binding DataContext,RelativeSource={RelativeSource AncestorType=ItemsControl}}">
+              <TextBlock Text="{Binding label}" LineHeight="22"/>
+             </Button>
+            </DataTemplate>
+           </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <Border Visibility="{Binding Chosen}" BorderBrush="{Binding Ink}" BorderThickness="2,0,0,0" Margin="0,9,0,1" Padding="10,0,0,0">
+           <StackPanel>
+            <TextBlock Text="{Binding Action}" FontWeight="Medium" Foreground="{Binding Ink}" FontSize="14" LineHeight="22"/>
+            <TextBlock Text="{Binding Consequence}" LineHeight="24"/>
+           </StackPanel>
+          </Border>
+         </StackPanel>
+        </Border>
+       </DataTemplate>
+      </ItemsControl.ItemTemplate>
+     </ItemsControl>
+     <StackPanel Name="TryDecision" Visibility="Collapsed" Margin="0,8,0,5">
+      <TextBlock Text="这次你更倾向哪边？" FontSize="15" FontWeight="Medium" Margin="0,0,0,6"/>
+      <UniformGrid Columns="3">
+       <RadioButton Name="RouteA" Content="倾向 A" Style="{StaticResource PageTab}"/>
+       <RadioButton Name="RouteB" Content="倾向 B" Style="{StaticResource PageTab}"/>
+       <RadioButton Name="Unsure" Content="还没想好" Style="{StaticResource PageTab}" IsChecked="True"/>
+      </UniformGrid>
+     </StackPanel>
+    </StackPanel>
+   </StackPanel>
+  </ScrollViewer>
+  <ScrollViewer Name="LocalPrefs" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="23,14,15,0">
+   <StackPanel Margin="1,0,7,15">
+    <TextBlock Name="RatingTitle" FontSize="17" LineHeight="26" FontWeight="Medium"/>
+    <StackPanel Orientation="Horizontal" Margin="0,10,0,14">
+     <Button Content="有帮助" x:Name="Helpful" Click="Rate" Background="#D9EFE5" Foreground="{StaticResource Sea}"/>
+     <Button Content="不适合我" x:Name="Unhelpful" Click="Rate" Margin="8,0,0,0"/>
+    </StackPanel>
+    <Border CornerRadius="12" Padding="14,12" Background="#F0F5F2">
+     <StackPanel>
+      <TextBlock Text="本机记录" Foreground="{StaticResource Sea}" FontWeight="Medium" FontSize="14"/>
+      <TextBlock Name="LocalSummary" Margin="0,5,0,6" LineHeight="24"/>
+      <CheckBox Name="AutoLearn" Click="LearningClick" Content="参考本机近期的复制和验证结果" Margin="0,6,0,8"/>
+      <TextBlock Text="按平台和目录加密保存计数，不存正文。复制不等于采纳，忽略不算差评。自动计数每 30 天减半，关闭即清除。" FontSize="14" Foreground="{StaticResource Sub}" LineHeight="22"/>
+      <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+       <Button Content="清除计数" Name="ClearRatings" Click="ResetCounts" Style="{StaticResource SmallAction}" Foreground="{StaticResource DeletedInk}" Background="#FFF4E6"/>
+       <Button Content="取消" Name="KeepRatings" Click="ResetCounts" Visibility="Collapsed" Style="{StaticResource SmallAction}" Margin="6,0,0,0"/>
+      </StackPanel>
+     </StackPanel>
+    </Border>
+    <TextBlock Text="想留下具体要求？从托盘进入「高级复核与对话偏好」，可查看、编辑或清除。复核时该偏好会发给所属平台。" FontSize="14" LineHeight="22" Foreground="{StaticResource Sub}" Margin="1,13,0,0"/>
+    <TextBlock Name="RatingStatus" Foreground="{StaticResource Sea}" Margin="0,7,0,0"/>
+   </StackPanel>
+  </ScrollViewer>
+   </Grid>
+  </DockPanel>
+  <StackPanel Name="ToolsFooter" Grid.Row="2" Visibility="Collapsed" Margin="24,6,24,16">
+   <Border Name="Composer" Background="White" BorderThickness="1" BorderBrush="#BDD9CF" CornerRadius="11" Padding="9,6" Margin="0,0,0,8">
+    <Grid>
+     <TextBox Name="Question" TextChanged="QuestionChanged" AutomationProperties.Name="在另想卡片里追问" MaxLength="1000" MinHeight="35" MaxHeight="105" FontSize="15" TextBlock.LineHeight="23"/>
+     <TextBlock Name="QuestionHint" Text="写下你的追问…" Foreground="{StaticResource Sub}" IsHitTestVisible="False" Margin="3,3"/>
+    </Grid>
+   </Border>
+   <DockPanel>
+    <Button Name="SubmitAsk" DockPanel.Dock="Right" Content="追问另想" Style="{StaticResource Strong}" Click="AskMore" ToolTip="只发给当前平台的另想，每次使用一次额度 · Ctrl + Enter" Margin="8,0,0,0"/>
+    <Button Name="StartTry" DockPanel.Dock="Right" Content="开始推演" Style="{StaticResource Strong}" Click="RunExperiment" Margin="8,0,0,0"/>
+    <Button Name="DiscussTry" DockPanel.Dock="Right" Content="带去追问" Click="BringExperiment" Margin="8,0,0,0" ToolTip="预填追问，确认前不发送"/>
+    <Button Name="ResetTry" DockPanel.Dock="Right" Content="重选" Style="{StaticResource SmallAction}" Click="ResetExperiment" ToolTip="重置选择，不再消耗额度"/>
+    <Button Name="CancelExtra" DockPanel.Dock="Right" Content="停止等待" Click="StopExtra" Visibility="Collapsed" Margin="8,0,0,0"/>
+    <TextBlock Name="ToolStatus" FontSize="13" Foreground="{StaticResource Sub}" LineHeight="20" VerticalAlignment="Center"/>
+   </DockPanel>
+  </StackPanel>
+  <StackPanel Name="RethinkFooter" Grid.Row="2" Margin="24,6,24,16" Visibility="Collapsed">
+   <StackPanel x:Name="ComparingPanel" Margin="0,3,0,11" Visibility="Collapsed">
+    <ProgressBar Height="3" IsIndeterminate="True" Foreground="{StaticResource ExploreInk}"/>
+    <TextBlock Text="独立版已写好，正在对照当前 AI 的回答…" Foreground="{StaticResource ExploreInk}" FontSize="14" Margin="0,7,0,0"/>
+   </StackPanel>
+   <Border Name="Conclusion" Visibility="Collapsed" BorderThickness="0,1,0,0" BorderBrush="#D4E4DF" Padding="0,10,0,12">
+    <DockPanel>
+     <Button x:Name="JumpToAnswer" DockPanel.Dock="Right" Style="{StaticResource SmallAction}" Content="看对照" VerticalAlignment="Center" Click="JumpToResult" Margin="10,0,0,0"/>
+     <TextBlock x:Name="ComparisonText" FontWeight="Medium" FontSize="15" LineHeight="22" MaxHeight="66" TextTrimming="CharacterEllipsis" Foreground="#17483F" ToolTipService.InitialShowDelay="150"/>
+    </DockPanel>
+   </Border>
+   <DockPanel>
+   <Button Name="StopRethink" DockPanel.Dock="Right" Content="停止等待" Style="{StaticResource SmallAction}" Click="StopThinking" ToolTip="平台可能已计入本次用量。" Margin="8,0,0,0"/>
+   <Button Name="RetryRethink" DockPanel.Dock="Right" Content="重试" ToolTip="从独立思考重新开始，最多使用两次平台额度。" Style="{StaticResource SmallAction}" Click="RequestRethink" Margin="8,0,0,0" Visibility="Collapsed"/>
+   <TextBlock Name="RethinkStatus" FontSize="13" Foreground="{StaticResource Sub}" LineHeight="21" VerticalAlignment="Center"/>
+   </DockPanel>
+  </StackPanel>
+ </Grid></Border>
+ </Grid>
+</Window>

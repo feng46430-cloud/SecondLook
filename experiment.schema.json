@@ -1,0 +1,90 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "scene": {
+      "type": "string"
+    },
+    "criterion": {
+      "type": "string"
+    },
+    "a": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "outcome"
+            ]
+          }
+        }
+      },
+      "required": [
+        "title",
+        "start",
+        "options"
+      ]
+    },
+    "b": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "outcome"
+            ]
+          }
+        }
+      },
+      "required": [
+        "title",
+        "start",
+        "options"
+      ]
+    }
+  },
+  "required": [
+    "scene",
+    "criterion",
+    "a",
+    "b"
+  ]
+}

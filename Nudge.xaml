@@ -1,0 +1,56 @@
+<Window xmlns:local="clr-namespace:SecondLook" x:Class="SecondLook.Nudge" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ WindowStyle="None" AllowsTransparency="True" Background="Transparent" ShowActivated="False" Topmost="True" ResizeMode="NoResize" ShowInTaskbar="False"
+ Width="{StaticResource DockStatusWidth}" Height="70" Title="另想" TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Grayscale" Language="zh-CN" FontFamily="{StaticResource TideFont}" UseLayoutRounding="True">
+ <Grid Background="{x:Null}">
+  <Grid.LayoutTransform><ScaleTransform x:Name="DockZoom"/></Grid.LayoutTransform>
+ <Border x:Name="Pill" CornerRadius="28" Margin="7" HorizontalAlignment="Right" ClipToBounds="True" BorderThickness="1" Cursor="Hand" ToolTip="查看当前建议" MouseLeftButtonUp="Open">
+  <Border.Effect><DropShadowEffect BlurRadius="9" ShadowDepth="2" Opacity=".20" Color="#1E4947"/></Border.Effect>
+  <Border.Style><Style TargetType="Border">
+   <Setter Property="BorderBrush" Value="#BAFFFFFF"/>
+   <Setter Property="Background"><Setter.Value><LinearGradientBrush EndPoint="1,.3"><GradientStop Color="#F5FAF8" Offset="0"/><GradientStop Color="#DAEEE8" Offset="1"/></LinearGradientBrush></Setter.Value></Setter>
+   <Style.Triggers>
+    <Trigger Property="Tag" Value="ready">
+     <Setter Property="Background" Value="#FFDBEFE4"/><Setter Property="BorderBrush" Value="#FF79B5A4"/>
+    </Trigger>
+    <Trigger Property="Tag" Value="slow">
+     <Setter Property="Background" Value="#FFFFF2D8"/>
+    </Trigger>
+    <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#C0E9DD"/></Trigger></Style.Triggers>
+  </Style></Border.Style>
+  <Grid>
+   <local:TideScene x:Name="Sun" Orb="True" Width="54" Height="54" HorizontalAlignment="Right"/>
+   <DockPanel Name="DockContent" Margin="4,0,57,0">
+   <Border x:Name="ModeGroup" DockPanel.Dock="Right" VerticalAlignment="Center" Background="{StaticResource Sea}" CornerRadius="11">
+    <StackPanel Orientation="Horizontal">
+     <Button x:Name="RethinkNow" Background="Transparent" Padding="12,7" Style="{StaticResource SecondOpinionAction}" Focusable="False" Click="AskRethink" Cursor="Hand"/>
+    </StackPanel>
+   </Border>
+   <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
+
+   <TextBlock Name="Caption" Text="实时建议" Foreground="#124D48" FontWeight="Medium" FontSize="15" Margin="3,0,4,1" VerticalAlignment="Center"/>
+   <Ellipse Width="6" Height="6" Fill="#13957B" x:Name="Pulse" Margin="0,0,6,0" VerticalAlignment="Center">
+    <Ellipse.Style>
+     <Style TargetType="Ellipse">
+      <Style.Triggers>
+       <DataTrigger Binding="{Binding ElementName=Caption,Path=Text}" Value="正在看">
+        <DataTrigger.EnterActions><BeginStoryboard Name="breath"><Storyboard>
+         <DoubleAnimation Storyboard.TargetProperty="Opacity" From="1" To="0.2" Duration="0:0:0.7" RepeatBehavior="Forever" AutoReverse="True"/>
+        </Storyboard></BeginStoryboard></DataTrigger.EnterActions>
+        <DataTrigger.ExitActions><RemoveStoryboard BeginStoryboardName="breath"/></DataTrigger.ExitActions>
+       </DataTrigger>
+      </Style.Triggers>
+     </Style>
+    </Ellipse.Style>
+   </Ellipse>
+   <TextBlock Name="Elapsed" FontSize="13" Margin="1,0,7,0" VerticalAlignment="Center" Foreground="#43675F" Visibility="Collapsed"/>
+   <Button x:Name="StopLive" Width="25" Height="25" Padding="0" Margin="3,0,0,0" Visibility="Collapsed" Background="#D7EAE3" Focusable="False"
+           Click="StopLiveClick" ToolTip="停止等待本次复核，已发出的请求可能已计费。" AutomationProperties.Name="停止本次复核">
+    <Rectangle Width="9" Height="9" RadiusX="2" RadiusY="2" Fill="#2F6359"/>
+   </Button>
+   <Path x:Name="Arrow" Data="M 0,1 L 4,5 L 0,9" Stroke="#357569" StrokeThickness="1.5" VerticalAlignment="Center"/>
+   </StackPanel>
+  </DockPanel>
+  </Grid>
+ </Border>
+ </Grid>
+</Window>

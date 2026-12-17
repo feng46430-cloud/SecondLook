@@ -1,0 +1,175 @@
+<Application x:Class="SecondLook.App" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:sys="clr-namespace:System;assembly=mscorlib" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" ShutdownMode="OnExplicitShutdown">
+ <Application.Resources>
+  <!-- Dock distances in device-independent units. -->
+  <sys:Double x:Key="DockGap">12</sys:Double>
+  <sys:Double x:Key="DockInset">8</sys:Double>
+  <sys:Double x:Key="DockMinScale">0.72</sys:Double>
+  <sys:Double x:Key="DockStatusWidth">282</sys:Double>
+  <sys:Double x:Key="DockTimerWidth">334</sys:Double>
+  <FontFamily x:Key="TideFont">Noto Sans SC, Microsoft YaHei UI, Microsoft YaHei, DengXian, Segoe UI</FontFamily>
+  <Style x:Key="TideText" TargetType="TextBlock">
+   <Setter Property="FontFamily" Value="{StaticResource TideFont}"/>
+   <Setter Property="TextWrapping" Value="Wrap"/>
+  </Style>
+  <Style x:Key="TideHeadline" TargetType="TextBlock" BasedOn="{StaticResource TideText}">
+   <Setter Property="FontSize" Value="21"/>
+   <Setter Property="FontWeight" Value="Medium"/>
+   <Setter Property="Foreground" Value="#FFFDF5"/>
+   <Setter Property="LineHeight" Value="31"/>
+   <Setter Property="LineStackingStrategy" Value="BlockLineHeight"/>
+   <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+   <Setter Property="MaxHeight" Value="93"/>
+   <Setter Property="HorizontalAlignment" Value="Left"/>
+  </Style>
+  <SolidColorBrush x:Key="Ink" Color="#132F35"/>
+  <SolidColorBrush x:Key="Sub" Color="#465E60"/>
+  <SolidColorBrush x:Key="ExploreInk" Color="#2E5982"/>
+  <SolidColorBrush x:Key="ExploreAdded" Color="#D3E5FA"/>
+  <SolidColorBrush x:Key="UserBubble" Color="#EDF3FB"/>
+  <SolidColorBrush x:Key="ReplyBubble" Color="#E8F4EF"/>
+  <SolidColorBrush x:Key="Sea" Color="#086B62"/>
+  <Style TargetType="Button">
+   <Setter Property="FontFamily" Value="{StaticResource TideFont}"/>
+   <Setter Property="Background" Value="#E7EEEA"/><Setter Property="Foreground" Value="{StaticResource Ink}"/>
+   <Setter Property="Padding" Value="16,10"/><Setter Property="FontSize" Value="15"/><Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+    <Border x:Name="surface" Background="{TemplateBinding Background}" CornerRadius="11" Padding="{TemplateBinding Padding}" BorderThickness="1" BorderBrush="Transparent">
+     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="surface" Property="Opacity" Value=".82"/></Trigger>
+      <Trigger Property="IsPressed" Value="True"><Setter TargetName="surface" Property="Opacity" Value=".68"/></Trigger>
+      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="surface" Property="BorderBrush" Value="#DB864A"/></Trigger>
+      <Trigger Property="IsEnabled" Value="False"><Setter TargetName="surface" Property="Opacity" Value=".42"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Strong" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+    <Setter Property="Background" Value="{StaticResource Sea}"/><Setter Property="Foreground" Value="White"/>
+  </Style>
+  <Style x:Key="SecondOpinionAction" TargetType="Button" BasedOn="{StaticResource Strong}">
+   <Setter Property="Padding" Value="11,5"/>
+   <Setter Property="FontSize" Value="13.5"/>
+   <Setter Property="FontWeight" Value="Normal"/>
+   <Setter Property="Content" Value="另想一下"/>
+   <Setter Property="ToolTip" Value="只让当前平台先独立作答，有授权的 AI 回答再对照。最多使用两次平台额度，不代发。"/>
+  </Style>
+  <Style x:Key="SmallAction" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+   <Setter Property="Padding" Value="10,5"/>
+   <Setter Property="FontSize" Value="14"/>
+   <Setter Property="Foreground" Value="#14655E"/>
+   <Setter Property="Background" Value="#E5F1EC"/>
+  </Style>
+  <Style x:Key="OnDemand" TargetType="Button" BasedOn="{StaticResource SmallAction}">
+   <Setter Property="Padding" Value="8,3"/>
+   <Setter Property="Background" Value="Transparent"/>
+   <Style.Triggers>
+    <MultiDataTrigger>
+     <MultiDataTrigger.Conditions>
+      <Condition Binding="{Binding RelativeSource={RelativeSource AncestorType=Border},Path=IsMouseOver}" Value="False"/>
+      <Condition Binding="{Binding RelativeSource={RelativeSource AncestorType=Border},Path=IsKeyboardFocusWithin}" Value="False"/>
+     </MultiDataTrigger.Conditions>
+     <Setter Property="Opacity" Value="0"/>
+     <Setter Property="IsHitTestVisible" Value="False"/>
+    </MultiDataTrigger>
+   </Style.Triggers>
+  </Style>
+  <Style x:Key="PageTab" TargetType="RadioButton">
+    <Setter Property="Cursor" Value="Hand"/><Setter Property="FontSize" Value="14"/>
+    <Setter Property="Foreground" Value="{StaticResource Sub}"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+      <Border Name="bg" CornerRadius="9" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="5,7">
+       <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Border>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bg" Property="Background" Value="#DFEEE6"/></Trigger>
+       <Trigger Property="IsChecked" Value="True">
+        <Setter TargetName="bg" Property="Background" Value="#FFFFFF"/><Setter TargetName="bg" Property="BorderBrush" Value="#D2E6DD"/>
+        <Setter Property="Foreground" Value="{StaticResource Sea}"/><Setter Property="FontWeight" Value="Medium"/>
+       </Trigger>
+       <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bg" Property="BorderBrush" Value="#BD7331"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="ModeRow" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+    <Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="10,8"/>
+    <Style.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#DCEEE9"/></Trigger>
+     <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Background" Value="#DCEEE9"/></Trigger>
+    </Style.Triggers>
+  </Style>
+  <SolidColorBrush x:Key="Added" Color="#C1EBD5"/>
+  <SolidColorBrush x:Key="DeletedInk" Color="#833D25"/>
+  <SolidColorBrush x:Key="Removed" Color="#F9DDD1"/>
+  <Style TargetType="TextBox">
+    <Setter Property="FontFamily" Value="{StaticResource TideFont}"/>
+    <Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="TextWrapping" Value="Wrap"/>
+    <Setter Property="AcceptsReturn" Value="True"/><Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+    <Setter Property="FontSize" Value="16"/><Setter Property="TextBlock.LineHeight" Value="27"/>
+  </Style>
+  <Style TargetType="TextBlock" BasedOn="{StaticResource TideText}"/>
+  <DrawingBrush x:Key="Morning" Stretch="Fill">
+   <DrawingBrush.Drawing>
+    <DrawingGroup>
+     <GeometryDrawing Geometry="M0,0 H440 V92 H0Z">
+      <GeometryDrawing.Brush>
+       <LinearGradientBrush StartPoint="0,0.15" EndPoint="1,0.32">
+        <GradientStop Color="#F4F8F3" Offset="0"/><GradientStop Color="#E4F2EC" Offset=".45"/><GradientStop Color="#F9E5C2" Offset=".84"/><GradientStop Color="#FFEDD6" Offset="1"/>
+       </LinearGradientBrush>
+      </GeometryDrawing.Brush>
+     </GeometryDrawing>
+     <GeometryDrawing Brush="#55FFF7DA" Geometry="M 285,47 A34,34 0 1 1 353,47 A34,34 0 1 1 285,47Z"/>
+     <GeometryDrawing Geometry="M 297,47 A22,22 0 1 1 341,47 A22,22 0 1 1 297,47Z">
+      <GeometryDrawing.Brush><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Offset="0" Color="#FF9860"/><GradientStop Offset="1" Color="#FFCE79"/></LinearGradientBrush></GeometryDrawing.Brush>
+     </GeometryDrawing>
+     <GeometryDrawing Brush="#90FFFFFF" Geometry="M251,38 Q260,34 270,37 L302,38 L280,39Z M312,49 L353,47 L366,50 L325,50Z"/>
+     <GeometryDrawing Brush="#9FCAC1" Geometry="M88,92 Q146,87 204,68 C240,52 252,72 278,64 C304,58 333,63 366,50 Q414,32 440,42 L440,92Z"/>
+     <GeometryDrawing Brush="#6BA99F" Geometry="M147,92 C185,85 206,61 242,68 C263,72 282,78 327,70 L440,60 L440,92Z"/>
+     <GeometryDrawing Brush="#347D78" Geometry="M233,92 C280,77 309,79 344,65 C383,48 404,62 440,44 V92Z"/>
+     <GeometryDrawing Brush="#175452" Geometry="M290,92 C318,87 343,72 367,75 Q407,80 440,60 V92Z"/>
+     <GeometryDrawing Brush="#F4FFF5" Geometry="M234,92 C260,83 314,83 306,78 Q294,74 284,73 C308,77 338,79 284,85 L267,92Z"/>
+     <GeometryDrawing Brush="#24625E" Geometry="M230,32 Q235,30 239,34 Q242,27 250,27 Q242,30 240,37Z M257,23 Q260,21 264,24 Q267,20 271,21 Q266,22 264,26Z M258,43 Q261,42 264,45 Q267,41 271,42 L264,47Z"/>
+    </DrawingGroup>
+   </DrawingBrush.Drawing>
+  </DrawingBrush>
+  <Style TargetType="CheckBox">
+   <Setter Property="FontSize" Value="14"/><Setter Property="Foreground" Value="#405E5B"/><Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+    <Border Name="pill" CornerRadius="8" Padding="11,8" Background="#EDF2EE">
+     <StackPanel Orientation="Horizontal">
+      <Border Name="dot" BorderBrush="#8AA79D" BorderThickness="1" CornerRadius="6" Width="12" Height="12" Margin="0,0,5,0">
+       <Path Name="check" Stroke="Transparent" StrokeThickness="1.4" Data="M1.4,5 L4,7.4 L8.4,2.7"/>
+      </Border>
+      <ContentPresenter VerticalAlignment="Center"/>
+     </StackPanel>
+    </Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="pill" Property="Background" Value="#D9EDE5"/></Trigger>
+     <Trigger Property="IsChecked" Value="True"><Setter TargetName="pill" Property="Background" Value="#D2EDE2"/><Setter TargetName="dot" Property="Background" Value="#11786D"/><Setter TargetName="check" Property="Stroke" Value="White"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter TargetName="pill" Property="Opacity" Value=".5"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="ComboBox">
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+    <Grid>
+     <ToggleButton Focusable="False" Cursor="Hand" IsChecked="{Binding IsDropDownOpen,RelativeSource={RelativeSource TemplatedParent},Mode=TwoWay}">
+      <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+       <Border Name="bg" Background="#EFF4F1" CornerRadius="10" Height="42">
+        <Path Stroke="#325652" Data="M0,1 L5,6 L10,1" StrokeThickness="1.4" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,0"/>
+       </Border>
+       <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bg" Property="Background" Value="#E4EEEA"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></ToggleButton.Template>
+     </ToggleButton>
+     <TextBlock Text="{Binding SelectedItem.Display,RelativeSource={RelativeSource TemplatedParent}}" IsHitTestVisible="False" Margin="11,0,34,0" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" VerticalAlignment="Center"/>
+     <Popup Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" PopupAnimation="Fade">
+      <Border Background="White" Padding="6" CornerRadius="10" Width="{TemplateBinding ActualWidth}" MaxHeight="300" BorderThickness="1" BorderBrush="#CEE1D9">
+       <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
+      </Border>
+     </Popup>
+    </Grid>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+ </Application.Resources>
+</Application>
