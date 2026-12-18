@@ -1,5 +1,6 @@
 """Use a blank fork source for affinity. Only ephemeral children receive user data."""
 import asyncio
+import datetime
 from collections import OrderedDict
 import hashlib
 import itertools
@@ -15,17 +16,19 @@ import tomllib
 import context
 import review
 import continuity
+import pulse
 
 LIMIT = 3
 MARKER = 'SecondLook · 仅用于隔离临时复核。'
 POLICY = review.policy(True)+'\n'+continuity.AFTER+'\n'
 SCHEMA = json.loads(review.SCHEMA.read_text(encoding="utf8"))
-REVISION = dict(type="object", additionalProperties=False, required=["v","r","mark","sketch"],
+REVISION = dict(type="object", additionalProperties=False, required=["v","r","mark","sketch","method","when"],
                 properties=dict(v=dict(type="string"), r=dict(type="array",items=dict(type="string")),
+                    method=SCHEMA["properties"]["method"],when=SCHEMA["properties"]["when"],
                     mark=SCHEMA["properties"]["mark"],sketch=SCHEMA["properties"]["sketch"]))
 REVISION_RULES = """
 只在输入含 v 时，原样返回最新 v，r 是 ["keep"] 或完整的 [decision,goal,why,change,draft,angle] 字符串数组。
-最新 draft 是完整原文。每次输入更新后，重新判断用户的限制、否定和转向。旧建议不代表用户同意，不得沿用过期判断或省略字段。explore 的 draft 仍然只写补句。angle 按最新全文判定。mark 和 sketch 在 r 之外同级返回，以最新稿为准。
+最新 draft 是完整原文。每次输入更新后，重新判断用户的限制、否定和转向。旧建议不代表用户同意。仅在 basis 仍完全适用时，goal、why、change 中未变项可用空串沿用，其他项必须按新稿给出。explore 和 probe 的 draft 只写补句。angle 按最新全文判定。when、method、mark 和 sketch 在 r 之外同级返回，以最新稿为准。
 """
 OFF = ("hooks", "plugins", "apps", "shell_tool", "unified_exec", "multi_agent",
        "multi_agent_v2", "code_mode", "sleep_tool", "image_generation", "memories", "shell_snapshot")
@@ -33,6 +36,16 @@ OFF = ("hooks", "plugins", "apps", "shell_tool", "unified_exec", "multi_agent",
 
 # A proactive interruption needs two independently verifiable anchors.
 ANSWER = continuity.schema(SCHEMA)
+# A text-only follow-up to a deliberately skipped draft needs no composer
+# highlight, optional sketch or draft timing. Keep all evidence gates.
+_trial_props={k:v for k,v in ANSWER['properties'].items() if k not in ('sketch','mark','when')}
+TRIAL_ANSWER=dict(ANSWER,properties=_trial_props,required=list(_trial_props))
+
+
+def answer_schema(trail):
+    if trail.get('checkAnswer') and trail.get('previous')==continuity.TRIAL_NOTE:
+        return TRIAL_ANSWER
+    return ANSWER
 
 
 def answer_result(raw, prefix):
@@ -50,6 +63,21 @@ def answer_result(raw, prefix):
     return dict(result,origin=origin,evidence=evidence)
 
 
+def assess_answer(tracker,key,prefix,raw):
+    history=json.loads(prefix)['history']
+    advice=answer_result(raw,prefix)
+    if raw.get('decision')!='keep' and advice['decision']=='keep':
+        advice['routeReason']='unverified'
+    if raw.get('signal')=='opportunity':
+        latest=next((m['text'] for m in reversed(history) if m['role']=='user'),'')
+        seed=continuity.quote(raw.get('seed'),history[:-1])
+        if not seed or seed==advice.get('evidence'):
+            advice=dict(continuity.quiet(),routeReason='unverified')
+        elif review.method_fixed(latest):
+            advice=dict(continuity.quiet(),routeReason='locked')
+    return tracker.settle(key,history,raw,advice)
+
+
 def output(num, **data):
     print(json.dumps(dict(num=num, **data), ensure_ascii=False), flush=True)
 
@@ -62,7 +90,21 @@ def history_parts(prefix):
                          ensure_ascii=False,separators=(',',':'))
 
 
-def latest_answer(data, prefix=None):
+def completion_ms(row):
+    # A task_complete payload has whole seconds. Its own event timestamp
+    # gives the subsecond part. Fail closed without breaking normal review.
+    try:
+        stamp=datetime.datetime.fromisoformat(row['timestamp'].replace('Z','+00:00'))
+        if stamp.tzinfo is not None:
+            ms=round(stamp.timestamp()*1000)
+            if 0<=ms-row['payload']['completed_at']*1000<1000:
+                return ms
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def latest_answer(data, prefix=None, *, timing=None):
     """Inspect just the end of the foreground rollout. Never infer completion from silence."""
     uid=data['id']
     if data['provider']!='Codex' or not data.get('withContext'):
@@ -91,6 +133,7 @@ def latest_answer(data, prefix=None):
             if not 0<=time.time()-payload['completed_at']<1200 or not payload.get('turn_id'):
                 return None
             completed=payload
+            completion_event=row
             continue
         if row['type']=='event_msg' and payload.get('type') in ('agent_message','turn_diff'):
             continue
@@ -102,11 +145,13 @@ def latest_answer(data, prefix=None):
             return None
         if path.stat().st_mtime_ns!=stat.st_mtime_ns:
             return None
+        if timing is not None:
+            timing['completionMs']=completion_ms(completion_event)
         return hashlib.sha256((uid+'\n'+completed['turn_id']+'\n'+msg[1]).encode()).hexdigest()
     return None
 
 
-def revision_result(text,version,draft):
+def revision_result(text,version,draft,basis=None):
     packet=json.loads(text)
     if not isinstance(packet,dict) or packet.get('v')!=version:
         raise ValueError('未确认最新输入，已丢弃旧建议。')
@@ -118,7 +163,17 @@ def revision_result(text,version,draft):
         columns+=('angle',)
     if not isinstance(fields,list) or len(fields)!=len(columns):
         raise ValueError('本轮修订不完整，未显示初判。')
-    return review.checked(dict(zip(columns,fields), mark=packet.get('mark'),sketch=packet.get('sketch')),draft)
+    value=dict(zip(columns,fields), mark=packet.get('mark'),sketch=packet.get('sketch'),method=packet.get('method'),when=packet.get('when'))
+    reused=0
+    if basis and value['decision']!='keep':
+        for name in ('goal','why','change'):
+            if value[name]=='':
+                value[name]=basis[name]
+                reused+=1
+    result=review.checked(value,draft)
+    if reused and result['decision']!='keep':
+        result['reused']=reused
+    return result
 
 
 class Server:
@@ -128,7 +183,8 @@ class Server:
         self.bases = OrderedDict()
         self.forks = True
         self.prefixes = review.PrefixCache(LIMIT)
-        self.tracker = continuity.Tracker()
+        self.memo = review.DraftMemo()
+        self.tracker = continuity.Tracker(store_dir=continuity.default_store_dir())
         self.busy = {}
         self.commits = {}
         self.refills = set()
@@ -366,7 +422,34 @@ class Server:
         history=json.loads(prefix)['history'] if prefix else []
         if not prefix:
             self.tracker.clear(key)
-        trail=self.tracker.hints(key,history,data.get('learned'))
+        cached=self.memo.lookup(data,prefix)
+        partial=info.get('partial',True)
+        wait_for_final=(not cached and preview and self.tracker.trial.ready(key,history,data,partial)
+                        and continuity.may_wait(data['draft']))
+        if (cached or wait_for_final) and preview:
+            # The first clause may match an old draft. Only a committed full match is reusable.
+            kind,event=await asyncio.wait_for(events.get(),40)
+            latest=event['draft']
+            if kind!='commit' or not latest.startswith(data['draft']) or len(latest)>8000:
+                raise ValueError('前段已修改或过期。')
+            if latest!=data['draft'] or (cached and not self.memo.lookup(data,prefix)):
+                return await self.run(num,dict(data,draft=latest,preview=False))
+        if cached:
+            if review.validate(data)!=model or self.prefixes.get('Codex',*key)[0]!=prefix:
+                raise ValueError('原对话已更新，未复用旧建议。')
+            self.tracker.watch(key,history,data,cached)
+            output(num,**cached,metrics=dict(total=ms(),turns=0,mode='原稿和前文未变',**info))
+            return
+        if self.tracker.trial.ready(key,history,data,partial) and continuity.discussion(data['draft']):
+            if review.validate(data)!=model or self.prefixes.get('Codex',*key)[0]!=prefix:
+                raise ValueError('原对话已更新，已取消本次减量。')
+            deferred=self.tracker.try_defer(key,history,data,partial)
+            if deferred:
+                output(num,**deferred,metrics=dict(total=ms(),turns=0,mode='本轮只做答后核查',**info))
+                return
+        if wait_for_final:
+            return await self.run(num,dict(data,preview=False))
+        trail=self.tracker.hints(key,history,data.get('learned'),data.get('practice'))
         was_ready=key in self.idle
         tid, hit = await self.open(key, take=True,prefix=prefix)
         metrics = dict(hit=was_ready and hit, ready=ms(), affinity=self.forks and key in self.bases, **info)
@@ -394,9 +477,10 @@ class Server:
             options = {'effort':'low'} if model.startswith('gpt-6.3-astra') else {}
             async def begin():
                 verify()
+                metrics['turns']=metrics.get('turns',0)+1
                 metrics['sent']=ms()
                 result=await self.call('turn/start',threadId=tid,input=inputs(),
-                                       outputSchema=ANSWER if after else REVISION if preview or basis else SCHEMA,**options)
+                                       outputSchema=answer_schema(trail) if after else REVISION if preview or basis else SCHEMA,**options)
                 return result['turn']['id']
             turn_id=await begin()
             # Preheat the replacement during inference, even if this revision is cancelled.
@@ -480,18 +564,21 @@ class Server:
             verify()
             if after:
                 raw=json.loads(final)
-                advice=self.tracker.settle(key,history,raw,answer_result(raw,prefix))
+                advice=assess_answer(self.tracker,key,prefix,raw)
+                self.tracker.trial.learn(key,history,data,raw,advice,partial)
                 metrics['mode']='答后独立意见'
             elif basis:
-                advice=revision_result(final,version,data['draft'])
+                advice=revision_result(final,version,data['draft'],basis)
+                metrics['reused']=advice.pop('reused',0)
                 metrics['mode']='核对上轮意见与新稿'
             else:
                 advice=(revision_result(final,version,data['draft']) if preview
                         else review.checked(json.loads(final),data['draft']))
-            if not after and data.get('withContext') and history:
-                self.tracker.observe(key,history,data['draft'],advice)
+            if not after:
+                self.tracker.watch(key,history,data,advice)
             if prefix and not after:
                 advice['contextTag']=review.context_tag(prefix)
+                self.memo.remember(data,prefix,advice)
             output(num, **advice, metrics=dict(metrics,total=ms()))
         finally:
             self.busy.pop(tid,None)
@@ -514,7 +601,14 @@ class Server:
                 prefix,_=self.prefixes.get('Codex',*key)
                 output(num,contextTag=review.context_tag(prefix))
             elif op=='latest':
-                output(num,answerId=latest_answer(data))
+                timing={} if data.get('timing') is True else None
+                answer=latest_answer(data,timing=timing)
+                if data.get('pulse') is True and not answer:
+                    timing=dict(timing or {},candidate=pulse.probe(data))
+                output(num,answerId=answer,**(timing or {}))
+            elif op=='pulse' and data.get('pulse') is True:
+                idea=await asyncio.wait_for(pulse.generate(self,data),18)
+                output(num,idea=idea)
             elif op=='prepare':
                 model=context.model_for('Codex',data['id'])
                 if model!=data['model'] or not any(t['id']==data['id'] and t['provider']=='Codex' and t['title']==data.get('page')

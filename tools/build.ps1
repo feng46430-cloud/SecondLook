@@ -5,7 +5,7 @@ Push-Location -LiteralPath $root
 try {
     $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
     $runtime='10.0.16'
-    $version='1.0.0-rc.1'
+    $version='1.0.0-rc.2'
     $zip="$root\local\cache\python.zip"
     $temp="$root\local\build-$([guid]::NewGuid().ToString('N'))"
     $pub="$temp\publish"
@@ -20,7 +20,7 @@ try {
     if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '52B9775FE08EB7344068FB2EA161482CD78FDCCBBE921603271CD60AAAEC5964') {throw 'Python package SHA256 mismatch'}
     dotnet publish SecondLook.csproj -c Release -r win-x64 --self-contained true /p:RuntimeFrameworkVersion=$runtime /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true /p:DebugType=None /p:PathMap="$root=/_/src" --source https://api.nuget.org/v3/index.json --nologo -o $pub
     if ($LASTEXITCODE) {throw 'Build failed'}
-    Copy-Item -LiteralPath "$pub\SecondLook.exe" -Destination $pkg
+    Copy-Item -LiteralPath "$pub\SecondLook.exe","$pub\SecondLook.Voice.exe" -Destination $pkg
     Get-ChildItem -LiteralPath $pub -File | Where-Object Extension -in '.py','.json','.txt' | Copy-Item -Destination $engine
     Expand-Archive -LiteralPath $zip -DestinationPath "$engine\python"
     [IO.File]::WriteAllLines("$engine\python\python314._pth",[string[]]@('python314.zip','.','..'),[Text.Encoding]::ASCII)

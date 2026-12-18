@@ -11,11 +11,12 @@ namespace SecondLook;
 internal sealed class CodexClient
 {
     Process? host;
+    internal bool Running=>host is {HasExited:false};
     int serial;
     readonly Dictionary<int,TaskCompletionSource<Reply>> pending=new();
     readonly SemaphoreSlim writer=new(1,1);
     record Reply(int num,bool prepared,string? error, JsonElement metrics,
-                 string decision,string goal,string why,string change,string draft,string? answerId,string? origin,string? evidence,string? angle,string? signal,string? outcome,string? priorAngle,string? contextTag, string? mark,Sketch? sketch);
+                 string decision,string goal,string why,string change,string draft,string? answerId,string? origin,string? evidence,string? angle,string? signal,string? outcome,string? priorAngle,string? contextTag, string? mark,Sketch? sketch,string? method,string? routeReason,string? receipt,long? completionMs, PulseCandidate? candidate,string? idea);
     Process GetHost()
     {
         if(host is { HasExited:false })return host;
@@ -62,7 +63,10 @@ internal sealed class CodexClient
         {
             await Write(process,new {op,num,data});
             queued?.Invoke(num);
-            return await source.Task.WaitAsync(TimeSpan.FromSeconds(op=="prepare"?25:90),ct);
+            var reply=await source.Task.WaitAsync(TimeSpan.FromSeconds(op=="prepare"?25:90),ct);
+            if(op=="latest" && reply.error!=null && !ct.IsCancellationRequested)
+                ReviewLedger.Current?.Issue("Codex",Step.答后探测异常);
+            return reply;
         }
         catch(OperationCanceledException)
         {
@@ -76,8 +80,10 @@ internal sealed class CodexClient
     public async Task Prepare(ThreadRef t,bool withContext)
     {
         if(t.provider!="Codex" || t.model==null)return;
-        try {await Send("prepare",new { t.provider,t.id,t.model,page=t.title,withContext },CancellationToken.None);}
-        catch { /* A failed warm-up must not submit or retry the draft. */ }
+        try {
+            var response=await Send("prepare",new { t.provider,t.id,t.model,page=t.title,withContext },CancellationToken.None);
+            if(response.error!=null)ReviewLedger.Current?.Issue("Codex",Step.预热异常);
+        }catch {if(host!=null)ReviewLedger.Current?.Issue("Codex",Step.预热异常);}
     }
     public async Task<string?> ContextTag(ThreadRef t,CancellationToken ct)=>
         (await Send("check",new { t.provider,t.id,t.model },ct)).contextTag;
@@ -85,6 +91,19 @@ internal sealed class CodexClient
     {
         var reply=await Send("latest",new { t.provider,t.id,t.model,withContext=true },ct);
         return reply.answerId;
+    }
+    public async Task<(string? id,long? when)> Completion(ThreadRef t,CancellationToken ct)
+    {
+        var r=await Send("latest",new { t.provider,t.id,t.model,withContext=true,timing=true },ct);
+        return (r.answerId,r.completionMs);
+    }
+    internal async Task<(string? id,long? when,PulseCandidate? candidate)> Probe(ThreadRef t,string model,bool timing,CancellationToken ct){
+        var r=await Send("latest",new { t.provider,t.id,model,withContext=true,timing,pulse=true },ct);
+        return (r.answerId,r.completionMs,r.candidate);
+    }
+    internal async Task<string?> Idea(ThreadRef t,string model,string key,CancellationToken ct){
+        var r=await Send("pulse",new {t.provider,t.id,model,page=t.title,withContext=true,pulse=true,pulseKey=key},ct);
+        return r.error==null?r.idea:null;
     }
     public async Task Commit(int num,string draft)
     {
@@ -122,7 +141,12 @@ internal sealed class CodexClient
         }
         if(!string.IsNullOrEmpty(r.origin) && !string.IsNullOrEmpty(r.evidence))
             detail=$"你的原话  {r.origin}\n上轮答复  {r.evidence}\n{detail}";
-        return new Advice(r.decision,r.goal,r.why,r.change,r.draft,r.error){timing=detail,angle=r.angle,signal=r.signal,outcome=r.outcome,priorAngle=r.priorAngle,contextTag=r.contextTag,mark=r.mark,sketch=r.sketch};
+        int turns=r.metrics.ValueKind==JsonValueKind.Object && r.metrics.TryGetProperty("turns",out var t)?t.GetInt32():-1;
+        if(turns==0)detail=r.routeReason=="deferred"?"本轮只核查答复，未请求草稿模型。":"原稿和前文未变，沿用近期结果，未再请求模型。";
+        else if(turns>0 && r.metrics.TryGetProperty("reused",out var reuse) && reuse.GetInt32()>0)
+            detail+=$"\n沿用 {reuse.GetInt32()} 项判断";
+        return new Advice(r.decision,r.goal,r.why,r.change,r.draft,r.error){timing=detail,
+            turns=turns,method=r.method,routeReason=r.routeReason,receipt=r.receipt,evidence=r.evidence,angle=r.angle,signal=r.signal,outcome=r.outcome,priorAngle=r.priorAngle,contextTag=r.contextTag,mark=r.mark,sketch=r.sketch};
     }
     public void Stop()
     {

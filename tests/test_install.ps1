@@ -1,69 +1,55 @@
-# Offline release smoke. Read a disposable Git config and simulate the HTTP response.
+# Exercise the pinned package path in a disposable profile. Never start the app.
 param([Parameter(Mandatory=$true)][string]$Archive)
 $ErrorActionPreference='Stop'
 $root=(Get-Item -LiteralPath "$PSScriptRoot\..").FullName
 $release=Get-Content -LiteralPath "$root\release.json" -Raw | ConvertFrom-Json
-$tag='v'+$release.version
-$entry="$root\Install.ps1"
 $binary=(Get-Item -LiteralPath $Archive).FullName
-if ((Get-FileHash -LiteralPath $binary).Hash -ne $release.sha256) {throw 'Supply the release matching release.json'}
-if (Test-Path -LiteralPath "$root\SecondLook-$tag-win-x64.zip") {throw 'Run in a clean checkout.'}
-$fixture=@{
-    expected="https://github.com/example/SecondLook/releases/download/$tag/SecondLook-$tag-win-x64.zip"
-    count=0
-    last=''
-    response='ok'
-}
-function Invoke-WebRequest {
-    param([string]$Uri,[string]$OutFile,[switch]$UseBasicParsing,[int]$TimeoutSec)
-    $fixture.count++
-    $fixture.last=$Uri
-    if ($Uri -cne $fixture.expected) {throw "Unexpected request: $Uri"}
-    if ($fixture.response -eq 'missing') {throw '404'}
-    if ($fixture.response -eq 'bad') {[IO.File]::WriteAllText($OutFile,'corrupt');return}
-    Copy-Item -LiteralPath $binary -Destination $OutFile
-}
-function Assert-InstallFailure([string]$pattern) {
-    try {& $entry -CheckOnly | Out-Null} catch {
-        if ($_.Exception.Message -notmatch $pattern) {throw}
-        return
-    }
-    throw "Expected failure: $pattern"
-}
-$originalRoot=$root
-$root=Join-Path ([IO.Path]::GetTempPath()) ('CloneSmoke-'+[guid]::NewGuid().ToString('N'))
-$root=(New-Item -ItemType Directory -Path $root).FullName
+$sha=(Get-FileHash -LiteralPath $binary).Hash
+if ($release.sha256 -and $release.sha256 -ne $sha) {throw 'Unexpected package hash'}
+$originalLocal=$env:LOCALAPPDATA
+$originalRoaming=$env:APPDATA
+$tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$fixture=(New-Item -ItemType Directory -Path "$tempRoot\SecondLookTest-$([guid]::NewGuid().ToString('N'))").FullName
 try {
-Copy-Item -LiteralPath $entry,"$originalRoot\release.json" -Destination $root
-$entry="$root\Install.ps1"
-git.exe init -q $root
-if ($LASTEXITCODE) {throw 'git init failed'}
-function Set-FixtureOrigin($value){
-    git.exe -C $root config --local remote.origin.url $value
-    if ($LASTEXITCODE) {throw 'git config failed'}
-}
-foreach($address in @('https://github.com/example/SecondLook.git','git@github.com:example/SecondLook.git','ssh://git@github.com/example/SecondLook/')) {
-    Set-FixtureOrigin $address
-    $before=$fixture.count
-    $result=& $entry -CheckOnly
-    if ($fixture.count -ne ($before+1) -or $fixture.last -cne $fixture.expected -or !(($result[-1] | ConvertFrom-Json).engine)) {throw "Failed: $address"}
-}
-$fixture.response='bad'
-Assert-InstallFailure 'SHA-256 mismatch'
-$fixture.response='missing'
-Assert-InstallFailure 'Cannot download'
-$before=$fixture.count
-foreach($address in @('https://github.com.example.test/example/SecondLook','https://github.com/example/SecondLook/extra','https://github.com/example/..')) {
-    Set-FixtureOrigin $address
-    Assert-InstallFailure 'Expected a github.com origin'
-}
-& $entry -Archive $binary -CheckOnly
-if ($fixture.count -ne $before) {throw 'Unexpected network request'}
-'PASS HTTPS, SSH, exact asset, corrupt ZIP, missing release, invalid origins, offline archive'
-
+    $env:LOCALAPPDATA="$fixture\Local"
+    $env:APPDATA="$fixture\Roaming"
+    $dest="$env:LOCALAPPDATA\Programs\SecondLook\$($release.version)"
+    $settings="$env:LOCALAPPDATA\SecondLook.Community"
+    [void][IO.Directory]::CreateDirectory($settings)
+    [IO.File]::WriteAllText("$settings\marker",'keep')
+    Copy-Item -LiteralPath "$root\Install.ps1" -Destination $fixture
+    $entry="$fixture\Install.ps1"
+    function Set-ArchiveHash($value){
+        $release.sha256=$value
+        [IO.File]::WriteAllText("$fixture\release.json",($release | ConvertTo-Json))
+    }
+    function Assert-InstallFailure([string]$pattern){
+        try{& $entry -Archive $binary -CheckOnly | Out-Null}
+        catch{if($_.Exception.Message -notmatch $pattern){throw};return}
+        throw "Expected failure: $pattern"
+    }
+    Set-ArchiveHash $null
+    Assert-InstallFailure 'No pinned package'
+    Set-ArchiveHash ('0'*64)
+    Assert-InstallFailure 'SHA-256 mismatch'
+    Set-ArchiveHash $sha
+    $result=& $entry -Archive $binary -CheckOnly
+    if((Test-Path -LiteralPath $dest) -or !(($result[-1] | ConvertFrom-Json).engine)){throw 'Check-only failed'}
+    $link="$env:APPDATA\Microsoft\Windows\Start Menu\Programs\SecondLook $($release.version).lnk"
+    foreach($attempt in 1,2){
+        & $entry -Archive $binary -NoStart
+        if(!(Test-Path -LiteralPath "$dest\SecondLook.exe") -or
+           (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne "$dest\SecondLook.exe"){throw 'Install failed'}
+    }
+    & "$dest\Install.ps1" -Remove
+    if((Test-Path -LiteralPath $dest) -or (Test-Path -LiteralPath $link) -or
+        !(Test-Path -LiteralPath "$settings\marker")){throw 'Uninstall failed'}
+    'PASS missing hash, bad hash, check only, install twice, shortcut, remove, settings retained'
 } finally {
-    if ((Split-Path -Parent $root) -eq ([IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')) -and
-        (Split-Path -Leaf $root) -match '^CloneSmoke-[0-9a-f]{32}$') {
-        Remove-Item -LiteralPath $root -Recurse -Force
+    $env:LOCALAPPDATA=$originalLocal
+    $env:APPDATA=$originalRoaming
+    if ((Split-Path -Parent $fixture) -eq $tempRoot -and (Split-Path -Leaf $fixture) -match '^SecondLookTest-[0-9a-f]{32}$' -and
+        !((Get-Item -LiteralPath $fixture).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        Remove-Item -LiteralPath $fixture -Recurse -Force
     }
 }

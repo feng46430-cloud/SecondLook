@@ -8,6 +8,7 @@ import tempfile
 import context
 import review
 import continuity
+import nesting
 
 SCHEMA = review.ROOT / 'perspective.schema.json'
 SPEC = json.loads(SCHEMA.read_text(encoding='utf8'))
@@ -153,7 +154,7 @@ def checked(raw, payload, *, comparing=False):
 
 def ask(data, payload, *, comparing):
     policy, schema = (COMPARE_POLICY,COMPARE_SCHEMA) if comparing else (POLICY,SCHEMA)
-    packet=dict(payload,trail=continuity.guide(payload['history']))
+    packet=dict(payload,trail=continuity.guide_with_anchors(data['provider'],data['id'],data['model'],payload['history'],data.get('learned','auto')))
     prompt=policy+'\n'+lens(data)+'\n'+json.dumps(packet,ensure_ascii=False,separators=(',',':'))
     # Each dispatch gets an empty directory and a new read-only process.
     with tempfile.TemporaryDirectory(prefix='SecondLook-') as folder:
@@ -162,14 +163,19 @@ def ask(data, payload, *, comparing):
 
 
 def run(packet, mode='first'):
-    if mode not in ('first','check','compare','ask','trial'):
+    if mode not in ('first','check','compare','ask','trial',*nesting.STAGES):
         raise ValueError('无法识别的复核步骤。')
-    data=packet['data'] if mode in ('compare','ask','trial') else packet
+    data=packet if mode in ('first','check') else packet['data']
     cache=review.PrefixCache()
     body,stamp,scope=snapshot(data,cache)
     if mode=='check':
         return dict(stamp=stamp)
     payload=json.loads(body)
+    if mode in nesting.STAGES:
+        result=nesting.evaluate(data,packet,payload,stamp,mode,checked,independent_input)
+        if snapshot(data,cache)[1]!=stamp:
+            raise ValueError('对话已变化，已丢弃本层结果。')
+        return result
     if mode in ('ask','trial'):
         result=extend(data,packet,payload,stamp,mode)
         if snapshot(data,cache)[1]!=stamp:

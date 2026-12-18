@@ -29,9 +29,10 @@ public partial class Nudge : Window
     }
     public void SetRecall(string? caption)
     {
+        if(IdeaBanner.Visibility==Visibility.Visible && !hasRecall && string.IsNullOrWhiteSpace(caption))return;
         var old=hasRecall;
         hasRecall=!string.IsNullOrWhiteSpace(caption);
-        RethinkNow.Content=hasRecall?caption:"另想一下";
+        RethinkNow.Content=hasRecall?caption:optionReady?readLabel:"另想一下";
         RethinkNow.ToolTip=hasRecall?"找回上次的另想，继续查看，不重新请求模型。":normalTip;
         ModeGroup.Background=(System.Windows.Media.Brush)FindResource(hasRecall?"ExploreInk":"Sea");
         designWidth=baseWidth+(hasRecall?Math.Max(0,caption!.Length-4)*14:0);
@@ -39,8 +40,32 @@ public partial class Nudge : Window
     }
     string normalTip="";
     double baseWidth;
-    void AskRethink(object sender,RoutedEventArgs e){e.Handled=true;RethinkRequested?.Invoke();}
+    bool optionReady;
+    string readLabel="看想法";
+    void AskRethink(object sender,RoutedEventArgs e){
+        e.Handled=true;
+        if(optionReady && !hasRecall)Asked?.Invoke();
+        else RethinkRequested?.Invoke();
+    }
     public event Action? Stopped;
+    internal event Action? IdeaDismissed;
+    double bannerHeight;
+    internal void ShowIdea(string text,string? voiceTitle=null){
+        IdeaTitle.Text=voiceTitle??"另想  ·  换个角度";
+        IdeaBanner.ToolTip=voiceTitle==null?"点击收起，不修改对话":"点击停止本次另想，Codex 继续听写";
+        IdeaLine.Visibility=text==""?Visibility.Collapsed:Visibility.Visible;
+        designWidth=text==""?246:voiceTitle!=null && text.Length<=18?332:382;
+        bannerHeight=voiceTitle==null?132:text==""?60:text.Length<=18?88:112;
+        if(IdeaBanner.IsVisible && text==IdeaLine.Text)return;
+        IdeaLine.Text=text;
+        Pill.Visibility=Visibility.Collapsed;
+        IdeaBanner.Visibility=Visibility.Visible;
+    }
+    void HideIdea(object sender,MouseButtonEventArgs e){
+        e.Handled=true;
+        IdeaDismissed?.Invoke();
+        Hide();
+    }
     void StopLiveClick(object sender,RoutedEventArgs e){e.Handled=true;Stopped?.Invoke();}
     readonly double designHeight;
     double designWidth;
@@ -54,6 +79,10 @@ public partial class Nudge : Window
         leave.Tick+=(_,_)=>{leave.Stop();hover=Pill.IsMouseOver;Morph();};
         IsVisibleChanged+=(_,_)=>{
             if(!IsVisible){noticeUntil=0;hover=false;leave.Stop();}
+            if(!IsVisible && IdeaBanner.Visibility==Visibility.Visible){
+                IdeaLine.Text="";IdeaBanner.Visibility=Visibility.Collapsed;
+                Pill.Visibility=Visibility.Visible;
+            }
             Morph();
         };
         Morph();
@@ -78,11 +107,20 @@ public partial class Nudge : Window
     }
     public void SetStatus(string value,string? detail,int seconds,bool automatic,bool waiting=false)
     {
+        if(IdeaBanner.Visibility==Visibility.Visible){
+            IdeaLine.Text="";
+            IdeaBanner.Visibility=Visibility.Collapsed;
+            Pill.Visibility=Visibility.Visible;
+        }
         if(value=="手动建议"){
             value=automatic?"自动已跳过":"按需思考";
             detail??=automatic?"请核对当前会话。":"实时建议已关闭，点击「另想一下」可单独思考。";
         }
-        bool ready=value is "有条建议" or "有个追问" or "可补一句";
+        bool option=value is "另一路" or "答后再看";
+        readLabel=value switch {"答后再看"=>"看核查","还有缺口"=>"看追问",_=>"看想法"};
+        optionReady=(option || value=="还有缺口") && !waiting;
+        if(!hasRecall)RethinkNow.Content=optionReady?readLabel:"另想一下";
+        bool ready=option || value is "还有缺口" or "有条建议" or "有个追问" or "可补一句" or "核对一下";
         waitingNow=waiting;
         if(ready||waiting||value=="正在输入")noticeUntil=0;
         if(Environment.TickCount64<noticeUntil)value=notice;
@@ -90,15 +128,15 @@ public partial class Nudge : Window
             value="仍在等待";
             detail="平台还没有返回结果。可以继续编辑，或点方块停止等待。";
         }
-        Pill.Tag=ready?"ready":waiting && seconds>=20?"slow":null;
+        Pill.Tag=option?"option":ready?"ready":waiting && seconds>=20?"slow":null;
         StopLive.Visibility=waiting?Visibility.Visible:Visibility.Collapsed;
         Arrow.Visibility=ready?Visibility.Visible:Visibility.Collapsed;
-        RethinkNow.ToolTip=normalTip=waiting?"停止实时等待并另想。独立思考与对照最多用两次平台额度，原请求可能已计费。":
+        RethinkNow.ToolTip=normalTip=optionReady?"查看已有内容，不重新请求模型。":waiting?"停止实时等待并另想。独立思考与对照最多用两次平台额度，原请求可能已计费。":
             "平时会自动判断。点这里深入想一版，再对照已授权的 AI 回答。沿用实时前文设置，最多使用两次平台额度。";
         Pill.Cursor=waiting?System.Windows.Input.Cursors.Arrow:System.Windows.Input.Cursors.Hand;
         if(Caption.Text!=value){
             Caption.Text=value;
-            Pulse.Fill=value=="自动已跳过" || value=="暂未建议" ? System.Windows.Media.Brushes.DarkGoldenrod :
+            Pulse.Fill=option?System.Windows.Media.Brushes.SteelBlue:value=="自动已跳过" || value=="暂未建议" ? System.Windows.Media.Brushes.DarkGoldenrod :
                 value=="停笔后看" ? System.Windows.Media.Brushes.Coral : System.Windows.Media.Brushes.SeaGreen;
         }
         Elapsed.Visibility=waiting?Visibility.Visible:Visibility.Collapsed;
@@ -172,7 +210,7 @@ public partial class Nudge : Window
         if(Math.Abs(zoom.ScaleX-factor)>0.00001)zoom.ScaleX=zoom.ScaleY=factor;
         w.Width=width/dpi;
         if(panel!=null)w.MaxHeight=Math.Min(panel.DesignMaxHeight*factor,heightLimit/dpi);
-        else w.Height=chip!.designHeight*factor;
+        else w.Height=(chip!.IdeaBanner.Visibility==Visibility.Visible?chip.bannerHeight:chip.designHeight)*factor;
 
         var handle=new WindowInteropHelper(w).EnsureHandle();
         // WPF owns the size (including SizeToContent); never feed a rounded
@@ -237,4 +275,3 @@ internal sealed class ModePicker
         menu.IsOpen=true;
     }
 }
-

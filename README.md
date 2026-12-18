@@ -2,39 +2,38 @@
 
 在你发送前，帮你看看问题里有没有无意间加上的限制。想再多走一步，点「另想一下」，它会先给出独立思路，再与获准查看的 AI 回答对照。你始终决定要不要采纳和发送。
 
-**Windows 11 x64 · Codex 桌面端 · v1.0.0-rc.1 · MIT**
+**Windows 11 x64 · Codex 桌面端 · v1.0.0-rc.2 · MIT**
 
 ![另想举例，长视频不方便逐本比较时，试试给封面编号](docs/brief.png)
 
+[![验证](https://github.com/feng46430-cloud/SecondLook/actions/workflows/verify.yml/badge.svg)](https://github.com/feng46430-cloud/SecondLook/actions/workflows/verify.yml)
+
+当前主分支是 **v1.0.0-rc.2 源码候选版**。新增自动评分表、细分跳过原因、答后核查和可选本机中文听写。主分支从源码构建。只想下载现成 Windows 包时，可使用[上一版 RC1](https://github.com/feng46430-cloud/SecondLook/releases/tag/v1.0.0-rc.1)，它不包含这些改进。
+
 ## 复制给你的 AI 安装
 
-把可信的 GitHub 仓库链接或 Windows 发布包交给能操作本机的 AI，复制下面这段。使用发布包时无需安装 Python、.NET 或开发工具。首次授权由你选择。
+适用于可以操作本机的 AI。请先准备好 Git、PowerShell 7、.NET 10 SDK、Windows SDK 中的 NETFX 4.8 Tools 和 .NET Framework 4.8 目标包。构建会从 NuGet 和 python.org 获取依赖，安装后无需单独配置 Python。首次授权由你选择。
 
 ```text
-请在这台 Windows x64 电脑安装另想 SecondLook v1.0.0-rc.1 并启动，停在首次授权页。只使用我提供的可信仓库链接或发布包，不搜索同名项目。
+请在这台 Windows 11 x64 电脑安装另想 SecondLook v1.0.0-rc.2。只使用官方仓库 https://github.com/feng46430-cloud/SecondLook.git。在新的短路径中执行 git clone --depth 1 --branch main -- https://github.com/feng46430-cloud/SecondLook.git SecondLook，成功后进入 SecondLook。不要覆盖已有目录。
 
-有仓库链接和 Git 时，用 git clone --depth 1 --branch v1.0.0-rc.1 把该仓库克隆到新的短路径。进入仓库，核对 release.json 的版本及下方 SHA-256，检查根目录 Install.ps1 后用 PowerShell 执行 .\Install.ps1。它会从同一仓库的 Release 下载并校验 Windows 包。若我已提供 ZIP，给脚本加 -Archive 并传入 ZIP 的完整路径。
+检查 release.json 版本、BUILD.md、根目录 Install.ps1 和 tools 中的构建与安装脚本。检查 PowerShell 7、.NET 10 SDK、NETFX 4.8 Tools 和 .NET Framework 4.8 目标包。版本一致且环境齐备时运行 pwsh -NoProfile -File .\Install.ps1 从源码构建并安装。检查内置引擎自检结果和开始菜单快捷方式。首次授权请留给我本人。已有配置或正在运行旧版时加 -NoStart，仅安装，不代我启动。
 
-没装 Git 或没有仓库链接时，用已有发布包，或从我给的仓库的 v1.0.0-rc.1 Release 取得 SecondLook-v1.0.0-rc.1-win-x64.zip。整个 ZIP 的 SHA-256 必须为 E41E641F6DA8045292D70715D09CEA87DEEC9293C77F24E759A98C15EED7CAA9。校验通过后完整解压，检查并执行其中 SecondLook\Install.ps1。若系统不允许脚本，保留安全策略，直接使用已验证的便携版 SecondLook.exe。
-
-若版本、来源、校验不符或缺少发布包，立即停下并告诉我原因。不提权、不强退旧版、不代替我授权或发送草稿、不读取聊天与凭据、不上传文件。请报告安装位置、启动状态及还需我亲自做的一步。
+来源、版本、校验不符或缺少依赖时请停止并报告具体原因。不要换装旧版，不提权，不修改安全策略，不强退旧版，不代替我授权、访问对话、使用麦克风或上传文件。请报告安装位置、启动状态和下一步。
 ```
 
-### 已装 Git 的用户
+### 自己从 Git 安装
 
-在 PowerShell 中运行下列命令。需要仓库已经有对应的标签和 Windows Release 附件。
+在 PowerShell 7 的空目录运行下列命令。安装位置和卸载步骤见下方。
 
 ```powershell
-$repo = Read-Host "粘贴可信的 GitHub 仓库链接"
-git clone --depth 1 --branch v1.0.0-rc.1 -- $repo SecondLook
-if ($LASTEXITCODE -ne 0) { throw "克隆失败，请检查链接、标签和目标目录" }
+git clone --depth 1 --branch main -- https://github.com/feng46430-cloud/SecondLook.git SecondLook
+if ($LASTEXITCODE -ne 0) { throw "克隆失败，请检查链接和目标目录" }
 Set-Location -LiteralPath .\SecondLook
 .\Install.ps1
 ```
 
-仓库根目录的安装入口支持 HTTPS 和 SSH 形式的 GitHub 地址，下载使用公开 HTTPS。可用 `-CheckOnly` 只验证，或用 `-NoStart` 安装后暂不启动。已有 Windows ZIP 时可执行 `.\Install.ps1 -Archive "压缩包完整路径"`，无须联网。若只有源码，已具备开发环境的用户可按 [构建说明](BUILD.md) 使用 `-FromSource`。仓库里的 `tools\Install.ps1` 供打包使用。
-
-如果 AI 只能聊天，完整解压 `SecondLook-v1.0.0-rc.1-win-x64.zip`，双击其中的 **SecondLook.exe**。便携模式不用执行脚本。不要只复制 exe，也不要在压缩包内运行。此候选包没有代码签名，请从可信渠道取得，核对上方哈希。系统阻止运行时请遵守设备的安全策略。
+可加 `-CheckOnly` 构建并自检，或加 `-NoStart` 安装后暂不启动。请使用仓库根目录的安装入口。构建会在 `local/dist` 生成未签名的便携包。需要便携使用时完整解压，双击其中的 **SecondLook.exe**。遵守设备的安全策略，勿单独复制 exe。
 
 ## 第一次体验
 
@@ -43,13 +42,18 @@ Set-Location -LiteralPath .\SecondLook
 3. 在输入框写下「我有四十本闲书想借给邻居，打算逐本拍成一部长视频方便他们挑。帮我安排一下拍摄顺序。」保留草稿，点右侧入口的「另想一下」。例如，另想可能会提醒你，编号封面墙更方便邻居回头比较。
 4. 想看两种回答的区别，在高级复核里勾选近期问答，或开启实时前文。没有获准的回答时只生成独立版。你可以复制、采纳或关闭。自动模式没有关键建议时保持安静。
 
-<details><summary>查看首次启动和建议卡示例</summary>
+<details><summary>查看首次启动和建议卡示例（RC1 截图）</summary>
 
 ![首次启动和数据授权](docs/welcome.png)
 
 ![建议展开和采纳示例](docs/full.png)
 
 </details>
+
+## 了解实际效果
+
+- 右键托盘打开「自动评分表」，可区分生成、展示、复制、补入、撤回和明确评价。遇到「自动已跳过」先看原因。分数只说明可观察的过程，不能说明建议一定有用。详见[评分标准](SCORING.md)。
+- 「说话中给想法」默认关闭。可在托盘单独开启，需开启实时建议并允许自动展开。跟随前台 Codex 听写时会同时使用默认麦克风，需要系统支持本机中文识别。普通文字复核无需麦克风。
 
 ## 隐私和费用
 
@@ -65,12 +69,12 @@ Set-Location -LiteralPath .\SecondLook
 
 ## 升级与移除
 
-安装脚本只写当前用户的 `%LOCALAPPDATA%\Programs\SecondLook\1.0.0-rc.1` 和开始菜单，重复执行先验证已有文件。升级前从托盘退出旧版，校验新包后再安装。若要回退，退出新版后打开保留的旧版。
+安装脚本只写当前用户的 `%LOCALAPPDATA%\Programs\SecondLook\1.0.0-rc.2` 和开始菜单，重复执行先验证已有文件。升级前从托盘退出旧版。同版本已有文件与新构建不一致时会停止，请先用下方命令移除旧构建。若要回退，退出新版后打开保留的旧版。
 
 通过 Git 或发布包脚本安装的用户，请先从托盘退出，然后在 PowerShell 中执行以下命令。安装完成后可移走克隆目录，卸载时无需重新下载。
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\SecondLook\1.0.0-rc.1\Install.ps1" -Remove
+& "$env:LOCALAPPDATA\Programs\SecondLook\1.0.0-rc.2\Install.ps1" -Remove
 ```
 
 便携版直接删除解压文件夹。两种方式都保留本机偏好。需要清空时另行删除 `%LOCALAPPDATA%\SecondLook.Community`。此操作不会清除平台侧数据。

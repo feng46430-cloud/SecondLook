@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "origin", "quote", "finding", "action", "test", "flip"],
+  "properties": {
+    "verdict": {"type":"string","enum":["keep","revise","branch","test"]},
+    "origin": {"type":"string"},
+    "quote": {"type":"string"},
+    "finding": {"type":"string"},
+    "action": {"type":"string"},
+    "test": {"type":"string"},
+    "flip": {"type":"string"}
+  }
+}

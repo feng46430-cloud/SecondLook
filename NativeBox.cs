@@ -36,7 +36,7 @@ internal static class NativeBox
             el.CurrentAriaRole=="combobox" && cls.Contains("cursor-text") && cls.Contains("overflow-y-auto") &&
             el.CurrentAriaProperties.Contains("multiline=true");
     }
-    static string? Page(CUIAutomationClass a,IUIAutomationElement root,string platform)
+    internal static string? Page(CUIAutomationClass a,IUIAutomationElement root,string platform,bool runtimeOnly=false)
     {
         // Read only sidebar state. Never select by last modified time.
         var codex=platform=="Codex";
@@ -52,6 +52,15 @@ internal static class NativeBox
             if(codex)
             {
                 if(!css.Contains("sidebar-item") || !(n.CachedAriaProperties??"").Contains("current=page"))continue;
+                // Dictation only needs the identity of a single selected row.
+                // Never read its title or the text box for this comparison.
+                if(runtimeOnly){
+                    if(title!=null)return null;
+                    var id=n.GetRuntimeId();
+                    if(id==null || id.Length==0)return null;
+                    title=string.Join(".",id);
+                    continue;
+                }
             }
             else
             {
@@ -71,7 +80,7 @@ internal static class NativeBox
     // composer is eligible only when it is unique, visible and empty.
     public static Anchor? Empty(IntPtr h,Anchor? expected)
     {
-        if(GetForegroundWindow()!=h || Platform(h)!="Codex")return null;
+        if(GetForegroundWindow()!=h || Platform(h) is not ("Codex" or "AGY"))return null;
         var box=Inspect(h,true,true,false,expected);
         return box?.Text=="" && GetForegroundWindow()==h?box:null;
     }

@@ -19,6 +19,8 @@ SCHEMA=ROOT/'review.schema.json'
 SENSITIVE = re.compile(r"(?i)(?:-----BEGIN [^-]*PRIVATE KEY|(?:sk-|ghp_|github_pat_|AIza|xox[bp]-)[a-zA-Z0-9_-]{15,}|bearer\s+[a-z0-9._-]{10,}|(?:password|api[_-]?key|secret|access_token|密码|口令|密钥)\s*[:=：]\s*\S+|私密账本)")
 
 def check(text):
+    if re.search(r'(?i)[a-z]:[\\/]+(?:[^\\/\r\n]+[\\/]+)*work(?:[\\/]|$)',unquote(text)):
+        raise ValueError('含工作目录路径，已跳过复核。')
     decoded=unquote(text)
     if SENSITIVE.search(decoded):
         raise ValueError("疑似包含凭据或私密账本。请取消历史或移除敏感内容。")
@@ -64,7 +66,56 @@ def codex_path():
             return str(p)
     raise ValueError("未找到 Windows 版 Codex CLI。")
 
+def agy_path():
+    candidates=[Path(x) for x in (
+        os.environ.get('SECONDLOOK_AGY_CLI_PATH',''),
+        str(ctx.HOME/'.local/bin/agy.exe'),
+        str(ctx.HOME/'AppData/Local/agy/bin/agy.exe'),
+        shutil.which('agy.exe',path=os.pathsep.join(d for d in os.get_exec_path() if d and Path(d).is_absolute())) or '',
+    ) if x]
+    for p in candidates:
+        if p.is_absolute() and p.is_file() and p.name.lower()=='agy.exe':
+            return str(p)
+    raise ValueError("未找到 AGY CLI。")
+
+def agy_policy():
+    policy=ROOT/'agy-readonly-settings.json'
+    deny=json.loads(policy.read_text(encoding='utf-8-sig'))['permissions']['deny']
+    required='command run_command execute_command read_file view_file write_file edit_file list_dir grep_search find_by_name read_url read_url_content search_web mcp call_mcp_tool invoke_subagent browser_subagent'
+    if not isinstance(deny,list) or not all(key+'(*)' in deny for key in required.split()):
+        raise ValueError('AGY 只读配置不完整，已停止。')
+    return policy
+
+def agy_command(model, schema):
+    if not ctx.agy_enabled():
+        raise ValueError("AGY 尚未启用。")
+    policy=agy_policy()
+    cli=agy_path()
+    return cli,[cli,'--model',model,'--mode','plan','--settings',str(policy),
+                '--disable-slash-commands','--output-format','stream-json','--json-schema',str(schema),
+                '--print-timeout','135s','--input-format','stream-json','--print=']
+
+def verify_agy_result(raw, model, cli):
+    events=[json.loads(line) for line in raw.splitlines() if line.strip()]
+    packet=next(e['result'] for e in events if e.get('event')=='result')
+    cid=packet.get('conversation_id') or events[0]['conversation_id']
+    if packet.get('status')!='SUCCESS' or not ctx.ID.fullmatch(cid):
+        raise ValueError("AGY 复核未成功。")
+    record=ctx.HOME/'.gemini/antigravity-cli/brain'/cid/'.system_generated/logs/transcript.jsonl'
+    for _ in range(12):
+        if record.is_file():
+            models={ctx.canonical_model('AGY',r['model']) for r in map(json.loads,record.read_text(encoding='utf8').splitlines()) if r.get('source')=='MODEL' and r.get('model')}
+            if models:
+                if models!={model}:
+                    raise ValueError("AGY 返回型号与选择不一致，结果未采用。")
+                if packet.get('structured_output'):
+                    return packet['structured_output']
+                return json.loads(packet['response']) if isinstance(packet['response'],str) else packet['response']
+        time.sleep(.25)
+    raise ValueError("无法核实 AGY 本次实际会话型号，结果未采用。")
+
 def dispatch(provider, model, prompt, folder, live=False, *, schema=SCHEMA):
+    model=ctx.canonical_model(provider,model)
     if provider not in ('AGY','Codex') or not ctx.supported(model):
         raise ValueError("未确认原平台和模型，未提交。")
     if provider=='Codex':
@@ -79,41 +130,10 @@ def dispatch(provider, model, prompt, folder, live=False, *, schema=SCHEMA):
         if not actual or actual[1]!=model:
             raise ValueError("未能核实 Codex 实际会话型号，结果未采用。")
         return json.loads(result)
-    if os.environ.get('SECONDLOOK_AGY')!='1':
-        raise ValueError("AGY 尚未启用。")
-    policy=ROOT/'agy-readonly-settings.json'
-    deny=json.loads(policy.read_text(encoding='utf-8-sig'))['permissions']['deny']
-    required='command run_command execute_command read_file view_file write_file edit_file list_dir grep_search find_by_name read_url read_url_content search_web mcp call_mcp_tool invoke_subagent browser_subagent'
-    if not isinstance(deny,list) or not all(key+'(*)' in deny for key in required.split()):
-        raise ValueError('AGY 只读配置不完整，已停止。')
-    cli=ctx.HOME/'.local/bin/agy.exe'
-    if not cli.is_file():
-        cli=ctx.HOME/'AppData/Local/agy/bin/agy.exe'
-    if not cli.is_file():
-        raise ValueError("未找到 AGY CLI。")
-    cmd=[str(cli),'--model',model,'--mode','plan','--settings',str(policy),
-         '--output-format','json','--json-schema',str(schema),
-         '--print-timeout','135s','--input-format','stream-json','--print=']
-    cmd[cmd.index('--output-format')+1]='stream-json'
+    cli,cmd=agy_command(model,schema)
     data=json.dumps({'event':'user','message':{'content':prompt}},ensure_ascii=False)
     raw,_=run(cmd,data+'\n',folder)
-    events=[json.loads(line) for line in raw.splitlines() if line.strip()]
-    packet=next(e['result'] for e in events if e.get('event')=='result')
-    cid=packet.get('conversation_id') or events[0]['conversation_id']
-    if packet.get('status')!='SUCCESS' or not ctx.ID.fullmatch(cid):
-        raise ValueError("AGY 复核未成功。")
-    record=ctx.HOME/'.gemini/antigravity-cli/brain'/cid/'.system_generated/logs/transcript.jsonl'
-    for _ in range(8):
-        if record.is_file():
-            models={r['model'] for r in map(json.loads,record.read_text(encoding='utf8').splitlines()) if r.get('source')=='MODEL' and r.get('model')}
-            if models:
-                if models!={model}:
-                    raise ValueError("AGY 返回型号与选择不一致，结果未采用。")
-                if packet.get('structured_output'):
-                    return packet['structured_output']
-                return json.loads(packet['response']) if isinstance(packet['response'],str) else packet['response']
-        time.sleep(.25)
-    raise ValueError("无法核实 AGY 本次实际会话型号，结果未采用。")
+    return verify_agy_result(raw,model,cli)
 
 def check_live(text):
     check(text)
@@ -234,6 +254,39 @@ def read_prefix(path,provider,uid,previous=None):
     prefix='{"history":['+b','.join(v for _,v in entries).decode()+'],"partial":'+('true' if partial else 'false')+'}'
     return prefix,dict(messages=len(entries),partial=partial,hasLatestAnswer=latest),state,appended
 
+class DraftMemo:
+    """One live host, one exact draft. Never persist the source, never extend on reads."""
+    def __init__(self, clock=time.monotonic):
+        self.clock=clock
+        self.entry=None
+
+    @staticmethod
+    def stamp(data,prefix):
+        if not prefix or data.get('after') or data.get('basis') or not data.get('withContext'):
+            return None
+        material=[data.get(k) for k in ('provider','id','model','page','preference','learned','practice','watch','draft')]
+        return hashlib.sha256(json.dumps([prefix,material],ensure_ascii=False).encode()).digest()
+
+    def remember(self,data,prefix,advice):
+        stamp=self.stamp(data,prefix)
+        if stamp is not None:
+            value=dict(advice)
+            if value['decision']=='keep':
+                value['draft']=''
+            self.entry=(self.clock(),stamp,value)
+
+    def lookup(self,data,prefix):
+        if not self.entry:
+            return None
+        start,stamp,value=self.entry
+        if self.clock()-start>=90:
+            self.entry=None
+            return None
+        if stamp==self.stamp(data,prefix):
+            return dict(value,draft=data['draft'] if value['decision']=='keep' else value['draft'])
+        return None
+
+
 class PrefixCache:
     def __init__(self,limit=3):
         self.limit=limit
@@ -288,7 +341,7 @@ def validate(data, *, after_answer=False):
             raise ValueError('无法唯一匹配当前平台的对话，已停止自动建议。')
         check_live(data['draft']+'\n'+data['preference'])
     model=ctx.model_for(provider,uid)
-    if model!=data['model']:
+    if model!=ctx.canonical_model(provider,data['model']):
         raise ValueError("对话型号刚刚变化，请刷新会话再看。")
     if data['history'] and data['history']!=ctx.turns(provider,uid):
         raise ValueError("对话有新内容，请重新勾选并核对上下文。")
@@ -335,7 +388,9 @@ def review(data):
         prompt+=prefix+'\n'
         del payload['history']
     messages=json.loads(prefix)['history'] if info else payload['history']
-    payload['trail']=continuity.guide(messages,data.get('learned'))
+    payload['trail']=continuity.guide_with_anchors(provider,data['id'],model,messages,data.get('learned'))
+    if data.get('practice') is True:
+        payload['trail']['practice']=continuity.PRACTICE
     prompt+=json.dumps(payload,ensure_ascii=False)
     folder=tempfile.mkdtemp(prefix='SecondLook-')
     try:
@@ -404,13 +459,13 @@ def checked(advice,original,*,live=True,after=False):
     if (decision=='keep' or (live and not after and decision in ('improve','explore')
             and (decision=='explore' or angle=='reframe') and method_fixed(original))):
         return dict(decision='keep',goal='',why='',change='',draft=original,angle='none')
-    if decision not in ('improve','challenge','explore'):
+    if decision not in ('improve','challenge','explore','probe'):
         raise ValueError('平台没有返回可识别的建议。')
     if not all(result.values()):
         raise ValueError('平台返回内容不完整。')
     for value in result.values():
         (check_live if live else check)(value)
-    if decision=='explore':
+    if decision in ('explore','probe'):
         # This field is appended to an untouched draft. Never concatenate a
         # second full copy, an old answer, or a multi-paragraph replacement.
         extra=result['draft']
@@ -426,7 +481,12 @@ def checked(advice,original,*,live=True,after=False):
             and original.find(fragment.strip())==original.rfind(fragment.strip())):
         result['mark']=fragment.strip()
     result['sketch']=sketch(advice.get('sketch'))
-    result['angle']=angle or {'explore':'reframe','challenge':'oppose','improve':'focus'}[decision]
+    result['angle']=angle or {'explore':'reframe','challenge':'oppose','probe':'blind','improve':'focus'}[decision]
+    if advice.get('method')=='outcome' and decision!='explore':
+        result['method']='outcome'
+        if (live and not after and decision=='probe' and advice.get('when')=='answer'
+                and not re.search(r'立即|马上|直接执行|照做|已决定|按此执行|发给|提交|上线|发布|下单|支付|转账|删除|覆盖|销毁|危险|安全|不可逆|publish|deploy|delete|overwrite|payment|right now',original,re.I)):
+            result['routeReason']='standby'
     return result
 
 if __name__=='__main__':

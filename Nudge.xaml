@@ -12,6 +12,9 @@
     <Trigger Property="Tag" Value="ready">
      <Setter Property="Background" Value="#FFDBEFE4"/><Setter Property="BorderBrush" Value="#FF79B5A4"/>
     </Trigger>
+    <Trigger Property="Tag" Value="option">
+     <Setter Property="Background" Value="#FFF0F5FC"/><Setter Property="BorderBrush" Value="#FF9ABADB"/>
+    </Trigger>
     <Trigger Property="Tag" Value="slow">
      <Setter Property="Background" Value="#FFFFF2D8"/>
     </Trigger>
@@ -51,6 +54,18 @@
    </StackPanel>
   </DockPanel>
   </Grid>
+ </Border>
+ <Border Name="IdeaBanner" Visibility="Collapsed" Background="#F0F7F2" CornerRadius="16"
+         BorderThickness="1" BorderBrush="#90C4B4" Margin="7" Padding="14,9,12,9"
+         MouseLeftButtonUp="HideIdea" Cursor="Hand" ToolTip="点击收起，不修改对话">
+  <Border.Effect><DropShadowEffect BlurRadius="9" ShadowDepth="2" Opacity=".16" Color="#1E4947"/></Border.Effect>
+  <StackPanel>
+   <DockPanel>
+    <TextBlock DockPanel.Dock="Right" Text="×" FontSize="16" Foreground="#476B65" Margin="6,0,0,0"/>
+    <TextBlock Name="IdeaTitle" Text="另想  ·  换个角度" FontWeight="Medium" FontSize="13" Foreground="#107763"/>
+   </DockPanel>
+   <TextBlock Name="IdeaLine" Foreground="#143937" FontSize="16" LineHeight="23" TextWrapping="Wrap" Margin="0,3,0,0"/>
+  </StackPanel>
  </Border>
  </Grid>
 </Window>

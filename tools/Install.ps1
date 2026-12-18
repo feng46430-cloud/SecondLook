@@ -3,7 +3,7 @@
 param([switch]$NoStart,[switch]$CheckOnly,[switch]$Remove)
 $ErrorActionPreference='Stop'
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitOperatingSystem) {throw 'Windows x64 required'}
-$version='1.0.0-rc.1'
+$version='1.0.0-rc.2'
 $dest=Join-Path $env:LOCALAPPDATA "Programs\SecondLook\$version"
 $menu=Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $link=Join-Path $menu "SecondLook $version.lnk"
@@ -17,7 +17,7 @@ function Test-SecondLookFiles([string]$dir) {
         if ($key.StartsWith('/') -or $files.ContainsKey($key)) {throw 'Invalid payload path'}
         $files[$key]=$Matches[1]
     }
-    if (!$files.ContainsKey('SecondLook.exe') -or !$files.ContainsKey('engine/python/python.exe')) {throw 'Incomplete payload'}
+    if (!$files.ContainsKey('SecondLook.exe') -or !$files.ContainsKey('engine/python/python.exe') -or !$files.ContainsKey('SecondLook.Voice.exe') -or !$files.ContainsKey('engine/live_agy.py') -or !$files.ContainsKey('engine/nesting.py')) {throw 'Incomplete payload'}
     if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Refusing linked directory'}
     foreach($item in Get-ChildItem -LiteralPath $dir -Recurse -Force) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Links are not supported'}
@@ -46,7 +46,7 @@ if ($Remove) {
         Remove-Item -LiteralPath $link
     }
     if (Test-Path -LiteralPath $dest) {
-        if ([IO.Path]::GetFullPath($dest) -ne $dest -or $dest -notlike '*\Programs\SecondLook\1.0.0-rc.1') {throw 'Unexpected destination'}
+        if ([IO.Path]::GetFullPath($dest) -ne $dest -or $dest -notlike '*\Programs\SecondLook\1.0.0-rc.2') {throw 'Unexpected destination'}
         Remove-Item -LiteralPath $dest -Recurse -Force
     }
     Write-Output 'Removed this version. Settings preserved.'

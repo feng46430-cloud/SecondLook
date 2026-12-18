@@ -1,4 +1,4 @@
-另想 SecondLook   /   v1.0.0-rc.1   /   Windows 11 x64
+另想 SecondLook   /   v1.0.0-rc.2   /   Windows 11 x64
 
 完整解压后，打开并登录 Codex 桌面端，双击 SecondLook.exe。
 不需要安装开发工具。首次启动前请阅读 PRIVACY.md 和 THIRD_PARTY_NOTICES.md。

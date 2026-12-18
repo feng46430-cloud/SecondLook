@@ -1,5 +1,6 @@
 """Read-only adapter for selected local Codex and Antigravity histories."""
 import os
+import ntpath
 import collections
 import hashlib
 import json
@@ -14,18 +15,44 @@ ID = re.compile(r'[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}')
 PROVIDERS = {'Codex': '.codex', 'AGY': '.gemini/antigravity', 'AGY CLI': '.gemini/antigravity-cli'}
 
 def local_workspace(raw):
+    if not isinstance(raw,str) or not raw:
+        return False
     if raw.startswith("file:///"):
         raw = unquote(raw[8:])
     raw = raw.removeprefix("\\\\?\\")
-    # Accept local desktop workspaces irrespective of drive, directory or junction.
-    return bool(re.match(r'^[A-Za-z]:[\\/]',raw))
+    def allowed(name):
+        path=ntpath.normpath(name)
+        return (bool(re.match(r'^[A-Za-z]:\\',path)) and
+                (not any(part.rstrip(' .').casefold()=='work' for part in path.split('\\'))))
+    if not allowed(raw):
+        return False
+    if os.name!='nt':
+        return True
+    try:
+        return allowed(str(Path(raw).resolve()))
+    except (OSError,RuntimeError,ValueError):
+        return False
 
 def supported(model):
     return (isinstance(model,str) and 'qwen' not in model.lower()
             and bool(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{1,90}',model)))
 
+_AGY_TIERED = re.compile(r'^(gemini-4-[a-z0-9-]+)-tiered-(low|medium|high|xhigh)$')
+
+def canonical_model(provider, model):
+    if not isinstance(model, str):
+        return model
+    if provider == 'AGY':
+        match = _AGY_TIERED.fullmatch(model)
+        if match:
+            return f'{match.group(1)}-{match.group(2)}'
+    return model
+
+def agy_enabled():
+    return os.environ.get('SECONDLOOK_AGY') == '1'
+
 def records(provider, only=None, *, profile=False, scoped=False):
-    if provider!='Codex' and (provider!='AGY' or os.environ.get('SECONDLOOK_AGY')!='1'):
+    if provider in ('AGY','AGY CLI') and not agy_enabled():
         return
     base = HOME / PROVIDERS[provider]
     codex = provider == "Codex"
@@ -141,6 +168,8 @@ def turns(provider, uid):
                     row = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
+                if codex and row.get('type')=='turn_context' and not local_workspace(row['payload']['cwd']):
+                    raise ValueError('不支持混合工作目录的对话。')
                 item=message(row,codex)
                 if item:
                     role,body=item
@@ -151,22 +180,30 @@ def turns(provider, uid):
         raise ValueError('no recent user messages')
     return list(history)
 
-def menu(live=False, platform=None):
-    out=[]
+def codex_names():
     names={}
     index=HOME/'.codex/session_index.jsonl'
-    if platform in (None,'Codex') and index.exists():
-        for line in index.open(encoding='utf8'):
-            try:
-                info=json.loads(line)
-                names[info['id']]=info['thread_name']
-            except (KeyError,ValueError):
-                continue
+    if index.exists():
+        with index.open(encoding='utf8') as stream:
+            for line in stream:
+                try:
+                    info=json.loads(line)
+                    if isinstance(info['id'],str) and isinstance(info['thread_name'],str):
+                        names[info['id']]=info['thread_name']
+                except (KeyError,ValueError,TypeError):
+                    continue
+    return names
+
+def menu(live=False, platform=None):
+    out=[]
+    names=codex_names() if platform in (None,'Codex') else {}
     duplicate=collections.Counter(names.values())
     for provider in PROVIDERS:
         if platform and provider!=platform:
             continue
-        if provider!='Codex' and (provider!='AGY' or os.environ.get('SECONDLOOK_AGY')!='1'):
+        if live and provider=='AGY CLI':
+            continue
+        if provider=='AGY' and not agy_enabled():
             continue
         try:
             if live and provider=='AGY':
@@ -194,10 +231,51 @@ def menu(live=False, platform=None):
                     continue
                 if provider=='Codex' and duplicate[label]>1:
                     label='同名对话 · '+label
-                out.append(dict(provider=provider,id=uid,title=label[:64],model=model if live else None,profileKey=scope if live else None))
+                out.append(dict(provider=provider,id=uid,title=label[:64],model=model if live else None,profileKey=scope))
         except (sqlite3.Error, OSError):
             continue
     return out
+
+def bind(provider,page):
+    """The diagnostic path cannot authorize anything the normal selector rejected."""
+    if provider not in ('Codex','AGY') or not isinstance(page,str) or not page.strip():
+        return dict(reason='sidebar')
+    matches=[x for x in menu(True,provider) if x['provider']==provider and x['title']==page]
+    if len(matches)==1:
+        return dict(reason='ok',thread=matches[0])
+    if len(matches)>1:
+        return dict(reason='duplicate')
+    codex=provider=='Codex'
+    db=HOME/PROVIDERS[provider]/('state_5.sqlite' if codex else 'conversation_summaries.db')
+    if not db.exists() or (codex and not (HOME/'.codex/session_index.jsonl').exists()):
+        return dict(reason='index')
+    if not codex and not agy_enabled():
+        return dict(reason='disabled')
+    conn=sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=1)
+    try:
+        if codex:
+            ids=[k for k,v in codex_names().items() if v==page]
+            if len(ids)!=1:
+                return dict(reason='duplicate' if ids else 'missing')
+            row=conn.execute('select cwd,model,model_provider,archived,agent_role,source from threads where id=?',(ids[0],)).fetchone()
+            if not row:
+                return dict(reason='missing')
+            cwd,model,vendor,archived,role,source=row
+            if archived or role is not None or 'subagent' in (source or ''):
+                return dict(reason='excluded')
+            if vendor!='openai' or not supported(model):
+                return dict(reason='model')
+            roots=[cwd]
+        else:
+            rows=conn.execute('select workspace_uris from conversation_summaries where title=? limit 2',(page,)).fetchall()
+            if len(rows)!=1:
+                return dict(reason='duplicate' if rows else 'missing')
+            roots=json.loads(rows[0][0])
+        if not isinstance(roots,list) or not roots or not all(local_workspace(p) for p in roots):
+            return dict(reason='workspace')
+        return dict(reason='unavailable')
+    finally:
+        conn.close()
 
 def model_for(provider,uid):
     _,_,path,model=next(records(provider,uid))
@@ -212,6 +290,7 @@ def model_for(provider,uid):
                 if row.get('source')=='MODEL' and row.get('model'):
                     model=row['model']
                     break
+    model = canonical_model(provider, model)
     if not supported(model):
         raise ValueError("No recorded model")
     return model
@@ -221,7 +300,9 @@ if __name__=='__main__':
     if len(sys.argv)==4 and sys.argv[1]=='identity':
         print(json.dumps(dict(model=model_for(*sys.argv[2:]),key=next(records(*sys.argv[2:],profile=True)))))
         sys.exit()
-    if sys.argv[1:2] in (['menu'],['live']):
+    if sys.argv[1:2]==['bind']:
+        data=bind(sys.argv[2],json.load(sys.stdin))
+    elif sys.argv[1:2] in (['menu'],['live']):
         data=menu(sys.argv[1]=='live',sys.argv[2] if len(sys.argv)>2 else None)
     else:
         data=menu() if len(sys.argv)==1 else model_for(*sys.argv[2:]) if sys.argv[1]=='model' else turns(*sys.argv[1:])

@@ -1,6 +1,8 @@
 {
   "type": "object",
   "properties": {
+    "when": {"type":"string","enum":["now","answer"]},
+    "method": {"type":"string","enum":["none","outcome"]},
     "sketch": {"type":"object","additionalProperties":false,"properties":{"before":{"type":"string"},"after":{"type":"string"},"from":{"type":"string","enum":["none","sequence","grid","focus","parallel"]},"to":{"type":"string","enum":["none","sequence","grid","focus","parallel"]},"unit":{"type":"string","enum":["book","step","item"]},"items":{"type":"array","items":{"type":"string"}}},"required":["before","after","from","to","unit","items"]},
     "mark": {"type":"string"},
     "angle": {"type":"string","enum":["none","oppose","reframe","drift","blind","choose","focus"]},
@@ -10,7 +12,8 @@
         "keep",
         "improve",
         "explore",
-        "challenge"
+        "challenge",
+        "probe"
       ]
     },
     "goal": {
@@ -27,6 +30,8 @@
     }
   },
   "required": [
+    "when",
+    "method",
     "sketch",
     "mark",
     "angle",

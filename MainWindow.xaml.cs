@@ -34,11 +34,19 @@ public record Advice(string decision,string goal,string why,string change,string
     public string? angle {get;init;}
     public string? timing {get;init;}
     public string? signal {get;init;}
+    public string? method {get;init;}
+    public string? routeReason {get;init;}
+    public string? receipt {get;init;}
+    public string? evidence {get;init;}
+    internal bool Standby => routeReason=="standby" && decision=="probe" && receipt!=null;
+    public int turns {get;init;}=-1;
+    public bool Optional => signal=="opportunity" || decision=="explore";
     public string? outcome {get;init;}
     public string? priorAngle {get;init;}
     public string? contextTag {get;init;}
-    internal string? Caption=>signal switch {
+    internal string? Caption=>outcome=="gap"?"答复还漏了这点":Standby?"先看主 AI 怎么答":decision=="probe"?"核对一下":signal switch {
         "correction"=>"我改判了","opportunity"=>"新机会","stop"=>"可以停了","drift"=>"回看目标",
+        "sycophancy"=>"AI 在顺着说","evidence_gap"=>"验证层级不足",
         _=>angle switch {
         "reframe"=>"还有条路","drift"=>"回看目标","oppose"=>"有个反例",
         "blind"=>"有个前提","choose"=>"如何取舍",_=>null
@@ -241,6 +249,8 @@ public partial class MainWindow : Window
         var box=await Task.Run(()=>NativeBox.Inspect(Box.Window,true,true,false));
         return !dismissed && IsSame(box) && box!.Text==Box.Text;
     }
+    internal RunTrace? ReviewTrace;
+    RunTrace? deepTrace,nestTrace,appendTrace;
     internal event Action? SuggestionDismissed;
     internal event Action? SuggestionCopied;
     void Dismiss(object sender,RoutedEventArgs e)
@@ -315,7 +325,7 @@ public partial class MainWindow : Window
     internal void ShowBrief(Advice advice)
     {
         if(!IsSuggestion || InPerspective)return;
-        bool risk=advice.decision=="challenge" || advice.signal is "risk" or "correction" or "drift";
+        bool risk=advice.decision is "challenge" or "probe" || advice.signal is "risk" or "correction" or "drift" or "sycophancy" or "evidence_gap";
         bool next=risk || advice.angle=="reframe" || advice.signal is "opportunity" or "stop";
         if(brief)return;
         glimpse=advice;previewOnly=false;
@@ -341,6 +351,7 @@ public partial class MainWindow : Window
             ExpandBrief();
         }
     }
+    internal event Action? BriefExpanded;
     void ExpandBrief(){
         if(!brief)return;
         brief=false;
@@ -351,6 +362,7 @@ public partial class MainWindow : Window
         PreviewKeyDown-=RevealBrief;
         Brief.Visibility=Visibility.Collapsed;
         HeaderActions.Visibility=Scroll.Visibility=AdviceFooter.Visibility=Visibility.Visible;
+        BriefExpanded?.Invoke();
     }
     public void ShowAdvice(string modelName,Advice advice)
     {
@@ -365,6 +377,8 @@ public partial class MainWindow : Window
         Status.Text=AppendNew.Visibility==Visibility.Visible
             ?(IsInsight?"填入草稿，不会发送":"保留原文，只追加补句")
             :"复制后由你决定是否使用";
+        if(advice.decision=="probe")AppendNew.Content="补入核查";
+        else if(advice.Optional)AppendNew.Content="补入想法";
         long end=advice.readyAt>0?advice.readyAt:Environment.TickCount64;
         var timing=advice.observedAt==0?"":$"  ·  {(end-advice.observedAt)/1000.0:F1} 秒";
         Status.ToolTip=$"{modelName}{timing}\n{advice.timing}".Trim();
@@ -427,6 +441,7 @@ public partial class MainWindow : Window
     }
     void ResetSource()
     {
+        BindPractice(null);
         selected=null;model=null;preference="";
         Preference.Clear(); Preference.ClearUndo();Prefs.Visibility=Visibility.Collapsed;
         PrefButton.Content="本对话偏好";
@@ -436,7 +451,7 @@ public partial class MainWindow : Window
     async void Refresh(object sender,RoutedEventArgs e)
     {
         if(loading || active!=null)return;
-        
+
         loading=true;ResetSource();Threads.ItemsSource=null;
         SelectHint.Visibility=Visibility.Visible;
         Model.Text="正在读取本机对话…";
@@ -455,7 +470,7 @@ public partial class MainWindow : Window
             if(matches.Length==1)Threads.SelectedItem=matches[0];
             else Model.Text=menu.Length==0?"没有可用的同平台对话。":"未唯一匹配，请在列表中选择当前对话。";
         }
-        catch{Model.Text="读取失败，请检查程序是否完整解压及平台本地记录。";}
+        catch{Model.Text="读取失败，请检查 Python 和平台本地记录。";}
         finally{if(Threads.SelectedIndex<0)loading=false;Enable();}
     }
     async void Choose(object sender,SelectionChangedEventArgs e)
@@ -466,6 +481,7 @@ public partial class MainWindow : Window
         try
         {
             model=await Python<string>("context.py",new[]{"model",item.provider,item.id});
+            BindPractice(item.profileKey);
             Model.Text=$"最近使用   {model}";
             if(dismissed)return;
             if(File.Exists(item.FileName))
@@ -496,7 +512,7 @@ public partial class MainWindow : Window
     }
     void TogglePref(object sender,RoutedEventArgs e)
     {
-        
+
         Prefs.Visibility=Prefs.IsVisible?Visibility.Collapsed:Visibility.Visible;
         Preference.Text=preference;
     }
@@ -519,7 +535,7 @@ public partial class MainWindow : Window
     }
     async void Start(object sender,RoutedEventArgs e)
     {
-        
+
         if(InPerspective)return;
         if(active!=null){active.Cancel();return;}
         if(!Review.IsEnabled || selected==null || model==null)return;
@@ -528,6 +544,7 @@ public partial class MainWindow : Window
         ResetReview();
         using var request=new CancellationTokenSource();
         active=request;int snapshot=version;
+        var trace=ReviewLedger.Start(Track.手动,selected.provider);
         Enable();Progress.Visibility=Visibility.Visible;
         Review.Content="停止等待";Status.Text=$"{model} 正在复核…";
         long started=Environment.TickCount64;
@@ -542,15 +559,21 @@ public partial class MainWindow : Window
         {
             if(!await Unchanged()){Status.Text="输入或对话已变化，请刷新，未提交。";return;}
             if(request.IsCancellationRequested || dismissed)return;
+            trace?.Mark(Step.请求);
             var advice=await Python<Advice>("review.py",Array.Empty<string>(),
-                new {selected.provider, selected.id,model,history,preference,draft=Box.Text},request.Token);
+                new {selected.provider, selected.id,model,history,preference,draft=Box.Text,
+                     practice=OutcomePractice.Enabled(selected.profileKey)},request.Token);
             if(snapshot!=version || request.IsCancellationRequested)return;
             if(!await Unchanged()){Status.Text="原输入已变，旧建议已丢弃。请刷新。";return;}
+            trace?.Decision(advice,Box.Text,selected.id);
             if(advice.error!=null){Status.Text=advice.error;return;}
+            ReviewTrace=trace;
+            if(IsVisible && advice.decision!="keep" && advice.draft.Trim()!=Box.Text?.Trim())trace?.Mark(Step.展示);
             Present(advice);
         }
-        catch(Exception){if(version==snapshot)Status.Text=request.IsCancellationRequested?"已取消。平台可能已计入本次用量。":"未能取得复核结果，保留原文。";}
+        catch(Exception){if(!request.IsCancellationRequested)trace?.Mark(Step.失败);if(version==snapshot)Status.Text=request.IsCancellationRequested?"已取消。平台可能已计入本次用量。":"未能取得复核结果，保留原文。";}
         finally{
+            trace?.Finish(request.IsCancellationRequested);
             elapsed.Stop();active=null;Review.Content="手动复核";Progress.Visibility=Visibility.Collapsed;Enable();
         }
     }
@@ -568,7 +591,7 @@ public partial class MainWindow : Window
             Status.Text="原话已经清楚了。"+advice.why;
             return;
         }
-        exploring=advice.decision=="explore" && !string.IsNullOrWhiteSpace(Box.Text);
+        exploring=(advice.decision is "explore" or "probe") && !string.IsNullOrWhiteSpace(Box.Text);
         Hint.Text=advice.Caption??(exploring?"多看一种可能":advice.decision=="challenge"?"换个思路试试":"可以这样说");
         Rewrite.Tag=exploring?"explore":null;
         Branch.Visibility=CopyFull.Visibility=exploring?Visibility.Visible:Visibility.Collapsed;
@@ -587,6 +610,8 @@ public partial class MainWindow : Window
         DisplayHeadline();
         Sky.State("ready");
         Phrase.Text=advice.mark??"";Excerpt.Visibility=When(Has(Phrase.Text));
+        AnswerQuote.Text=IsInsight && Has(advice.evidence)?"主 AI 原话  「"+advice.evidence+"」":"";
+        AnswerExcerpt.Visibility=When(Has(AnswerQuote.Text));
         AdviceSketch.Set(advice.sketch);
         AppendNew.Visibility=When(adopt);
         originalAdvice=advice.draft;
@@ -623,7 +648,8 @@ public partial class MainWindow : Window
             }
             if(!MayCopy)return;
             try{Clipboard.SetText(full?FullText(text):text);}
-            catch{Status.Text="剪贴板正忙，请重试。";return;}
+            catch{ReviewTrace?.Mark(Step.操作失败);Status.Text="剪贴板正忙，请重试。";return;}
+            ReviewTrace?.Mark(Step.复制);
             if(text==originalAdvice)SuggestionCopied?.Invoke();
             Dismiss(sender,e);
         }
@@ -644,6 +670,7 @@ public partial class MainWindow : Window
     internal bool ThinkingNow=>perspectiveWork!=null;
     internal bool HasPerspectiveError=>RethinkError.Visibility==Visibility.Visible;
     internal void Rebind(Anchor box)=>Box=box;
+    internal void Reopened(){if(Displayed!=null && IsVisible)deepTrace?.Mark(Step.展示);}
     void Park(object sender,RoutedEventArgs e){
         if(InPerspective && !copyPending)ParkRequested?.Invoke();
     }
@@ -662,6 +689,7 @@ public partial class MainWindow : Window
     }
     void ResetTools()
     {
+        ResetNest();
         Messages.Children.Clear();Question.Clear();Question.ClearUndo();
         Sandbox.DataContext=null;Routes.ItemsSource=null;
         ParkButton.Visibility=ChangeMode.Visibility=Reading.Visibility=Pages.Visibility=ToolsFooter.Visibility=
@@ -682,6 +710,7 @@ public partial class MainWindow : Window
         ChangeMode.IsEnabled=true;
         StartTry.IsEnabled=true;
         SubmitAsk.IsEnabled=Has(Question.Text);
+        NestControls();
     }
     void SelectPage(object sender,RoutedEventArgs e)=>Page((RadioButton)sender);
     void Page(RadioButton tab)
@@ -694,10 +723,13 @@ public partial class MainWindow : Window
         StartTry.Visibility=When(run && !done);
         ResetTry.Visibility=When(run && done);
         DiscussTry.Visibility=When(run && done && TryDecision.Visibility==Visibility.Visible);
-        ToolsFooter.Visibility=When(ask || run);
+        ToolsFooter.Visibility=When(ask || run || tab==NestTab);
         RethinkFooter.Visibility=RethinkScroll.Visibility=When(tab==PlanTab);
         LocalPrefs.Visibility=When(tab==RateTab);
         ToolStatus.Text=ask?"本次追问使用一次平台额度":done?"模拟结果 · 重选不再请求模型":"生成情境使用一次平台额度";
+        NestScroll.Visibility=When(tab==NestTab);
+        if(tab==NestTab)RenderNest(result);
+        NestControls();
         if(tab==RateTab){
             AutoLearn.IsChecked=result.Learning;
             RatingTitle.Text="这次「"+ModePicker.Name(result.mode)+"」适合你吗？";
@@ -709,6 +741,7 @@ public partial class MainWindow : Window
         if(Displayed is not Perspective result)return;
         try{
             result.SetLearning(AutoLearn.IsChecked==true);
+            (Application.Current as App)?.ClearTrialHistory();
             LocalSummary.Text=result.Feedback;
             RatingStatus.Text=result.Learning?"会参考本机的近期信号。":"已关闭并清除自动学习计数，保留手动评价。";
         }catch{AutoLearn.IsChecked=result.Learning;RatingStatus.Text="未能保存设置。";}
@@ -718,6 +751,7 @@ public partial class MainWindow : Window
         if(Displayed is not Perspective result)return;
         try{
             result.Rate(sender==Helpful);
+            deepTrace?.Mark(sender==Helpful?Step.认可:Step.否定);
             Helpful.IsEnabled=sender!=Helpful;
             Unhelpful.IsEnabled=sender!=Unhelpful;
             RatingStatus.Text=(sender==Helpful?"已记下「有帮助」。":"已记下「不适合我」。")+"可以点另一项改选。";
@@ -733,7 +767,7 @@ public partial class MainWindow : Window
         ClearRatings.Content="清除计数";KeepRatings.Visibility=Visibility.Collapsed;
         if(sender==KeepRatings)return;
         try{
-            result.ResetRatings();LocalSummary.Text=result.Feedback;
+            result.ResetRatings();(Application.Current as App)?.ClearTrialHistory();LocalSummary.Text=result.Feedback;
             Helpful.IsEnabled=Unhelpful.IsEnabled=true;
             RatingStatus.Text="已清除本平台在当前目录的反馈计数。";
         }catch{RatingStatus.Text="无法清除本机记录。";}
@@ -752,11 +786,12 @@ public partial class MainWindow : Window
         CancelPerspective();ExtraReady();
         ToolStatus.Text="已停止，平台可能已计入本次用量。";
     }
-    async void ContinueReading(string? question)
+    async void ContinueReading(string? question,string? nestStep=null)
     {
         if(ThinkingNow || Displayed is not Perspective result || dismissed)return;
         using var request=new CancellationTokenSource();
         var token=request.Token;
+        var trace=ReviewLedger.Start(nestStep!=null?Track.套娃:question!=null?Track.追问:Track.推演,Box.Platform);
         int snapshot=version;
         perspectiveWork=request;
         bool Current()=>!dismissed && perspectiveWork==request && snapshot==version && ReferenceEquals(result,Displayed);
@@ -767,21 +802,35 @@ public partial class MainWindow : Window
         }
         ChangeMode.IsEnabled=Question.IsEnabled=SubmitAsk.IsEnabled=StartTry.IsEnabled=Pages.IsEnabled=false;
         CancelExtra.Visibility=Visibility.Visible;
+        NestControls();
         ToolStatus.Text="正在核对来源…";
         try{
             if(!await Check())return;
+            trace?.Mark(Step.请求);
             var source=Box;
-            if(question!=null){
+            if(nestStep!=null){
+                if(!CanStartLayer(nestStep))return;
+                nestAttempts++;
+                ToolStatus.Text=nestStep=="branch"?"正在独立换路，未附已有答案…":nestStep=="audit"?"正在检查第一层判断…":"正在核对第二层的改动…";
+                var layer=await result.EvaluateAsync(nestStep,nestSecond,token);
+                if(!await Check())return;
+                if(Has(layer.error) || layer.step!=nestStep || !Has(layer.binding)){
+                    trace?.Mark(Step.失败);ToolStatus.Text=layer.error??"未核实本层来源，原判已保留。";return;
+                }
+                nestTrace=trace;
+                ReceiveLayer(result,layer);
+            }else if(question!=null){
                 ToolStatus.Text="另想正在回答，可收起等待。";
                 var reply=await result.AskAsync(source,question,token);
                 if(!await Check())return;
-                if(Has(reply.error) || !Has(reply.answer)){ToolStatus.Text=reply.error??"未收到完整回答。";return;}
+                if(Has(reply.error) || !Has(reply.answer)){trace?.Mark(Step.失败);ToolStatus.Text=reply.error??"未收到完整回答。";return;}
                 ChatIntro.Visibility=Visibility.Collapsed;
                 Bubble(question,true);
                 Bubble(reply.answer,false);
                 if(Has(reply.draft)){
                     var copy=new Button{Content="复制下一句",Tag=reply.draft,HorizontalAlignment=HorizontalAlignment.Right,
                         Style=(Style)FindResource("SmallAction"),Margin=new Thickness(0,0,0,10)};
+                    copy.DataContext=trace;
                     copy.Click+=CopyPerspective;
                     Bubble(reply.draft,false,copy);
                 }
@@ -792,14 +841,16 @@ public partial class MainWindow : Window
                 ToolStatus.Text="正在推演，可收起等待。";
                 var demo=await result.TryAsync(source,token);
                 if(!await Check())return;
-                if(Has(demo.error)){ToolStatus.Text=demo.error!;return;}
+                if(Has(demo.error)){trace?.Mark(Step.失败);ToolStatus.Text=demo.error!;return;}
                 Sandbox.DataContext=demo;
                 TryIntro.Visibility=StartTry.Visibility=Visibility.Collapsed;
                 TryBody.Visibility=ResetTry.Visibility=Visibility.Visible;
                 ResetExperiment(this,new RoutedEventArgs());
             }
-        }catch{if(Current())ToolStatus.Text="这次没有拿到结果，可以重试。";}
+            trace?.Mark(Step.已完成);
+        }catch{if(!token.IsCancellationRequested)trace?.Mark(Step.失败);if(Current())ToolStatus.Text=nestStep==null?"这次没有拿到结果，可以重试。":"未取得本层结果，先前的内容已保留。";}
         finally{
+            trace?.Finish(token.IsCancellationRequested);
             if(perspectiveWork==request){perspectiveWork=null;ExtraReady();}
         }
     }
@@ -948,6 +999,8 @@ public partial class MainWindow : Window
             previousOffset=Scroll.VerticalOffset;
         }
         ClearPerspective();
+        var trace=deepTrace=ReviewLedger.Start(Track.另想,Box.Platform);
+        nestTrace=null;
         HeaderActions.Visibility=Scroll.Visibility=AdviceFooter.Visibility=Visibility.Collapsed;
         FirstStep.Text=requestedMode=="auto"?"只看你的话，先独立想一版":ModePicker.Name(requestedMode)+" · 先只看你的话";
         Headline.Visibility=Visibility.Collapsed;Horizon.Height=39;
@@ -978,30 +1031,37 @@ public partial class MainWindow : Window
                 return;
             }
             if(!Current())return;
+            trace?.Mark(Step.请求);
             var result=manual
                 ?await Perspective.GetAsync(Box,request.Token,selected!,
                     History.IsChecked==true && Peek.Visibility==Visibility.Visible?history:Array.Empty<Line>(),preference,mode:requestedMode)
                 :await Perspective.GetAsync(Box,request.Token,mode:requestedMode);
             if(!Current())return;
-            if(Has(result.error)){RethinkFailure(result.error!);return;}
+            if(Has(result.error)){trace?.Mark(Step.失败);RethinkFailure(result.error!);return;}
             bool unchanged=await Unchanged();
             if(!Current())return;
             if(!unchanged){RethinkFailure("输入或对话已变化，已丢弃旧结果。",false);return;}
+            trace?.Text(result.draft,result.finding);
+            trace?.Mark(Step.独立版);
             ShowPerspective(result);
-            if(!result.canCompare)return;
+            if(IsVisible)trace?.Mark(Step.展示);
+            if(!result.canCompare){trace?.Mark(Step.已完成);return;}
             started=Environment.TickCount64;
             var reviewed=await result.CompareAsync(Box,request.Token);
             if(!Current())return;
-            if(Has(reviewed.error)){RethinkFailure(reviewed.error!);return;}
+            if(Has(reviewed.error)){trace?.Mark(Step.失败);RethinkFailure(reviewed.error!);return;}
             unchanged=await Unchanged();
             if(!Current())return;
             if(!unchanged || reviewed.alternative!=result.alternative){
                 RethinkFailure("来源或初稿已变化，已丢弃旧结果。",false);return;
             }
+            trace?.Mark(Step.对照);
             ShowPerspective(reviewed);
+            trace?.Mark(Step.已完成);
         }
-        catch(Exception){if(Current())RethinkFailure("这次未能取得结果，请稍后重试。原文没有改动。");}
+        catch(Exception){if(!request.IsCancellationRequested)trace?.Mark(Step.失败);if(Current())RethinkFailure("这次未能取得结果，请稍后重试。原文没有改动。");}
         finally{
+            trace?.Finish(request.IsCancellationRequested);
             elapsed.Stop();
             if(perspectiveWork==request)perspectiveWork=null;
         }
@@ -1112,7 +1172,7 @@ public partial class MainWindow : Window
             source.Text==Box.Text && ReferenceEquals(PerspectiveCard.DataContext,result);
         copyPending=true;ParkButton.IsEnabled=false;
         CopyAlternative.IsEnabled=CopyFollowUp.IsEnabled=false;
-        if(AskTab.IsChecked==true)ToolStatus.Text="正在核对原对话…";else RethinkStatus.Text="正在核对原对话…";
+        if(AskTab.IsChecked==true || NestTab.IsChecked==true)ToolStatus.Text="正在核对原对话…";else RethinkStatus.Text="正在核对原对话…";
         try{
             bool valid=await result.StillCurrentAsync(source,request.Token,strict:true) && Current() && await Unchanged();
             if(!Current())return;
@@ -1124,8 +1184,11 @@ public partial class MainWindow : Window
                 if(retainOnly)return;
             }
             if(!MayCopy)return;
+            var copyTrace=sender==NestCopy?nestTrace:sender is Button {DataContext:RunTrace replyTrace}?replyTrace:deepTrace;
             try{Clipboard.SetText(value);}
-            catch{if(AskTab.IsChecked==true)ToolStatus.Text="剪贴板正忙，请重试。";else RethinkStatus.Text="剪贴板正忙，请重试。";return;}
+            catch{copyTrace?.Mark(Step.操作失败);if(AskTab.IsChecked==true || NestTab.IsChecked==true)ToolStatus.Text="剪贴板正忙，请重试。";else RethinkStatus.Text="剪贴板正忙，请重试。";return;}
+            copyTrace?.Mark(Step.复制);
+            if(sender==NestCopy){ToolStatus.Text="本层建议已复制，未发送。";return;}
             if(sender==CopyAlternative || sender==CopyFollowUp)result.RecordCopy();
             Dismiss(sender,e);
         }
@@ -1156,7 +1219,7 @@ public partial class MainWindow : Window
     void Help(object sender,RoutedEventArgs e)
     {
         HelpOpen=true;
-        try { MessageBox.Show(this,"另想只请当前对话所属平台的模型复核。Codex 对话使用 Codex，AGY 对话使用 AGY。工作和个人项目都可用，草稿、偏好及启用的前文会发给对应平台，占用平台额度。请勿输入凭据和私密账本。\n\n平时会自动选角度，有重要发现时短暂显示，移入正文就能展开。答后会参考上次风险和暂缓的思路，有新证据时复核改判。默认只加密保存本机统计，卡内偏好可关闭。没有关键发现就不打断。想深入时点「另想一下」，先只看你的话写出独立版，再和已授权的 AI 回答对照。每次最多使用两次平台额度。对照中可以提前停止，核对来源后保留独立版。复制前也会核对当前对话。深入思考结束后可临时换思路，点击收起会在后台继续。卡内每次追问或生成推演各用一次额度，点击推演中的选项不再请求模型。右侧入口和实时卡沿用实时前文设置，手动页只附勾选的近期问答。\n\n开启答后独立建议和实时前文后，Codex 在前台对话刚答完或打开最近 20 分钟内已答完的对话时，空框下独立看一次。有新发现才显示追问，开始输入即收起。3 分钟内可结合这条意见复核新稿。占用平台额度，可在托盘单独关闭答后独立建议。关闭实时建议或实时前文也会停用。\n\n可从托盘开启 Codex 边写边预判。中文长句成段后，可能在打字中提前提交一次已写文字。继续往后写，停笔时模型会按最新全文修正初判。删改前文、换对话或失焦会丢弃初判。可能多用额度，可在托盘关闭，恢复停笔后再复核。\n\n开启实时前文后，Codex 附当前对话的用户正文与正式答复，过长或过滤后显示前文节选。最近 3 个对话各用一个空白来源，同一次输入的初判和修订共用一个临时分支，结束即释放。服务端复用显示缓存的输入 token 数和总数。AGY 可能另存记录，默认不附前文。\n\n收起自动建议后，原文未变时，3 分钟内点右侧入口可再看。切换对话或离开窗口会清除。选择「只提醒」不自动展开，仍使用平台额度。托盘选项会保存在本机，暂停只在本次生效。手动复核只附你勾选预览的近期问答。点山水查看现有建议。高级复核与偏好在托盘中，也可按 Ctrl + Alt + J。示意图可拖动或点击切换。只有点「采纳」才会尝试追加文字，原框未变时可在 15 秒内撤回。另想不会代发。","另想"); }
+        try { MessageBox.Show(this,"另想只请当前对话所属平台的模型复核。Codex 对话使用 Codex，AGY 对话使用 AGY。请仅用于获准提交给该平台的内容，草稿、偏好及启用的前文会发给对应平台，占用平台额度。请勿输入凭据和私密账本。\n\n平时会自动选角度，有重要发现时短暂显示，移入正文就能展开。答后会参考最初目标、上次风险、未验证前提和暂缓的思路，识别目标漂移、AI 迎合与完成度验证缺口，有新证据时复核改判。默认在本机加密记录复核阶段、用时、判断类别和交互结果，保留 30 天内最近 2000 轮。托盘「自动评分表」可暂停或清除，不存草稿、答复或录音。没有关键发现就不打断。想深入时点「另想一下」，先只看你的话写出独立版，再和已授权的 AI 回答对照。每次最多使用两次平台额度。对照中可以提前停止，核对来源后保留独立版。复制前也会核对当前对话。深入思考结束后可临时换思路，点击收起会在后台继续。卡内每次追问或生成推演各用一次额度，点击推演中的选项不再请求模型。右侧入口和实时卡沿用实时前文设置，手动页只附勾选的近期问答。\n\n开启答后独立建议和对应平台实时前文后，Codex 与 AGY 均可在前台对话刚答完或打开最近 20 分钟内已答完的对话时，空框下独立看一次。有新发现才显示追问，开始输入即收起。3 分钟内可结合这条意见复核新稿。占用平台额度，可在托盘单独关闭答后独立建议。\n\nCodex 可从托盘开启边写边预判。中文长句成段后，可能在打字中提前提交一次已写文字。继续往后写，停笔时模型会按最新全文修正初判。删改前文、换对话或失焦会丢弃初判。可能多用额度，可在托盘关闭，恢复停笔后再复核。\n\n开启前文后，Codex 附当前对话的用户正文与正式答复，过长或过滤后显示前文节选。启用 AGY 后，平台和 CLI 可能保留记录。最近 3 个对话复用本地前文缓存。\n\n收起自动建议后，原文未变时，3 分钟内点右侧入口可再看。切换对话或离开窗口会清除。选择「只提醒」不自动展开，仍使用平台额度。托盘选项会保存在本机，暂停只在本次生效。手动复核只附你勾选预览的近期问答。点山水查看现有建议。高级复核与偏好在托盘中，也可按 Ctrl + Alt + J。示意图可拖动或点击切换。只有点「采纳」才会尝试追加文字，原框未变时可在 15 秒内撤回。另想不会代发。","另想"); }
         finally { HelpOpen=false; }
     }
 }

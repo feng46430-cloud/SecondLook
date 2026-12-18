@@ -2,7 +2,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <Version>1.0.0-rc.1</Version>
+    <Version>1.0.0-rc.2</Version>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
@@ -12,10 +12,16 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="tests\**\*.cs;VoiceEngine.cs;VoiceStream.cs"/>
+    <None Include="local\speech\SecondLook.Voice.exe" Link="SecondLook.Voice.exe" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true"/>
     <Reference Include="Interop.Automation"><HintPath>local\Interop.Automation.dll</HintPath></Reference>
-    <None Update="context.py;continuity.py;review.py;review.txt;review.schema.json;live_codex.py;live.txt;perspective.py;perspective.txt;perspective.schema.json;compare.txt;compare.schema.json;directions.json;discussion.txt;discussion.schema.json;experiment.txt;experiment.schema.json;agy-readonly-settings.json;doctor.py" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true"/>
+    <None Update="pulse.py;outcome.txt;live_agy.py;nesting.py;nesting.schema.json;context.py;continuity.py;review.py;review.txt;review.schema.json;live_codex.py;live.txt;perspective.py;perspective.txt;perspective.schema.json;compare.txt;compare.schema.json;directions.json;discussion.txt;discussion.schema.json;experiment.txt;experiment.schema.json;agy-readonly-settings.json;doctor.py" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true"/>
   </ItemGroup>
   <Target Name="ImportAutomation" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('local\Interop.Automation.dll')">
     <Exec Command="&quot;$(MSBuildProgramFiles32)\Microsoft SDKs\Windows\v10.0A\bin\NETFX 4.8 Tools\x64\TlbImp.exe&quot; &quot;$(SystemRoot)\System32\UIAutomationCore.dll&quot; /out:local\Interop.Automation.dll /namespace:NativeUI /silent"/>
+  </Target>
+  <Target Name="BuildVoice" BeforeTargets="PrepareForBuild" Inputs="VoiceEngine.cs;SecondLook.csproj" Outputs="local\speech\SecondLook.Voice.exe">
+    <MakeDir Directories="local\speech"/>
+    <Exec Command="&quot;$(SystemRoot)\Microsoft.NET\Framework64\v4.0.30319\csc.exe&quot; /nologo /codepage:65001 /optimize+ /r:&quot;$(MSBuildProgramFiles32)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\System.Speech.dll&quot; /out:local\speech\SecondLook.Voice.exe VoiceEngine.cs"/>
   </Target>
 </Project>

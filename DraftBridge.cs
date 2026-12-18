@@ -87,6 +87,7 @@ internal static class DraftBridge
 public partial class MainWindow
 {
     internal bool Inserting {get;private set;}
+    internal event Action<Anchor>? DraftConfirmed;
     DraftBridge.Change? inserted;
     internal bool Confirming=>inserted!=null;
     long expires;
@@ -134,10 +135,14 @@ public partial class MainWindow
             var change=await Task.Run(()=>DraftBridge.Apply(src,h,extra,null,lifetime.Token));
             if(dismissed)return;
             if(change==null){
+                (deep?deepTrace:ReviewTrace)?.Mark(Step.操作失败);
                 if(!deep)ClipTools.Tag="fallback";
                 status.Text="未确认写入，请检查原框或用复制。";return;
             }
             inserted=change;Box=change.Next;
+            appendTrace=deep?deepTrace:ReviewTrace;
+            appendTrace?.Mark(Step.补入);
+            DraftConfirmed?.Invoke(Box);
             expires=Environment.TickCount64+15000;
             Scroll.Visibility=Reading.Visibility=Headline.Visibility=AdviceFooter.Visibility=RethinkFooter.Visibility=
                 ToolsFooter.Visibility=HeaderActions.Visibility=RethinkBack.Visibility=ParkButton.Visibility=ChangeMode.Visibility=Visibility.Collapsed;
@@ -156,11 +161,14 @@ public partial class MainWindow
         try{
             var reverted=await Task.Run(()=>DraftBridge.Apply(src,h,"",change,lifetime.Token));
             if(dismissed)return;
+            if(reverted!=null){appendTrace?.Mark(Step.撤回);Box=reverted.Next;DraftConfirmed?.Invoke(Box);}
+            else appendTrace?.Mark(Step.撤回未确认);
             ReceiptText.Text=reverted==null?"无法确认撤回，请检查原框。":"已撤回，原文保留";
             Hint.Text="另想";
             await Task.Delay(850);
             if(!dismissed)Close();
-        }finally{Inserting=false;}
+        }catch{appendTrace?.Mark(Step.撤回未确认);ReceiptText.Text="无法确认撤回，请检查原框。";}
+        finally{Inserting=false;}
     }
 }
 

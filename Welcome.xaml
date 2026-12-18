@@ -25,7 +25,7 @@
      <CheckBox Name="History" Content="实时附 Codex 前文" Margin="0,0,7,5"/>
      <CheckBox Name="Experimental" Content="启用 AGY（实验性）" Margin="0,0,0,5"/>
     </WrapPanel>
-    <TextBlock Style="{StaticResource TideText}" Foreground="{StaticResource Sub}" FontSize="13" LineHeight="21" Margin="0,5,0,15" Text="AGY 可能另存记录。偏好和统计在本机加密保存。以后可从系统托盘调整、暂停或撤销授权。"/>
+    <TextBlock Style="{StaticResource TideText}" Foreground="{StaticResource Sub}" FontSize="13" LineHeight="21" Margin="0,5,0,15" Text="AGY 可能另存记录。默认加密保存本机复核阶段和耗时，不含原文。开启前文后可能另存加密的目标与风险摘要。以后可从系统托盘调整、暂停或撤销授权。"/>
     <Grid>
      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
      <Button Content="先退出" IsCancel="True" Background="Transparent" Padding="9,10"/>

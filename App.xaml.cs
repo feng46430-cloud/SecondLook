@@ -58,6 +58,7 @@ public partial class App : Application
         window.Rebind(box);
         nudge!.Hide();nudge.SetRecall(null);
         Nudge.Place(window,box);
+        window.Reopened();
         return true;
     }
 
@@ -70,23 +71,36 @@ public partial class App : Application
     long missingSince,chipActivatedAt;
     Forms.ToolStripMenuItem? quietItem;
     static readonly string OptionsFile=Path.Combine(Community.Data,"options.json");
-    record Options(int Consent,bool Automatic,bool Quiet,bool Early,bool After,bool CodexContext,bool AgyContext,bool Agy);
+    record Options(int Consent,bool Automatic,bool Quiet,bool Early,bool After,bool CodexContext,bool AgyContext,bool Agy,bool SkipDraft,bool Reduce);
     bool LoadOptions()
     {
         try{
-            if(File.Exists(OptionsFile) && JsonSerializer.Deserialize<Options>(File.ReadAllBytes(OptionsFile)) is { Consent:1 } o){
+            if(File.Exists(OptionsFile) && JsonSerializer.Deserialize<Options>(File.ReadAllBytes(OptionsFile)) is { Consent:2 } o){
                 (automatic,quiet,live.EarlyReview,live.AfterAnswer,live.CodexContext,live.AgyContext,Community.Agy)=
                     (o.Automatic,o.Quiet,o.Early,o.After,o.CodexContext,o.AgyContext && o.Agy,o.Agy);
+                live.SkipDraft=o.SkipDraft;live.ReduceDrafts=o.Reduce;
                 return true;
             }
         }catch{}
         var start=new Welcome();
         if(start.ShowDialog()!=true)return false;
+        // A new grant must never inherit optional features from an earlier one.
+        try{ResetOptionalGrants();}
+        catch{
+            MessageBox.Show("无法重置可选功能授权。请检查本机设置目录权限后重试。","另想");
+            return false;
+        }
         automatic=start.Automatic;
         Community.Agy=start.Experimental.IsChecked==true;
         live.CodexContext=automatic && start.History.IsChecked==true;
         live.EarlyReview=live.AfterAnswer=live.AgyContext=false;
         return SaveOptions();
+    }
+    static void ResetOptionalGrants()
+    {
+        foreach(var file in new[]{"direct-idea.enabled","follow-voice.enabled"})
+            try{File.Delete(Path.Combine(Community.Data,file));}
+            catch(DirectoryNotFoundException){}
     }
     bool SaveOptions()
     {
@@ -94,7 +108,7 @@ public partial class App : Application
         try{
             Directory.CreateDirectory(Path.GetDirectoryName(OptionsFile)!);
             File.WriteAllBytes(temp,JsonSerializer.SerializeToUtf8Bytes(
-                new Options(1,automatic,quiet,live.EarlyReview,live.AfterAnswer,live.CodexContext,live.AgyContext,Community.Agy)));
+                new Options(2,automatic,quiet,live.EarlyReview,live.AfterAnswer,live.CodexContext,live.AgyContext,Community.Agy,live.SkipDraft,live.ReduceDrafts)));
             File.Move(temp,OptionsFile,true);
             return true;
         }catch{
@@ -102,6 +116,7 @@ public partial class App : Application
             return false;
         }
     }
+    internal void ClearTrialHistory()=>live.Reset(stopClient:true);
     public bool Quiet=>quiet;
     public void SetQuiet(bool value)
     {
@@ -116,7 +131,7 @@ public partial class App : Application
     {
         Forget();automatic=enabled;SaveOptions();
         if(autoItem!=null)autoItem.Checked=enabled;
-        live.Reset(stopClient:!enabled);
+        live.ResetFor(StopReason.设置变化,!enabled);
         nudge?.Hide();
         if(panel?.IsSuggestion==true)panel.Close();
     }
@@ -144,6 +159,10 @@ public partial class App : Application
         HwndSource.FromHwnd(handle).AddHook(Hotkey);
         var key=RegisterHotKey(handle,1,0x4003,0x4A);
         tray=new Forms.NotifyIcon{Icon=System.Drawing.SystemIcons.Information,Text=key?"另想  ·  Ctrl Alt J 高级复核与偏好，右键设置":"另想  ·  右键设置实时建议",Visible=true};
+
+        if(desktop.ToString().Equals("Default",StringComparison.OrdinalIgnoreCase))
+            ReviewLedger.Current=new ReviewLedger(Path.GetDirectoryName(OptionsFile)!);
+        live.Rhythm=new UsageRhythm(Path.GetDirectoryName(OptionsFile)!);
         var menu=new Forms.ContextMenuStrip();
         autoItem=new Forms.ToolStripMenuItem("实时建议 · 使用平台额度"){Checked=automatic,CheckOnClick=true};
         autoItem.Click+=(_,_)=>SetAutomatic(autoItem.Checked);
@@ -157,20 +176,40 @@ public partial class App : Application
         menu.Items.Add(new Forms.ToolStripSeparator());
         var early=new Forms.ToolStripMenuItem("Codex 边写边预判（可能多用额度）"){Checked=live.EarlyReview,CheckOnClick=true};
         early.Click+=(_,_)=>{
-            live.Reset();live.EarlyReview=early.Checked;SaveOptions();
+            live.ResetFor(StopReason.设置变化);live.EarlyReview=early.Checked;SaveOptions();
             if(panel?.IsSuggestion==true)panel.Close();
             nudge.Hide();
         };
+        var skip=new Forms.ToolStripMenuItem("跳过草稿自动复核"){Checked=live.SkipDraft,CheckOnClick=true,
+            ToolTipText="输入时不自动把草稿交给模型，发出前不会自动提醒。答后建议仍需启用下方的答后和对应平台前文开关，仍会使用额度。"};
+        var reduce=new Forms.ToolStripMenuItem("验收讨论 · 按表现少查一次"){Checked=live.ReduceDrafts,CheckOnClick=true,
+            ToolTipText="同一对话两次独立补齐后，下一次同类讨论只查答复，随后恢复。仅在自动学习、答后建议和对应平台前文开启时有效。"};
+        reduce.Click+=(_,_)=>{
+            live.Reset(stopClient:true);
+            live.ReduceDrafts=reduce.Checked;SaveOptions();
+            if(panel?.IsSuggestion==true)panel.Close();
+            nudge.Hide();
+        };
+        early.Enabled=!live.SkipDraft;
+        skip.Click+=(_,_)=>{
+            live.Reset(stopClient:true);
+            live.SkipDraft=skip.Checked;early.Enabled=!live.SkipDraft;reduce.Enabled=!live.SkipDraft && live.AfterAnswer;SaveOptions();
+            if(panel?.IsSuggestion==true)panel.Close();
+            nudge.Hide();
+        };
+        reduce.Enabled=!live.SkipDraft && live.AfterAnswer;
+        menu.Items.Add(reduce);
+        menu.Items.Add(skip);
         menu.Items.Add(early);
-        var after=new Forms.ToolStripMenuItem("Codex 答后独立建议（空框时使用额度）"){Checked=live.AfterAnswer,CheckOnClick=true};
+        var after=new Forms.ToolStripMenuItem("答后独立建议（空框时使用额度）"){Checked=live.AfterAnswer,CheckOnClick=true};
         after.Click+=(_,_)=>{
-            live.Reset();live.AfterAnswer=after.Checked;SaveOptions();
+            live.Reset(stopClient:true);live.AfterAnswer=after.Checked;reduce.Enabled=!live.SkipDraft && live.AfterAnswer;SaveOptions();
             if(panel?.IsSuggestion==true)panel.Close();
             nudge.Hide();
         };
         menu.Items.Add(after);
         var codexContext=new Forms.ToolStripMenuItem("Codex 实时建议附带当前对话"){Checked=live.CodexContext,CheckOnClick=true};
-        var agyContext=new Forms.ToolStripMenuItem("AGY 实时附前文（可能另存记录）"){Checked=live.AgyContext,CheckOnClick=true};
+        var agyContext=new Forms.ToolStripMenuItem("AGY 实时建议附带当前对话（可能另存记录）"){Checked=live.AgyContext,CheckOnClick=true};
         void ContextChanged(object? sender,EventArgs args)
         {
             live.Reset(stopClient:true);
@@ -183,12 +222,30 @@ public partial class App : Application
         agyContext.Click+=ContextChanged;
         menu.Items.Add(codexContext);
         if(Community.Agy)menu.Items.Add(agyContext);
+        AddPulseSwitch(menu);
+        AddVoiceSwitch(menu);
+        menu.Items.Add("本次实时复核统计",null,(_,_)=>Forms.MessageBox.Show(voice.Summary+live.Summary,
+            "另想 · 本次运行",Forms.MessageBoxButtons.OK,Forms.MessageBoxIcon.Information));
+        if(ReviewLedger.Current is {} book){
+            book.Begin(Track.运行,"local")?.Mark(Step.启动);
+            ScoreWindow? report=null;
+            menu.Items.Add("自动评分表…",null,(_,_)=>{
+                if(report!=null){report.Activate();return;}
+                report=new ScoreWindow(book);
+                report.Closed+=(_,_)=>report=null;
+                report.Show();
+            });
+            var cleanup=new DispatcherTimer{Interval=TimeSpan.FromHours(1)};
+            cleanup.Tick+=(_,_)=>book.Prune();
+            cleanup.Start();
+        }
+        menu.Items.Add("本机使用节奏…",null,(_,_)=>ShowRhythm());
         menu.Items.Add(new Forms.ToolStripSeparator());
         var pause=menu.Items.Add("暂停");
-        pause.Click+=(_,_)=>{live.Reset(stopClient:true);Forget();paused=!paused;pause.Text=paused?"恢复":"暂停";panel?.Close();nudge.Hide();};
+        pause.Click+=(_,_)=>{live.ResetFor(StopReason.暂停,true);Forget();paused=!paused;ReviewLedger.Start(Track.运行,"local")?.Mark(paused?Step.暂停:Step.恢复);pause.Text=paused?"恢复":"暂停";panel?.Close();nudge.Hide();};
         menu.Items.Add("撤销授权并退出",null,(_,_)=>{
-            paused=true;timer.Stop();live.Reset(stopClient:true);Forget();panel?.Close();nudge.Hide();
-            try{File.Delete(OptionsFile);}
+            paused=true;timer.Stop();EndVoice();live.Reset(stopClient:true);Forget();panel?.Close();nudge.Hide();
+            try{File.Delete(OptionsFile);ResetOptionalGrants();}
             catch{MessageBox.Show("无法移除授权设置。再次使用前请手动删除 "+OptionsFile,"另想");}
             Shutdown();
         });
@@ -197,12 +254,13 @@ public partial class App : Application
         nudge.Asked+=()=>OpenPanel(false);
         nudge.RethinkRequested+=()=>OpenPanel(false,true);
         nudge.Stopped+=live.StopCurrent;
+        nudge.IdeaDismissed+=live.DropPulse;
         live.Expired+=()=>{if(panel?.IsInsight==true)panel.RetireAdvice();};
         live.DraftExpired+=()=>{
             if(panel is {IsSuggestion:true,InPerspective:false} stale)stale.RetireAdvice();
         };
         live.Ready+=(box,model,advice)=>{
-            if(panel==null && !opening && automatic && !paused && !quiet && !Nudge.CoversReader(box) &&
+            if(!voice.Active && panel==null && !opening && automatic && !paused && !quiet && !Nudge.CoversReader(box) &&
                NativeBox.GetForegroundWindow()==box.Window && live.Find(box) is {} result)
                 ShowPanel(box,result,brief:true);
         };
@@ -237,7 +295,7 @@ public partial class App : Application
     }
     async void OpenPanel(bool manual,bool rethink=false,string? mode=null)
     {
-        if(paused || opening || nudge==null || (!manual && !rethink && live.Waiting))return;
+        if(paused || opening || voice.Active || nudge==null || (!manual && !rethink && live.Waiting))return;
         if(panel!=null){panel.Close();return;}
         opening=true;
         try{
@@ -284,7 +342,7 @@ public partial class App : Application
                 if(fresh==null || paused || panel!=null || NativeBox.GetForegroundWindow()!=hwnd ||
                     !ReferenceEquals(live.Find(fresh),result))return;
                 box=fresh;
-            }else live.Reset();
+            }else live.ResetFor(StopReason.打开面板);
             ShowPanel(box,result,rethink,mode??"auto",advanced:manual);
         }finally{opening=false;}
     }
@@ -296,10 +354,25 @@ public partial class App : Application
         var current=panel=new MainWindow(box,rethink,mode);
         current.ParkRequested+=()=>Park(current);
         if(result!=null){
-            current.SuggestionDismissed+=()=>live.Snooze(result);
+            current.ReviewTrace=result.Trace;
+            current.SuggestionDismissed+=()=>{result.Trace?.Mark(Step.关闭);live.Snooze(result);};
             current.SuggestionCopied+=()=>live.Copied(result);
+            current.DraftConfirmed+=live.Adopted;
             current.VerifySource=()=>live.Verify(current.Box,result,true);
             current.ShowAdvice(result.Model,result.Card);
+            if(result.Card.method=="outcome")current.BindPractice(result.Thread.profileKey);
+            current.ContentRendered+=(_,_)=>{
+                if(current==panel && current.IsVisible){
+                    result.Trace?.Mark(Step.展示);
+                    if(!brief)result.Trace?.Mark(Step.展开);
+                }
+                live.Opened(result);
+                if(current==panel && current.IsVisible)live.RhythmVisible(result,!brief);
+            };
+            current.BriefExpanded+=()=>{
+                if(current==panel && current.IsVisible)result.Trace?.Mark(Step.展开);
+                if(current==panel && current.IsVisible)live.RhythmVisible(result,true);
+            };
             if(result.Edit!=null)current.RestoreEdit(result.Edit);
             else if(brief)current.ShowBrief(result.Card);
         }
@@ -327,7 +400,7 @@ public partial class App : Application
     }
     async void Tick(object? sender,EventArgs e)
     {
-        if(paused || busy || opening || nudge==null || panel?.ModeOpen==true)return;
+        if(paused || busy || opening || voice.Active || nudge==null || panel?.ModeOpen==true)return;
         if(parked!=null && Environment.TickCount64-parkedAt>600000)Forget();
         busy=true;
         try{
@@ -359,7 +432,7 @@ public partial class App : Application
                 {MissingSource(current);return;}
                 if(!current.IsSame(box)){
                     if(current.InPerspective){Park(current);return;}
-                    current.Close();live.Reset();return;
+                    current.Close();live.ResetFor(StopReason.绑定变化);return;
                 }
                 if(box.Text==null){MissingSource(current);return;}
                 missingSince=0;
@@ -405,11 +478,11 @@ public partial class App : Application
                 if(eligible!=null)return (eligible,(Anchor?)null);
                 return ((Anchor?)null,NativeBox.Inspect(hwnd,false,false,false));
             });
-            if(panel!=null || opening)return;
+            if(panel!=null || opening || voice.Active)return;
             if(paused || enabled!=automatic || NativeBox.GetForegroundWindow()!=hwnd)
-            {live.Reset();nudge.Hide();return;}
+            {live.ResetFor(paused||enabled!=automatic?StopReason.设置变化:StopReason.窗口变化);nudge.Hide();return;}
             if(anchor==null){
-                live.Reset();
+                live.ResetFor(expected!=null && hwnd!=expected.Window?StopReason.窗口变化:StopReason.输入源失效);
                 if(visible==null){nudge.Hide();return;}
                 nudge.SetStatus(enabled?"另想":"手动建议",null,0,enabled);
                 Nudge.Place(nudge,visible);
@@ -418,25 +491,38 @@ public partial class App : Application
             if(enabled)
             {
                 await live.Bind(anchor);
-                if(panel!=null || opening || paused || !automatic || NativeBox.GetForegroundWindow()!=hwnd)return;
+                if(panel!=null || opening || voice.Active || paused || !automatic || NativeBox.GetForegroundWindow()!=hwnd)return;
                 if(live.Eligible && expected==null && anchor.Text==null)
                 {
                     anchor=await Task.Run(()=>NativeBox.Inspect(hwnd,true,true,true,anchor));
-                    if(anchor==null || paused || panel!=null || !automatic){live.Reset();return;}
+                    if(anchor==null || paused || panel!=null || voice.Active || !automatic){live.Reset();return;}
                 }
                 live.Observe(anchor);
             }
             if(panel!=null || opening || paused)return;
+            if(enabled && live.PulseFor(anchor) is string idea){
+                if(NativeBox.GetForegroundWindow()!=anchor.Window){live.ResetFor(StopReason.窗口变化);nudge.Hide();return;}
+                nudge.ShowIdea(idea);
+                Nudge.Place(nudge,anchor);
+                if(nudge.IsVisible)live.PulseShown();
+                return;
+            }
             // Idle and completed reviews collapse to the same right-side entry.
             nudge.SetStatus(enabled?(live.Caption=="实时建议"?"另想 · 就绪":live.Caption):"手动建议",
                 enabled?live.Detail:null,live.Seconds,enabled,live.Waiting);
             Nudge.Place(nudge,anchor);
-        }catch{live.Reset();nudge.Hide();}finally{busy=false;}
+            if(enabled && anchor.Text=="" && nudge.IsVisible &&
+               NativeBox.GetForegroundWindow()==anchor.Window)
+                live.RhythmDocked();
+        }catch{ReviewLedger.Current?.Issue("local",Step.窗口轮询异常);live.Reset();nudge.Hide();}finally{busy=false;}
     }
     protected override void OnExit(ExitEventArgs e)
     {
-        timer.Stop();parked=null;live.Reset(stopClient:true);tray?.Dispose();
+        voiceTimer.Stop();voice.Stop();
+        timer.Stop();parked=null;live.ResetFor(StopReason.退出,true);tray?.Dispose();
         if(handle!=IntPtr.Zero)UnregisterHotKey(handle,1);
+        ReviewLedger.Start(Track.运行,"local")?.Mark(Step.退出);
+        ReviewLedger.Current?.Pending.Wait(1500);
         single?.Dispose();
         base.OnExit(e);
     }

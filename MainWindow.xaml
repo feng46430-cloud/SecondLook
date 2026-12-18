@@ -59,7 +59,7 @@
       </DockPanel>
       <WrapPanel Margin="0,12,0,0">
        <CheckBox Content="手动附近期问答" ToolTip="适用于本页的手动复核和另想一下。实时建议的前文开关在托盘菜单。" Name="History" Click="ReadContext" VerticalAlignment="Center" Margin="0,3,6,3"/>
-       <CheckBox Content="实时建议" ToolTip="在已匹配的同平台对话中，停笔后自动使用平台额度，切换为手动则需点按" Name="Auto" Click="Arm" VerticalAlignment="Center" Margin="0,3,6,3"/>
+       <CheckBox Content="实时建议" ToolTip="按托盘中的草稿、答后及前文设置自动复核，使用平台额度。关闭后需手动点按。" Name="Auto" Click="Arm" VerticalAlignment="Center" Margin="0,3,6,3"/>
        <Button Content="本对话偏好" Click="TogglePref" Padding="8,6" FontSize="13.5" Name="PrefButton"/>
       </WrapPanel>
       <Expander x:Name="Peek" Visibility="Collapsed" Header="本次附带的内容" Margin="0,9,0,0">
@@ -94,6 +94,9 @@
        </StackPanel>
       </Grid>
       <Border HorizontalAlignment="Left" x:Name="Excerpt" Visibility="Collapsed" Background="#FFF0C9" CornerRadius="7" Margin="0,0,0,11" Padding="9,4"><TextBlock Name="Phrase" Foreground="#765027" FontSize="14"/></Border>
+      <Border x:Name="AnswerExcerpt" Visibility="Collapsed" CornerRadius="9" Padding="11,8" Margin="0,0,0,12" Background="#FFF3E2">
+       <TextBlock Name="AnswerQuote" Foreground="#77512A" TextWrapping="Wrap" FontSize="14" LineHeight="22"/>
+      </Border>
       <local:SketchView x:Name="AdviceSketch"/>
       <Border x:Name="Rewrite" BorderThickness="1" CornerRadius="14" Padding="15,10,15,13">
        <Border.Style>
@@ -139,6 +142,18 @@
      </StackPanel>
     </Border>
 
+    <Expander Name="MethodPanel" Visibility="Collapsed" Header="留下方法 · 指标过了，目标达到了吗？" Margin="3,12,3,6" Foreground="#185A50" FontSize="14">
+     <Border Background="#EDF5F1" CornerRadius="12" Padding="14,10" Margin="0,8,0,0">
+      <StackPanel>
+       <TextBlock Name="PracticeRule" TextWrapping="Wrap" FontSize="14" LineHeight="23"/>
+       <WrapPanel Margin="0,7,0,6">
+        <CheckBox Name="RememberPractice" Click="SetPractice" Content="本目录记住这一招" VerticalAlignment="Center" Margin="0,0,14,0"/>
+        <Button Content="复制给主 AI" Click="CopyPractice" Style="{StaticResource SmallAction}" ToolTip="只复制这段通用方法，不发送"/>
+       </WrapPanel>
+       <TextBlock Name="PracticeStatus" TextWrapping="Wrap" FontSize="13" LineHeight="21" Foreground="{StaticResource Sub}"/>
+      </StackPanel>
+     </Border>
+    </Expander>
    </StackPanel>
   </ScrollViewer>
   <DockPanel Name="Receipt" Visibility="Collapsed" Grid.Row="2" Margin="22,16,22,18">
@@ -173,8 +188,9 @@
   </DockPanel>
   <DockPanel Grid.Row="1" Name="Reading" Visibility="Collapsed">
    <Border DockPanel.Dock="Top" Name="Pages" Visibility="Collapsed" Background="#E7EFEC" CornerRadius="12" Padding="3" Margin="23,15,23,0">
-    <UniformGrid Columns="4">
+    <UniformGrid Columns="5">
      <RadioButton Style="{StaticResource PageTab}" Content="看方案" Name="PlanTab" Click="SelectPage" IsChecked="True"/>
+     <RadioButton Style="{StaticResource PageTab}" Content="套娃" Name="NestTab" Click="SelectPage" ToolTip="另想评审自己的判断，逐层选择，不自动请求"/>
      <RadioButton Style="{StaticResource PageTab}" Content="追问" Name="AskTab" Click="SelectPage"/>
      <RadioButton Style="{StaticResource PageTab}" Content="推演" Name="TryTab" Click="SelectPage"/>
      <RadioButton Style="{StaticResource PageTab}" Content="偏好" Name="RateTab" Click="SelectPage"/>
@@ -269,6 +285,85 @@
     </StackPanel>
    </StackPanel>
   </ScrollViewer>
+  <ScrollViewer Name="NestScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="23,14,15,0">
+   <StackPanel Margin="1,0,7,8">
+    <DockPanel Margin="0,0,0,9">
+     <Border DockPanel.Dock="Right" Padding="10,3" CornerRadius="11" Background="#E2F1EA">
+      <TextBlock Name="NestLevel" Foreground="{StaticResource Sea}" FontSize="13"/>
+     </Border>
+     <TextBlock Name="NestTitle" FontSize="18" FontWeight="Medium" VerticalAlignment="Center"/>
+    </DockPanel>
+    <StackPanel Name="NestIntro">
+     <TextBlock Text="能逐项核对，先验原稿。担心漏项就评审，想看不同解法就换路。最多再走两层，每层都由你启动。" Foreground="{StaticResource Sub}" LineHeight="23" Margin="0,0,0,12"/>
+     <Border CornerRadius="12" Background="#ECF6F1" Padding="14,11" Margin="0,0,0,9">
+      <StackPanel>
+       <TextBlock Text="评审原判" Foreground="{StaticResource Sea}" FontWeight="Medium"/>
+       <TextBlock Text="让另想检查自己的假设，找一个足以改变做法的反例。原判站得住，就停下来。" LineHeight="23" Margin="0,4,0,0"/>
+      </StackPanel>
+     </Border>
+     <Border CornerRadius="12" Background="#EFF4FC" Padding="14,11" Margin="0,0,0,9">
+      <StackPanel>
+       <TextBlock Text="独立换路" Foreground="{StaticResource ExploreInk}" FontWeight="Medium"/>
+       <TextBlock Text="只看你的原话、草稿和偏好，先独立设计另一种办法。下一层再把两版放到一起比。" LineHeight="23" Margin="0,4,0,0"/>
+      </StackPanel>
+     </Border>
+    </StackPanel>
+    <StackPanel Name="NestResult" Visibility="Collapsed">
+     <TextBlock Name="NestFinding" LineHeight="26" FontSize="17" FontWeight="Medium" Margin="0,0,0,10"/>
+     <Border Name="NestQuoteBand" Padding="11,7" Background="#FFF3E2" CornerRadius="9" Margin="0,0,0,10">
+      <TextBlock Name="NestQuote" Foreground="#77512A" FontSize="14" LineHeight="21"/>
+     </Border>
+     <Border Padding="13,10" Background="#EAF5F0" CornerRadius="12" Margin="0,0,0,10">
+      <StackPanel>
+       <DockPanel>
+        <Button Name="NestCopy" DockPanel.Dock="Right" Content="复制建议" Style="{StaticResource SmallAction}" Click="CopyPerspective" Background="White" ToolTip="只复制本层做法，不改原稿"/>
+        <TextBlock Name="NestActionTitle" Foreground="{StaticResource Sea}" FontSize="14" FontWeight="Medium" VerticalAlignment="Center"/>
+       </DockPanel>
+       <TextBlock Name="NestAction" FontSize="16" LineHeight="24" Margin="0,5,0,1"/>
+      </StackPanel>
+     </Border>
+     <TextBlock Text="怎么验证" Foreground="{StaticResource Sea}" FontWeight="Medium" FontSize="14"/>
+     <TextBlock Name="NestTest" LineHeight="23" Margin="0,3,0,8"/>
+     <TextBlock Text="什么结果会改变判断" Foreground="{StaticResource ExploreInk}" FontWeight="Medium" FontSize="14"/>
+     <TextBlock Name="NestFlip" LineHeight="23" Margin="0,3,0,10"/>
+     <Expander Name="PairPanel" Visibility="Collapsed" Header="做一次对照  ·  本地记录" Margin="0,0,0,12">
+      <Border Background="#F0F5F2" Padding="12" CornerRadius="10" Margin="0,8,0,0">
+       <StackPanel>
+        <TextBlock Text="只比第一层和第二层。先写共同的达标条件，再按实际观察逐次记录。关闭卡片后清空，不调用模型。" Foreground="{StaticResource Sub}" FontSize="14" LineHeight="21"/>
+        <TextBox Name="PairRule" Margin="0,8" Padding="7,3" Background="White" MaxLength="180" MaxHeight="90" TextChanged="PairChanged" AutomationProperties.Name="共同的达标条件"/>
+        <DockPanel>
+         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Name="FirstPass" Content="达标" Style="{StaticResource SmallAction}" Click="RecordPair" AutomationProperties.Name="第一层达标"/>
+          <Button Name="FirstFail" Content="未达标" Style="{StaticResource SmallAction}" Background="White" Click="RecordPair" Margin="5,0,0,0" AutomationProperties.Name="第一层未达标"/>
+         </StackPanel>
+         <TextBlock Name="FirstCount" Foreground="{StaticResource Sea}" VerticalAlignment="Center"/>
+        </DockPanel>
+        <TextBlock Name="FirstWork" FontSize="14" LineHeight="21" Margin="0,4,0,12"/>
+        <DockPanel>
+         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+          <Button Name="SecondPass" Content="达标" Style="{StaticResource SmallAction}" Click="RecordPair" AutomationProperties.Name="第二层达标"/>
+          <Button Name="SecondFail" Content="未达标" Style="{StaticResource SmallAction}" Background="White" Click="RecordPair" Margin="5,0,0,0" AutomationProperties.Name="第二层未达标"/>
+         </StackPanel>
+         <TextBlock Name="SecondCount" Foreground="{StaticResource Sea}" VerticalAlignment="Center"/>
+        </DockPanel>
+        <TextBlock Name="SecondWork" FontSize="14" LineHeight="21" Margin="0,4,0,10"/>
+        <DockPanel>
+         <Button Name="PairUndo" DockPanel.Dock="Right" Style="{StaticResource SmallAction}" Content="撤销上次" Click="UndoPair" Background="White" Margin="6,0,0,0"/>
+         <TextBlock Name="PairHint" Foreground="{StaticResource Sub}" FontSize="13" LineHeight="19" VerticalAlignment="Center"/>
+        </DockPanel>
+       </StackPanel>
+      </Border>
+     </Expander>
+     <TextBlock Name="NestOrigin" Foreground="{StaticResource Sub}" LineHeight="21" FontSize="13"/>
+    </StackPanel>
+    <Expander Name="NestPrevious" Header="第二层" Visibility="Collapsed" Margin="0,9,0,0">
+     <TextBlock Name="NestPreviousText" Margin="2,6,0,0" LineHeight="23"/>
+    </Expander>
+    <Expander Name="NestFirst" Header="第一层 · 原判" Margin="0,9,0,0">
+     <TextBlock Name="NestFirstText" Margin="2,6,0,0" LineHeight="23"/>
+    </Expander>
+   </StackPanel>
+  </ScrollViewer>
   <ScrollViewer Name="Conversation" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="23,14,15,0">
    <StackPanel Margin="1,0,7,7">
     <Border Name="ChatIntro" Background="#F0F5F2" CornerRadius="12" Padding="14,12" Margin="0,0,0,7">
@@ -358,6 +453,9 @@
     </Grid>
    </Border>
    <DockPanel>
+    <Button Name="NestAudit" DockPanel.Dock="Right" Content="评审原判" Click="NewLayer" Style="{StaticResource Strong}" Margin="7,0,0,0" Visibility="Collapsed"/>
+    <Button Name="NestBranch" DockPanel.Dock="Right" Content="独立换路" Click="NewLayer" Margin="7,0,0,0" Visibility="Collapsed"/>
+    <Button Name="NestJudge" DockPanel.Dock="Right" Content="复审第二层" Click="NewLayer" Style="{StaticResource Strong}" Margin="7,0,0,0" Visibility="Collapsed"/>
     <Button Name="SubmitAsk" DockPanel.Dock="Right" Content="追问另想" Style="{StaticResource Strong}" Click="AskMore" ToolTip="只发给当前平台的另想，每次使用一次额度 · Ctrl + Enter" Margin="8,0,0,0"/>
     <Button Name="StartTry" DockPanel.Dock="Right" Content="开始推演" Style="{StaticResource Strong}" Click="RunExperiment" Margin="8,0,0,0"/>
     <Button Name="DiscussTry" DockPanel.Dock="Right" Content="带去追问" Click="BringExperiment" Margin="8,0,0,0" ToolTip="预填追问，确认前不发送"/>

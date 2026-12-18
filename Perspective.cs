@@ -12,6 +12,8 @@ public record Discussion(string answer,string draft,string? error);
 public record Choice(string label,string outcome);
 public record Route(string title,string start,Choice[] options);
 public record Experiment(string scene,string criterion,Route a,Route b,string? error);
+public record ReviewLayer(string step,string verdict,string origin,string quote,string finding,
+    string action,string test,string flip,string stop,string binding,string? error);
 
 public sealed record Perspective(string kind, string goal, string current, string finding,
     string alternative, string test, string draft, string origin, string evidence,
@@ -130,6 +132,15 @@ public sealed record Perspective(string kind, string goal, string current, strin
         return reply;
     }
     public Task<Experiment> TryAsync(Anchor box,CancellationToken token)=>Extend<Experiment>(box,"trial","",token);
+    internal Task<ReviewLayer> EvaluateAsync(string step,ReviewLayer? previous,CancellationToken token)
+    {
+        if(request==null || canCompare || !Allowed(request) || source==null ||
+           step is not ("audit" or "branch" or "judge") || (step=="judge")!=(previous!=null))
+            throw new InvalidOperationException();
+        token.ThrowIfCancellationRequested();
+        return MainWindow.Python<ReviewLayer>("perspective.py",new[]{step},
+            new {data=request,card=this,previous},token);
+    }
     async Task<T> Extend<T>(Anchor box,string step,string question,CancellationToken token)
     {
         // The window verifies before and after. The Python side also pins every call to the same snapshot.
