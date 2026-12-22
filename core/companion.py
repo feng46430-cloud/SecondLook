@@ -23,18 +23,8 @@ REALTIME_MIN_INTERVAL_S = 12.0
 NUDGE_COOLDOWN_S = 35.0
 _MENTION_SEPS = '，,：:、'
 
-_HIGH_RISK_TOOL_NAME_RE = re.compile(r'(?:publish|deploy|delete|kill|send_mail|push)', re.I)
-_HIGH_RISK_CMD_RE = re.compile(
-    r'(?:rm\s+-r|remove-item|rmdir|del\s+/f|'
-    r'git\s+(?:reset\s+--hard|clean\s+-f|checkout\s+--|push\b)|'
-    r'drop\s+table|truncate\s+table|delete\s+from|'
-    r'npm\s+publish|nuget\s+push|deploy_v2|deploy\.ps1|-action\s+(?:deploy|rollback)|'
-    r'install\.ps1|uninstall\.ps1|stop-process|taskkill|restart-service|register-scheduledtask|'
-    r'curl\b.*-x\s*(?:post|put|delete)|'
-    r'hooks\.json|config\.toml|options\.json|mcp_config\.json|settings\.json|agents\.md|'
-    r'\.gemini[\\/]config[\\/]rules|secondlook[\\/]app-v2|\.env\b)',
-    re.I,
-)
+_HIGH_RISK_TOOL_NAME_RE = collector._HIGH_RISK_TOOL_NAME_RE
+_HIGH_RISK_CMD_RE = collector._HIGH_RISK_CMD_RE
 
 
 def _is_structured_tool_failure(ev: dict) -> bool:
@@ -50,8 +40,10 @@ def _is_high_risk_tool_event(ev: dict) -> bool:
     name = str(ev.get('name') or '').strip().lower()
     if name in collector._NON_EXEC_TOOL_NAMES:
         return False
-    summary = str(ev.get('summary') or '')
-    return bool(_HIGH_RISK_TOOL_NAME_RE.search(name) or _HIGH_RISK_CMD_RE.search(summary))
+    if ev.get('high_risk'):
+        return True
+    haystack = f"{ev.get('summary') or ''}\n{ev.get('target') or ''}"
+    return bool(_HIGH_RISK_TOOL_NAME_RE.search(name) or _HIGH_RISK_CMD_RE.search(haystack))
 
 
 def _parse_mention_prefix(text: str) -> str | None:

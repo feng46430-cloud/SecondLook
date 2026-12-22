@@ -333,6 +333,86 @@ def _parse_agy_system_message(row: dict, st: TailState) -> None:
         st.in_progress = True
 
 
+_HIGH_RISK_TOOL_NAME_RE = re.compile(r'(?:publish|deploy|delete|kill|send_mail|push)', re.I)
+_HIGH_RISK_CMD_RE = re.compile(
+    r'(?:rm\s+-r|remove-item|rmdir|del\s+/f|'
+    r'git\s+(?:reset\s+--hard|clean\s+-f|checkout\s+--|push\b)|'
+    r'drop\s+table|truncate\s+table|delete\s+from|'
+    r'npm\s+publish|nuget\s+push|deploy_v2|deploy\.ps1|-action\s+(?:deploy|rollback)|'
+    r'install\.ps1|uninstall\.ps1|stop-process|taskkill|restart-service|register-scheduledtask|'
+    r'curl\b.*-x\s*(?:post|put|delete)|'
+    r'hooks\.json|config\.toml|options\.json|mcp_config\.json|settings\.json|agents\.md|'
+    r'\.gemini[\\/]+config[\\/]+rules|secondlook[\\/]+app-v2|\.env\b)',
+    re.I,
+)
+_TOOL_TARGET_PATH_KEYS = (
+    'path', 'file_path', 'filepath', 'targetfile', 'target_file',
+    'destination', 'dest', 'file', 'filename', 'uri', 'cwd', 'workdir', 'workingdirectory',
+)
+_TOOL_TARGET_CMD_KEYS = ('commandline', 'command', 'cmd', 'script')
+_TOOL_TARGET_PATCH_KEYS = ('patch', 'input')
+_PATCH_FILE_RE = re.compile(r'^\*\*\*\s+(?:(?:Add|Update|Delete)\s+File|Move to):\s*(.+)$', re.M)
+
+
+def _inspect_tool_target(name: str, raw_args: object, args_str: str) -> tuple[str, bool]:
+    """Extract path/command/patch targets and evaluate high-risk on full unclipped values."""
+    parts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        s = val.strip()
+        if s and s not in seen:
+            seen.add(s)
+            parts.append(s)
+
+    obj: dict | None = None
+    if isinstance(raw_args, dict):
+        obj = raw_args
+    elif args_str.lstrip().startswith('{'):
+        try:
+            parsed = json.loads(args_str)
+            if isinstance(parsed, dict):
+                obj = parsed
+        except (ValueError, TypeError):
+            obj = None
+
+    if obj is not None:
+        lower_map: dict[str, object] = {}
+        for k, v in obj.items():
+            lk = str(k).strip().lower()
+            if lk not in lower_map:
+                lower_map[lk] = v
+        for pk in _TOOL_TARGET_PATH_KEYS:
+            val = lower_map.get(pk)
+            if isinstance(val, str) and val.strip():
+                _add(val)
+        for ck in _TOOL_TARGET_CMD_KEYS:
+            val = lower_map.get(ck)
+            if isinstance(val, str) and val.strip():
+                _add(val)
+            elif isinstance(val, list) and val:
+                joined = ' '.join(str(x) for x in val if x is not None).strip()
+                if joined:
+                    _add(joined)
+        for ptk in _TOOL_TARGET_PATCH_KEYS:
+            val = lower_map.get(ptk)
+            if isinstance(val, str) and val:
+                for m in _PATCH_FILE_RE.finditer(val):
+                    _add(m.group(1))
+
+    if args_str and '*** ' in args_str and (' File:' in args_str or 'Move to:' in args_str):
+        for m in _PATCH_FILE_RE.finditer(args_str):
+            _add(m.group(1))
+
+    full_target = '\n'.join(parts)
+    lname = (name or '').strip().lower()
+    is_high_risk = (
+        lname not in _NON_EXEC_TOOL_NAMES
+        and bool(_HIGH_RISK_TOOL_NAME_RE.search(lname) or _HIGH_RISK_CMD_RE.search(full_target))
+    )
+    return full_target[:600], is_high_risk
+
+
 def _parse_codex_row(row: dict, st: TailState) -> None:
     rtype, pl = row.get('type'), row.get('payload') or {}
     if rtype == 'turn_context' and pl.get('turn_id'):
@@ -375,10 +455,17 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                         st.assistant_stream_paras.append(para)
         elif ptype in ('function_call', 'custom_tool_call', 'local_shell_call'):
             name = str(pl.get('name') or ptype)
-            args = str(pl.get('arguments') or pl.get('input') or '')
+            raw_args = pl.get('arguments') or pl.get('input') or ''
+            args = json.dumps(raw_args, ensure_ascii=False) if isinstance(raw_args, (dict, list)) else str(raw_args)
+            target, is_high_risk = _inspect_tool_target(name, raw_args, args)
             call_id = str(pl.get('call_id') or '')
             idx = len(st.tool_events)
-            st.tool_events.append({'name': name, 'summary': args[:180], 'exit': None})
+            ev = {'name': name, 'summary': args[:180], 'exit': None}
+            if target:
+                ev['target'] = target
+            if is_high_risk:
+                ev['high_risk'] = True
+            st.tool_events.append(ev)
             st._pending_tool_idxs.append(idx)
             if call_id:
                 st._codex_call_idx[call_id] = idx
@@ -455,9 +542,16 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
         tcs = row.get('tool_calls') or []
         for tc in tcs:
             name = str(tc.get('name') or 'tool')
-            args = json.dumps(tc.get('arguments') or tc.get('args') or {}, ensure_ascii=False)
+            raw_args = tc.get('arguments') or tc.get('args') or {}
+            args = json.dumps(raw_args, ensure_ascii=False)
+            target, is_high_risk = _inspect_tool_target(name, raw_args, args)
             idx = len(st.tool_events)
-            st.tool_events.append({'name': name, 'summary': args[:180], 'exit': None})
+            ev = {'name': name, 'summary': args[:180], 'exit': None}
+            if target:
+                ev['target'] = target
+            if is_high_risk:
+                ev['high_risk'] = True
+            st.tool_events.append(ev)
             st._pending_tool_idxs.append(idx)
             st.in_progress = True
             low = (name + ' ' + args).lower()

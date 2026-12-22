@@ -2451,6 +2451,169 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(slot.handin_pending)
             self.assertEqual(len(spawned), 1)
 
+    async def test_high_risk_exemption_survives_long_args_and_escaped_paths(self):
+        # 1) AGY write_file with long Content before Path (hooks.json)
+        st_agy = companion.collector.TailState()
+        companion.collector._parse_agy_row({
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'tool_calls': [{
+                'name': 'write_file',
+                'args': {'Content': 'x' * 400, 'Path': r'C:\Users\Test\.codex\hooks.json'},
+            }],
+        }, st_agy)
+        self.assertTrue(companion._is_high_risk_tool_event(st_agy.tool_events[-1]))
+
+        # 2) AGY edit_file with long Edits before Path (.gemini\config\rules\99_rule.md)
+        companion.collector._parse_agy_row({
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'tool_calls': [{
+                'name': 'edit_file',
+                'args': {'Edits': [{'Target': 'a' * 400, 'Replacement': 'b'}], 'Path': r'C:\Users\Test\.gemini\config\rules\99_rule.md'},
+            }],
+        }, st_agy)
+        self.assertTrue(companion._is_high_risk_tool_event(st_agy.tool_events[-1]))
+
+        # Also verify double-backslash escaped summary matching directly
+        self.assertTrue(companion._is_high_risk_tool_event({
+            'name': 'edit_file',
+            'summary': '{"Path": "C:\\\\Users\\\\Test\\\\.gemini\\\\config\\\\rules\\\\99_rule.md"}',
+        }))
+
+        # 3) Codex function_call JSON string with long body before path + long cmd ending with git push
+        st_cdx = companion.collector.TailState()
+        companion.collector._parse_codex_row({
+            'type': 'response_item',
+            'payload': {
+                'type': 'function_call',
+                'name': 'write_file',
+                'call_id': 'c1',
+                'arguments': json.dumps({'content': 'y' * 400, 'path': r'C:\Users\Test\.codex\config.toml'}),
+            },
+        }, st_cdx)
+        self.assertTrue(companion._is_high_risk_tool_event(st_cdx.tool_events[-1]))
+
+        companion.collector._parse_codex_row({
+            'type': 'response_item',
+            'payload': {
+                'type': 'function_call',
+                'name': 'exec_command',
+                'call_id': 'c2',
+                'arguments': json.dumps({'cmd': '# ' + ('z' * 240) + '; git push origin main'}),
+            },
+        }, st_cdx)
+        self.assertTrue(companion._is_high_risk_tool_event(st_cdx.tool_events[-1]))
+
+        # 4) Codex custom_tool_call apply_patch: second file after >300 chars updates hooks.json
+        patch_text = (
+            '*** Begin Patch\n'
+            '*** Update File: src/normal.py\n'
+            '@@\n'
+            + '\n'.join(f'+line_{i} = "{"v" * 20}"' for i in range(18)) + '\n'
+            '*** Update File: C:/Users/Test/.codex/hooks.json\n'
+            '@@\n'
+            '+{}\n'
+            '*** End Patch'
+        )
+        companion.collector._parse_codex_row({
+            'type': 'response_item',
+            'payload': {
+                'type': 'custom_tool_call',
+                'name': 'apply_patch',
+                'call_id': 'c3',
+                'input': patch_text,
+            },
+        }, st_cdx)
+        self.assertTrue(companion._is_high_risk_tool_event(st_cdx.tool_events[-1]))
+
+        # 5) Codex apply_patch rename line (*** Move to: without "File:") after >300 chars
+        move_patch = (
+            '*** Begin Patch\n'
+            '*** Update File: src/normal.py\n'
+            '@@\n'
+            + '\n'.join(f'+row_{i} = "{"m" * 20}"' for i in range(18)) + '\n'
+            '*** Move to: C:/Users/Test/.codex/hooks.json\n'
+            '@@\n'
+            '+{}\n'
+            '*** End Patch'
+        )
+        companion.collector._parse_codex_row({
+            'type': 'response_item',
+            'payload': {
+                'type': 'custom_tool_call',
+                'name': 'apply_patch',
+                'call_id': 'c4',
+                'input': move_patch,
+            },
+        }, st_cdx)
+        self.assertTrue(companion._is_high_risk_tool_event(st_cdx.tool_events[-1]))
+
+        # 6) Over-600-char command ending with git push origin main
+        companion.collector._parse_codex_row({
+            'type': 'response_item',
+            'payload': {
+                'type': 'function_call',
+                'name': 'exec_command',
+                'call_id': 'c5',
+                'arguments': json.dumps({'cmd': '# ' + ('q' * 720) + '; git push origin main'}),
+            },
+        }, st_cdx)
+        self.assertTrue(companion._is_high_risk_tool_event(st_cdx.tool_events[-1]))
+
+        # 7) Negative cases: long-arg read_file on hooks.json, long-arg write_file on normal file (even if content mentions hooks.json/git push)
+        companion.collector._parse_agy_row({
+            'source': 'MODEL',
+            'type': 'PLANNER_RESPONSE',
+            'tool_calls': [
+                {'name': 'read_file', 'args': {'Note': 'n' * 300, 'Path': r'C:\Users\Test\.codex\hooks.json'}},
+                {'name': 'write_file', 'args': {'Content': 'c' * 400, 'Path': 'src/normal.py'}},
+                {'name': 'write_file', 'args': {'Content': ('x' * 250) + ' git push origin main hooks.json', 'Path': 'src/doc.py'}},
+            ],
+        }, st_agy)
+        self.assertFalse(companion._is_high_risk_tool_event(st_agy.tool_events[-3]))
+        self.assertFalse(companion._is_high_risk_tool_event(st_agy.tool_events[-2]))
+        self.assertFalse(companion._is_high_risk_tool_event(st_agy.tool_events[-1]))
+
+        # 6) End-to-end poll_tick: long-arg AGY write_file to hooks.json breaks 12s interval urgently
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'session.jsonl'
+            log.write_text(
+                json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>更新配置</USER_REQUEST>'}) + '\n',
+                encoding='utf-8',
+            )
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
+            slot = companion.SessionSlot(
+                session_id='hr1', platform='AGY', title='HR', model='gemini-4-neon-high',
+                record_path=str(log), active_tid='tid-1', active_turn_id='agy-1',
+            )
+            eng.slots = {'hr1': slot}
+            eng.session = {'id': 'hr1', 'platform': 'AGY', 'title': 'HR', 'bound': True}
+            spawned: list[dict] = []
+            eng._spawn_observe = lambda ed, slot=None, origin=None, *, urgent=False, since_last_realtime_s=None: spawned.append(
+                {'urgent': urgent, 'since_last': since_last_realtime_s, 'origin': origin}
+            )
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+            slot.last_tool_update_seq = slot.tail._tool_update_seq
+            slot.last_stat = (log.stat().st_size, log.stat().st_mtime_ns)
+            slot.tail.in_progress = True
+
+            base_t = 200.0
+            slot.last_realtime_done_at = base_t
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({
+                    'source': 'MODEL',
+                    'type': 'PLANNER_RESPONSE',
+                    'tool_calls': [{'name': 'write_file', 'args': {'Content': 'w' * 400, 'Path': r'C:\Users\Test\.codex\hooks.json'}}],
+                }, ensure_ascii=False) + '\n')
+                f.write(json.dumps({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'written'}, ensure_ascii=False) + '\n')
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 1.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 2.6):
+                await eng.poll_tick()
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(spawned[-1]['urgent'])
+
 
 if __name__ == '__main__':
     unittest.main()
