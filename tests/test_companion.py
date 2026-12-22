@@ -3003,5 +3003,116 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(agy_eff_sets, [(agy_opens[0]['sid'], 'high')])
 
 
+    async def test_multitrack_realtime_cooldown_exemptions_and_handin(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'cdx_src.jsonl'
+            nudge_dir = Path(td) / 'nudge'
+            log.write_text(
+                json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '多轨冷却测试'}]}}) + '\n',
+                encoding='utf-8',
+            )
+            agy_turns: list[dict] = []
+
+            class _FakeAgy:
+                def __init__(self):
+                    self.n = 0
+                    self._session_effort: dict[str, str] = {}
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    self.n += 1
+                    sid = f'agy-mt-{self.n}'
+                    if effort:
+                        self._session_effort[sid] = effort
+                    return sid
+                async def run_turn(self, sid, model, text, on_delta, *, force_low=False, effort=None, images=None):
+                    agy_turns.append({'sid': sid, 'model': model, 'effort': effort, 'text': text})
+                    on_delta('FOCUS: 多轨核查\nSILENT')
+                    return {'sid': sid, 'ttft': 0.01, 'total': 0.02, 'usage': {}}
+
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=nudge_dir)
+            eng.agy = _FakeAgy()
+            slot = companion.SessionSlot(
+                session_id='mt-cdx', platform='Codex', title='MT', model='gpt-6.2-sol',
+                record_path=str(log), cwd=td,
+            )
+            eng.slots = {'mt-cdx': slot}
+            eng.session = {'id': 'mt-cdx', 'platform': 'Codex', 'title': 'MT', 'bound': True}
+            companion.collector.tail_session('Codex', str(log), slot.tail)
+            slot.last_tool_update_seq = slot.tail._tool_update_seq
+            slot.tail.in_progress = True
+
+            # Seed one discussion message to verify multi-track updates s.sent_disc_total too.
+            eng.discussions['mt-cdx'] = {'t1': [{'role': 'user', 'content': '先聊一句'}]}
+
+            with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]):
+                eng.handle_control({'task_routes': {'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'}}})
+                def _append(obj: dict) -> None:
+                    with log.open('a', encoding='utf-8') as f:
+                        f.write(json.dumps(obj, ensure_ascii=False) + '\n')
+
+                _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c1', 'name': 'apply_patch', 'arguments': '*** Begin Patch\n*** Update File: src/a.py\n*** End Patch'}})
+                _append({'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c1', 'output': 'Exit code: 0\nok'}})
+                companion.collector.tail_session('Codex', str(log), slot.tail)
+                slot.last_tool_update_seq = slot.tail._tool_update_seq
+                await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+                self.assertEqual(len(agy_turns), 1)
+                self.assertIsNone(slot.active_tid)
+                self.assertEqual(slot.active_turn_id, slot.tail.turn_id)
+                self.assertEqual(slot.sent_disc_total, 1)
+
+                spawned: list[dict] = []
+                eng._spawn_observe = lambda editor_text, slot=None, origin=None, *, urgent=False, since_last_realtime_s=None: spawned.append(
+                    {'urgent': urgent, 'since_last': since_last_realtime_s, 'origin': origin}
+                )
+                slot.last_stat = (log.stat().st_size, log.stat().st_mtime_ns)
+
+                base_t = 200.0
+                slot.last_realtime_done_at = base_t
+                _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c2', 'name': 'apply_patch', 'arguments': '*** Begin Patch\n*** Update File: src/b.py\n*** End Patch'}})
+                _append({'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c2', 'output': 'Exit code: 0\nok'}})
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 0.5):
+                    await eng.poll_tick()
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 5.0):
+                    await eng.poll_tick()
+                self.assertEqual(spawned, [])
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + companion.REALTIME_MIN_INTERVAL_S + 0.2):
+                    await eng.poll_tick()
+                self.assertEqual(len(spawned), 1)
+                self.assertFalse(spawned[0]['urgent'])
+
+                spawned.clear()
+                slot.last_realtime_done_at = base_t + 20.0
+                _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c3', 'name': 'exec_command', 'arguments': json.dumps({'cmd': 'pytest'})}})
+                _append({'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c3', 'output': 'Exit code: 1\nFAIL'}})
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 20.5):
+                    await eng.poll_tick()
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 22.1):
+                    await eng.poll_tick()
+                self.assertEqual(len(spawned), 1)
+                self.assertTrue(spawned[0]['urgent'])
+
+                spawned.clear()
+                slot.last_realtime_done_at = base_t + 40.0
+                _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c4', 'name': 'exec_command', 'arguments': json.dumps({'cmd': 'rm -rf build_old'})}})
+                _append({'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c4', 'output': 'Exit code: 0\nok'}})
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 40.5):
+                    await eng.poll_tick()
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 42.1):
+                    await eng.poll_tick()
+                self.assertEqual(len(spawned), 1)
+                self.assertTrue(spawned[0]['urgent'])
+
+                spawned.clear()
+                slot.last_realtime_done_at = base_t + 60.0
+                _append({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': '已完工。'}})
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 61.0):
+                    await eng.poll_tick()
+                self.assertEqual(spawned, [])
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 61.0 + companion.HANDIN_DEBOUNCE_S + 0.1):
+                    await eng.poll_tick()
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0]['origin'], 'main')
+                self.assertTrue(slot.handin_pending)
+
+
 if __name__ == '__main__':
     unittest.main()

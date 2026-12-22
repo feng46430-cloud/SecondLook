@@ -1578,11 +1578,14 @@ class CompanionEngine:
             )
             handin_waiting = slot.handin_pending and (now - slot.handin_since < HANDIN_DEBOUNCE_S)
             handin_ready = slot.handin_pending and not handin_waiting
+            has_main_track = (slot.active_tid is not None) or any(
+                k[0] == 'main' and tr.tid is not None for k, tr in slot.route_tracks.items()
+            )
             if (slot.obs_dirty and not slot.obs_running and (
                     slot.editor_dirty
                     or (not handin_waiting and (
                         handin_ready
-                        or slot.active_tid is None
+                        or not has_main_track
                         or slot.active_turn_id != slot.tail.turn_id
                         or (now - slot.dirty_since >= merge_win and interval_ok)
                     )))):
@@ -1977,7 +1980,11 @@ class CompanionEngine:
         if not pkt.strip():
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'empty_packet', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'exec_provider': exec_provider})
             track.sent_disc_total = len(all_disc)
-            if not multi_track:
+            if not is_draft:
+                s.sent_disc_total = max(s.sent_disc_total, len(all_disc))
+                if turn_id and track.tid is not None:
+                    s.active_turn_id = turn_id
+            elif not multi_track:
                 s.sent_disc_total = len(all_disc)
             s.obs_running = False
             return
@@ -2111,7 +2118,11 @@ class CompanionEngine:
                 s.handin_since = 0.0
                 s.handin_done_sig = handin_sig
             track.sent_disc_total = len(all_disc)
-            if not multi_track:
+            if not is_draft:
+                s.sent_disc_total = max(s.sent_disc_total, len(all_disc))
+                if turn_id:
+                    s.active_turn_id = turn_id
+            elif not multi_track:
                 s.sent_disc_total = len(all_disc)
             sent_bytes = len(text_in.encode('utf-8'))
             track.turns += 1
