@@ -2934,14 +2934,16 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                  ]):
                 eng.handle_control({
                     'task_routes': {
-                        'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'},
-                        'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
-                        'draft': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
-                        'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                        'AGY': {
+                            'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'},
+                            'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
+                            'draft': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                            'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                        },
                     },
                 })
-                self.assertEqual(ctrl_events[-1]['task_routes']['realtime'], {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'})
-                self.assertIn('main', ctrl_events[-1]['route_groups_reset'])
+                self.assertEqual(ctrl_events[-1]['task_routes']['AGY']['realtime'], {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'})
+                self.assertIn('AGY:main', ctrl_events[-1]['route_groups_reset'])
                 with log.open('a', encoding='utf-8') as f:
                     f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/core_fix.py'}}]}) + '\n')
                     f.write(json.dumps({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'edited'}) + '\n')
@@ -2970,19 +2972,21 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((cdx_turns[2]['model'], cdx_turns[2]['effort']), ('gpt-6.3-astra', 'high'))
 
                 prev_main_tracks = dict(slot.route_tracks)
-                eng.handle_control({'task_routes': {'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'}}})
-                self.assertEqual(ctrl_events[-1]['task_routes']['realtime']['effort'], 'medium')
+                eng.handle_control({'task_routes': {'AGY': {'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'}}}})
+                self.assertEqual(ctrl_events[-1]['task_routes']['AGY']['realtime']['effort'], 'medium')
                 self.assertEqual(ctrl_events[-1]['route_groups_reset'], [])
                 self.assertEqual(set(slot.route_tracks.keys()), set(prev_main_tracks.keys()))
-                eng.handle_control({'task_routes': {'consult': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'}}})
+                eng.handle_control({'task_routes': {'AGY': {'consult': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'}}}})
                 self.assertEqual(slot.consult_threads, {})
                 self.assertEqual(set(slot.route_tracks.keys()), set(prev_main_tracks.keys()))
 
                 agy_calls.clear(); agy_eff_sets.clear()
                 eng.handle_control({
                     'task_routes': {
-                        'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'},
-                        'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
+                        'AGY': {
+                            'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'},
+                            'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
+                        },
                     },
                 })
                 slot.tail.in_progress = True
@@ -3044,7 +3048,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             eng.discussions['mt-cdx'] = {'t1': [{'role': 'user', 'content': '先聊一句'}]}
 
             with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]):
-                eng.handle_control({'task_routes': {'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'}}})
+                eng.handle_control({'task_routes': {'Codex': {'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'}}}})
                 def _append(obj: dict) -> None:
                     with log.open('a', encoding='utf-8') as f:
                         f.write(json.dumps(obj, ensure_ascii=False) + '\n')
@@ -3112,6 +3116,63 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(spawned), 1)
                 self.assertEqual(spawned[0]['origin'], 'main')
                 self.assertTrue(slot.handin_pending)
+
+
+    async def test_platform_bucketed_task_routes_isolation_and_soft_cross_platform(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
+            s_agy = companion.SessionSlot(session_id='b-agy', platform='AGY', title='AGY', model='gemini-4-neon-high')
+            s_cdx = companion.SessionSlot(session_id='b-cdx', platform='Codex', title='CDX', model='gpt-6.2-sol')
+            s_agy.active_tid = 'agy-hot-1'
+            s_cdx.active_tid = 'cdx-hot-1'
+            s_agy.route_tracks[('main', 'AGY', 'gemini-4-neon')] = companion.ThreadTrack(provider='AGY', model='gemini-4-neon', tid='agy-hot-1')
+            s_cdx.route_tracks[('main', 'Codex', 'gpt-6.2-sol')] = companion.ThreadTrack(provider='Codex', model='gpt-6.2-sol', tid='cdx-hot-1')
+            eng.slots = {'b-agy': s_agy, 'b-cdx': s_cdx}
+            eng.session = {'id': 'b-agy', 'platform': 'AGY', 'title': 'AGY', 'bound': True}
+
+            with mock.patch.object(eng, '_agy_catalog', return_value=[
+                {'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'gemini-4-neon', 'name': 'Gemini 4 Neon', 'efforts': ['low', 'medium', 'high']},
+            ]), mock.patch.object(eng, '_codex_catalog', return_value=[
+                {'id': 'gpt-6.2-sol', 'name': 'GPT-6.2-Sol', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['low', 'medium', 'high']},
+            ]):
+                ctrl_events: list[dict] = []
+                _orig = companion.trace_log.log_event
+                def _cap(src, cat, ev, *a, **kw):
+                    if ev == 'control_changed':
+                        ctrl_events.append(dict(kw.get('data') or {}))
+                    return _orig(src, cat, ev, *a, **kw)
+                with mock.patch.object(companion.trace_log, 'log_event', side_effect=_cap):
+                    eng.handle_control({
+                        'task_routes': {
+                            'Codex': {
+                                'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'},
+                                'handin': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'high'},
+                            },
+                        },
+                    })
+                    s_cdx.active_tid = 'cdx-hot-1'
+                    s_cdx.route_tracks[('main', 'Codex', 'gpt-6.2-sol')] = companion.ThreadTrack(provider='Codex', model='gpt-6.2-sol', tid='cdx-hot-1')
+                    eng.handle_control({
+                        'task_routes': {
+                            'AGY': {
+                                'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'},
+                                'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
+                                'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                            },
+                        },
+                    })
+                self.assertEqual(ctrl_events[-1]['route_groups_reset'], ['AGY:consult', 'AGY:main'])
+                self.assertIsNone(s_agy.active_tid)
+                self.assertEqual(s_cdx.active_tid, 'cdx-hot-1')
+                self.assertEqual(eng._resolve_task_route('realtime', s_agy), ('AGY', 'gemini-helium-low', 'low'))
+                self.assertEqual(eng._resolve_task_route('handin', s_agy), ('AGY', 'gemini-helium-high', 'high'))
+                self.assertEqual(eng._resolve_task_route('consult', s_agy), ('Codex', 'gpt-6.3-astra', 'high'))
+                self.assertEqual(eng._resolve_task_route('realtime', s_cdx), ('Codex', 'gpt-6.2-sol', 'low'))
+                self.assertEqual(eng._resolve_task_route('handin', s_cdx), ('Codex', 'gpt-6.2-sol', 'high'))
+                snap = eng.snapshot_state()
+                self.assertEqual(set(snap['status']['model_config']['task_routes'].keys()), {'AGY', 'Codex'})
 
 
 if __name__ == '__main__':

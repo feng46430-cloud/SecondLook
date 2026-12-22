@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Diagnostics;
 using System.IO;
 using System.Net.WebSockets;
@@ -31,6 +32,8 @@ internal sealed class V2Options
     public string AgyEffort { get; set; } = "follow";
     public string CodexModel { get; set; } = "follow";
     public string CodexEffort { get; set; } = "follow";
+    public Dictionary<string, Dictionary<string, TaskRouteOption>>? PlatformTaskRoutes { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, TaskRouteOption>? TaskRoutes { get; set; }
 }
 
@@ -404,13 +407,20 @@ internal sealed class AppHost : System.Windows.Application
         return lowercase ? s.ToLowerInvariant() : s;
     }
 
-    private static Dictionary<string, TaskRouteOption> CreateDefaultTaskRoutes() => new(StringComparer.OrdinalIgnoreCase)
+    private static Dictionary<string, TaskRouteOption> CreateDefaultBucketRoutes() => new(StringComparer.OrdinalIgnoreCase)
     {
         ["realtime"] = new TaskRouteOption(),
         ["handin"] = new TaskRouteOption(),
         ["draft"] = new TaskRouteOption(),
         ["consult"] = new TaskRouteOption(),
     };
+
+    private static Dictionary<string, Dictionary<string, TaskRouteOption>> CreateDefaultPlatformTaskRoutes() =>
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["AGY"] = CreateDefaultBucketRoutes(),
+            ["Codex"] = CreateDefaultBucketRoutes(),
+        };
 
     private static string NormalizeProviderValue(string? raw)
     {
@@ -423,40 +433,75 @@ internal sealed class AppHost : System.Windows.Application
         };
     }
 
-    private void EnsureTaskRoutesNormalized()
+    private bool EnsureTaskRoutesNormalized()
     {
-        var normalized = CreateDefaultTaskRoutes();
-        if (_options.TaskRoutes != null)
+        bool migrated = false;
+        var normalized = CreateDefaultPlatformTaskRoutes();
+        if (_options.PlatformTaskRoutes != null)
+        {
+            foreach (var plat in TaskRouteWindow.PlatformBuckets)
+            {
+                var srcBucket = _options.PlatformTaskRoutes
+                    .FirstOrDefault(kv => string.Equals(kv.Key, plat, StringComparison.OrdinalIgnoreCase)).Value;
+                if (srcBucket == null) continue;
+                foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+                {
+                    var src = srcBucket.FirstOrDefault(kv => string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)).Value;
+                    if (src != null)
+                    {
+                        normalized[plat][key] = new TaskRouteOption
+                        {
+                            Provider = NormalizeProviderValue(src.Provider),
+                            Model = NormalizeOptionValue(src.Model),
+                            Effort = NormalizeOptionValue(src.Effort, lowercase: true),
+                        };
+                    }
+                }
+            }
+        }
+        else if (_options.TaskRoutes != null)
         {
             foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
             {
-                if (_options.TaskRoutes.TryGetValue(key, out var src) && src != null)
+                var src = _options.TaskRoutes
+                    .FirstOrDefault(kv => string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)).Value;
+                if (src == null) continue;
+                var prov = NormalizeProviderValue(src.Provider);
+                if (prov == "AGY" || prov == "Codex")
                 {
-                    normalized[key] = new TaskRouteOption
+                    normalized[prov][key] = new TaskRouteOption
                     {
-                        Provider = NormalizeProviderValue(src.Provider),
+                        Provider = prov,
                         Model = NormalizeOptionValue(src.Model),
                         Effort = NormalizeOptionValue(src.Effort, lowercase: true),
                     };
                 }
             }
+            _options.TaskRoutes = null;
+            migrated = true;
         }
-        _options.TaskRoutes = normalized;
+        _options.PlatformTaskRoutes = normalized;
+        return migrated;
     }
 
     private Dictionary<string, object> BuildTaskRoutesPayload()
     {
         EnsureTaskRoutesNormalized();
         var payload = new Dictionary<string, object>();
-        foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+        foreach (var plat in TaskRouteWindow.PlatformBuckets)
         {
-            var r = _options.TaskRoutes![key];
-            payload[key] = new
+            var bucketPayload = new Dictionary<string, object>();
+            foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
             {
-                provider = r.Provider,
-                model = r.Model,
-                effort = r.Effort,
-            };
+                var r = _options.PlatformTaskRoutes![plat][key];
+                bucketPayload[key] = new
+                {
+                    provider = r.Provider,
+                    model = r.Model,
+                    effort = r.Effort,
+                };
+            }
+            payload[plat] = bucketPayload;
         }
         return payload;
     }
@@ -465,10 +510,46 @@ internal sealed class AppHost : System.Windows.Application
     {
         if (trEl.ValueKind != JsonValueKind.Object) return;
         EnsureTaskRoutesNormalized();
+        bool hasBuckets = false;
+        foreach (var plat in TaskRouteWindow.PlatformBuckets)
+        {
+            foreach (var prop in trEl.EnumerateObject())
+            {
+                if (!string.Equals(prop.Name, plat, StringComparison.OrdinalIgnoreCase)
+                    || prop.Value.ValueKind != JsonValueKind.Object)
+                    continue;
+                hasBuckets = true;
+                ApplyBucketRoutesJson(plat, prop.Value);
+            }
+        }
+        if (!hasBuckets)
+        {
+            foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+            {
+                if (!trEl.TryGetProperty(key, out var item) || item.ValueKind != JsonValueKind.Object) continue;
+                string prov = item.TryGetProperty("provider", out var pEl) && pEl.ValueKind == JsonValueKind.String
+                    ? NormalizeProviderValue(pEl.GetString())
+                    : "follow";
+                var targetPlats = (prov == "AGY" || prov == "Codex") ? new[] { prov } : TaskRouteWindow.PlatformBuckets;
+                foreach (var plat in targetPlats)
+                {
+                    var cur = _options.PlatformTaskRoutes![plat][key];
+                    cur.Provider = prov;
+                    if (item.TryGetProperty("model", out var mEl) && mEl.ValueKind == JsonValueKind.String)
+                        cur.Model = NormalizeOptionValue(mEl.GetString());
+                    if (item.TryGetProperty("effort", out var eEl) && eEl.ValueKind == JsonValueKind.String)
+                        cur.Effort = NormalizeOptionValue(eEl.GetString(), lowercase: true);
+                }
+            }
+        }
+    }
+
+    private void ApplyBucketRoutesJson(string plat, JsonElement bucketEl)
+    {
         foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
         {
-            if (!trEl.TryGetProperty(key, out var item) || item.ValueKind != JsonValueKind.Object) continue;
-            var cur = _options.TaskRoutes![key];
+            if (!bucketEl.TryGetProperty(key, out var item) || item.ValueKind != JsonValueKind.Object) continue;
+            var cur = _options.PlatformTaskRoutes![plat][key];
             if (item.TryGetProperty("provider", out var pEl) && pEl.ValueKind == JsonValueKind.String)
                 cur.Provider = NormalizeProviderValue(pEl.GetString());
             if (item.TryGetProperty("model", out var mEl) && mEl.ValueKind == JsonValueKind.String)
@@ -628,7 +709,8 @@ internal sealed class AppHost : System.Windows.Application
         {
             try { _options = JsonSerializer.Deserialize<V2Options>(File.ReadAllText(_optionsV2Path, Encoding.UTF8)) ?? new(); }
             catch { _options = new(); }
-            EnsureTaskRoutesNormalized();
+            if (EnsureTaskRoutesNormalized())
+                SaveOptions();
             return;
         }
         // Migrate only paused/quiet from legacy options.json without modifying legacy file.
@@ -1498,29 +1580,31 @@ internal sealed class AppHost : System.Windows.Application
                         && mcEl.TryGetProperty("codex_model", out var mcCm) && mcCm.GetString() == "follow"
                         && mcEl.TryGetProperty("codex_effort", out var mcCe) && mcCe.GetString() == "follow"
                         && mcEl.TryGetProperty("task_routes", out var trEl) && trEl.ValueKind == JsonValueKind.Object
-                        && trEl.TryGetProperty("realtime", out _) && trEl.TryGetProperty("handin", out _)
-                        && trEl.TryGetProperty("draft", out _) && trEl.TryGetProperty("consult", out _)
+                        && trEl.TryGetProperty("AGY", out var trAgy) && trAgy.ValueKind == JsonValueKind.Object
+                        && trAgy.TryGetProperty("realtime", out _) && trAgy.TryGetProperty("handin", out _)
+                        && trAgy.TryGetProperty("draft", out _) && trAgy.TryGetProperty("consult", out _)
+                        && trEl.TryGetProperty("Codex", out var trCdx) && trCdx.ValueKind == JsonValueKind.Object
+                        && trCdx.TryGetProperty("realtime", out _) && trCdx.TryGetProperty("handin", out _)
+                        && trCdx.TryGetProperty("draft", out _) && trCdx.TryGetProperty("consult", out _)
                         && mcEl.TryGetProperty("effective_routes", out var erEl) && erEl.ValueKind == JsonValueKind.Object
                         && catEl.TryGetProperty("AGY", out var agyCat) && agyCat.ValueKind == JsonValueKind.Array
                         && catEl.TryGetProperty("Codex", out var cdxCat) && cdxCat.ValueKind == JsonValueKind.Array)
                     {
-                        var defaultOpt = new V2Options { TaskRoutes = CreateDefaultTaskRoutes() };
+                        var defaultOpt = new V2Options { PlatformTaskRoutes = CreateDefaultPlatformTaskRoutes() };
                         var rtJson = JsonSerializer.Serialize(defaultOpt);
                         v2ModelConfigOk = rtJson.Contains("\"AgyModel\":\"follow\"", StringComparison.Ordinal)
                             && rtJson.Contains("\"AgyEffort\":\"follow\"", StringComparison.Ordinal)
                             && rtJson.Contains("\"CodexModel\":\"follow\"", StringComparison.Ordinal)
                             && rtJson.Contains("\"CodexEffort\":\"follow\"", StringComparison.Ordinal)
-                            && rtJson.Contains("\"TaskRoutes\":", StringComparison.Ordinal);
+                            && rtJson.Contains("\"PlatformTaskRoutes\":", StringComparison.Ordinal);
                         var testCat = ReadCombinedModelCatalog();
                         await Dispatcher.InvokeAsync(() =>
                         {
-                            var probeWin = new TaskRouteWindow(CreateDefaultTaskRoutes(), testCat, _ => { });
+                            var probeWin = new TaskRouteWindow(CreateDefaultPlatformTaskRoutes(), testCat, _ => { });
                             var collected = probeWin.CollectRoutes();
-                            taskRouteConfigOk = collected.Count == 4
-                                && collected.ContainsKey("realtime")
-                                && collected.ContainsKey("handin")
-                                && collected.ContainsKey("draft")
-                                && collected.ContainsKey("consult");
+                            taskRouteConfigOk = collected.Count == 2
+                                && collected.TryGetValue("AGY", out var cAgy) && cAgy.Count == 4
+                                && collected.TryGetValue("Codex", out var cCdx) && cCdx.Count == 4;
                             probeWin.Close();
                         });
                     }
@@ -1891,12 +1975,17 @@ internal sealed class AppHost : System.Windows.Application
             _taskRouteWin.Activate();
             return;
         }
-        var current = new Dictionary<string, TaskRouteOption>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
-            current[key] = _options.TaskRoutes![key].Clone();
+        var current = new Dictionary<string, Dictionary<string, TaskRouteOption>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var plat in TaskRouteWindow.PlatformBuckets)
+        {
+            var bucket = new Dictionary<string, TaskRouteOption>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+                bucket[key] = _options.PlatformTaskRoutes![plat][key].Clone();
+            current[plat] = bucket;
+        }
         var win = new TaskRouteWindow(current, ReadCombinedModelCatalog(), saved =>
         {
-            _options.TaskRoutes = saved;
+            _options.PlatformTaskRoutes = saved;
             EnsureTaskRoutesNormalized();
             SendModelControl();
             Trace("lifecycle", "tray_action", new { action = "save_task_routes", task_routes = BuildTaskRoutesPayload() });

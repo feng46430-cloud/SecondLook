@@ -24,6 +24,7 @@ REALTIME_MIN_INTERVAL_S = 12.0
 NUDGE_COOLDOWN_S = 35.0
 SESSION_IDLE_RETIRE_S = 3600.0
 TASK_ROUTE_MODES = ('realtime', 'handin', 'draft', 'consult')
+PLATFORM_BUCKETS = ('AGY', 'Codex')
 _MENTION_SEPS = '，,：:、'
 
 _HIGH_RISK_TOOL_NAME_RE = collector._HIGH_RISK_TOOL_NAME_RE
@@ -639,8 +640,9 @@ class CompanionEngine:
         self.agy_effort: str = 'follow'
         self.codex_model: str = 'follow'
         self.codex_effort: str = 'follow'
-        self.task_routes: dict[str, dict[str, str]] = {
-            m: {'provider': 'follow', 'model': 'follow', 'effort': 'follow'} for m in TASK_ROUTE_MODES
+        self.task_routes: dict[str, dict[str, dict[str, str]]] = {
+            p: {m: {'provider': 'follow', 'model': 'follow', 'effort': 'follow'} for m in TASK_ROUTE_MODES}
+            for p in PLATFORM_BUCKETS
         }
         self._agy_catalog_probed: bool = False
         if self.nudge_dir is None:
@@ -940,7 +942,8 @@ class CompanionEngine:
     def _resolve_task_route(self, mode: str, slot: SessionSlot | None = None) -> tuple[str, str | None, str | None]:
         s = slot or self._slot()
         source_platform = s.platform or str(self.session.get('platform') or '')
-        route_cfg = self.task_routes.get(mode) or {'provider': 'follow', 'model': 'follow', 'effort': 'follow'}
+        bucket = self.task_routes.get(source_platform) if source_platform in PLATFORM_BUCKETS else None
+        route_cfg = (bucket or {}).get(mode) or {'provider': 'follow', 'model': 'follow', 'effort': 'follow'}
         prov = route_cfg.get('provider', 'follow')
         model_ov = route_cfg.get('model', 'follow')
         eff_ov = route_cfg.get('effort', 'follow')
@@ -980,8 +983,11 @@ class CompanionEngine:
         _, m, eff = self._resolve_task_route('realtime', slot)
         return m, eff
 
-    def _invalidate_route_group(self, group: str) -> None:
+    def _invalidate_route_group(self, group: str, source_platform: str | None = None) -> None:
+        plat_filter = (source_platform or '').strip().lower()
         for s in self.slots.values():
+            if plat_filter and (s.platform or '').lower() != plat_filter:
+                continue
             if group == 'consult':
                 s.consult_threads.clear()
                 s.consult_meta.clear()
@@ -1049,7 +1055,10 @@ class CompanionEngine:
                 'mention_active': slot.mention_active,
                 'current_turn_id': slot.tail.turn_id if self.session.get('bound') else '',
                 'model_config': {
-                    'task_routes': {m: dict(self.task_routes[m]) for m in TASK_ROUTE_MODES},
+                    'task_routes': {
+                        p: {m: dict(self.task_routes[p][m]) for m in TASK_ROUTE_MODES}
+                        for p in PLATFORM_BUCKETS
+                    },
                     'effective_routes': effective_routes,
                     'agy_model': self.agy_model,
                     'agy_effort': self.agy_effort,
@@ -1117,25 +1126,49 @@ class CompanionEngine:
         route_groups_reset: list[str] = []
         if isinstance(msg.get('task_routes'), dict):
             incoming = msg['task_routes']
-            changed_groups: set[str] = set()
-            for mode in TASK_ROUTE_MODES:
-                if mode not in incoming:
-                    continue
-                old_cfg = self.task_routes[mode]
-                new_cfg = self._normalize_task_route(incoming[mode], slot)
-                if new_cfg != old_cfg:
-                    target_changed = (new_cfg['provider'], new_cfg['model']) != (old_cfg['provider'], old_cfg['model'])
-                    self.task_routes[mode] = new_cfg
-                    if target_changed:
-                        if mode in ('realtime', 'handin'):
-                            changed_groups.add('main')
-                        elif mode == 'draft':
-                            changed_groups.add('draft')
-                        elif mode == 'consult':
-                            changed_groups.add('consult')
-            route_groups_reset = sorted(changed_groups)
-            for grp in changed_groups:
-                self._invalidate_route_group(grp)
+            changed_targets: set[tuple[str, str]] = set()
+            bucket_items = [
+                (p, incoming[k])
+                for k in incoming
+                for p in (self._normalize_provider(k),)
+                if p in PLATFORM_BUCKETS and isinstance(incoming[k], dict)
+            ]
+            if bucket_items:
+                for bucket_plat, bucket_map in bucket_items:
+                    for mode in TASK_ROUTE_MODES:
+                        if mode not in bucket_map:
+                            continue
+                        old_cfg = self.task_routes[bucket_plat][mode]
+                        new_cfg = self._normalize_task_route(bucket_map[mode], slot)
+                        if new_cfg != old_cfg:
+                            target_changed = (new_cfg['provider'], new_cfg['model']) != (old_cfg['provider'], old_cfg['model'])
+                            self.task_routes[bucket_plat][mode] = new_cfg
+                            if target_changed:
+                                grp = 'main' if mode in ('realtime', 'handin') else mode
+                                changed_targets.add((bucket_plat, grp))
+            else:
+                active_plat = self._normalize_provider(plat)
+                for mode in TASK_ROUTE_MODES:
+                    if mode not in incoming:
+                        continue
+                    new_cfg = self._normalize_task_route(incoming[mode], slot)
+                    if new_cfg['provider'] in PLATFORM_BUCKETS:
+                        target_plats = (new_cfg['provider'],)
+                    elif active_plat in PLATFORM_BUCKETS:
+                        target_plats = (active_plat,)
+                    else:
+                        target_plats = PLATFORM_BUCKETS
+                    for bucket_plat in target_plats:
+                        old_cfg = self.task_routes[bucket_plat][mode]
+                        if new_cfg != old_cfg:
+                            target_changed = (new_cfg['provider'], new_cfg['model']) != (old_cfg['provider'], old_cfg['model'])
+                            self.task_routes[bucket_plat][mode] = dict(new_cfg)
+                            if target_changed:
+                                grp = 'main' if mode in ('realtime', 'handin') else mode
+                                changed_targets.add((bucket_plat, grp))
+            route_groups_reset = sorted(f'{bp}:{grp}' for bp, grp in changed_targets)
+            for bp, grp in changed_targets:
+                self._invalidate_route_group(grp, source_platform=bp)
         dismiss_oid = msg.get('dismiss_opinion_id')
         if dismiss_oid:
             if self.store.dismiss(cid, dismiss_oid):
@@ -1155,7 +1188,10 @@ class CompanionEngine:
                 'agy_model': self.agy_model, 'agy_effort': self.agy_effort,
                 'codex_model': self.codex_model, 'codex_effort': self.codex_effort,
                 'agy_threads_reset': agy_changed, 'codex_threads_reset': codex_changed,
-                'task_routes': {m: dict(self.task_routes[m]) for m in TASK_ROUTE_MODES},
+                'task_routes': {
+                    p: {m: dict(self.task_routes[p][m]) for m in TASK_ROUTE_MODES}
+                    for p in PLATFORM_BUCKETS
+                },
                 'route_groups_reset': route_groups_reset,
             },
         )
