@@ -23,6 +23,7 @@ READONLY_MERGE_WINDOW_S = 8.0
 REALTIME_MIN_INTERVAL_S = 12.0
 NUDGE_COOLDOWN_S = 35.0
 SESSION_IDLE_RETIRE_S = 3600.0
+TASK_ROUTE_MODES = ('realtime', 'handin', 'draft', 'consult')
 _MENTION_SEPS = '，,：:、'
 
 _HIGH_RISK_TOOL_NAME_RE = collector._HIGH_RISK_TOOL_NAME_RE
@@ -547,6 +548,19 @@ def resolve_route(origin: str, *, in_progress: bool, mention_active: bool = Fals
 
 
 @dataclass
+class ThreadTrack:
+    """Isolated remote thread and send cursor bound to (track_group, exec_provider, exec_model)."""
+    provider: str = ''
+    model: str = ''
+    tid: str | None = None
+    turn_id: str | None = None
+    turns: int = 0
+    bytes: int = 0
+    cursor: collector.PacketCursor = field(default_factory=collector.PacketCursor)
+    sent_disc_total: int = 0
+
+
+@dataclass
 class SessionSlot:
     """Per-session live observation and consult runtime state (no eviction cap)."""
     session_id: str
@@ -577,6 +591,8 @@ class SessionSlot:
     focus_label: str = ''
     active_ops: int = 0
     consult_threads: dict[str, str] = field(default_factory=dict)
+    consult_meta: dict[str, tuple[str, str]] = field(default_factory=dict)
+    route_tracks: dict[tuple[str, str, str], ThreadTrack] = field(default_factory=dict)
     sent_disc_total: int = 0
     seen_disc_total: int = 0
     session_gen: int = 0
@@ -623,6 +639,9 @@ class CompanionEngine:
         self.agy_effort: str = 'follow'
         self.codex_model: str = 'follow'
         self.codex_effort: str = 'follow'
+        self.task_routes: dict[str, dict[str, str]] = {
+            m: {'provider': 'follow', 'model': 'follow', 'effort': 'follow'} for m in TASK_ROUTE_MODES
+        }
         self._agy_catalog_probed: bool = False
         if self.nudge_dir is None:
             self._load_recent_risk_history()
@@ -883,23 +902,108 @@ class CompanionEngine:
     def _codex_catalog(self, profile: str | None = None) -> list[dict]:
         return locator.list_codex_models(profile)
 
-    def _effective_model_effort(self, slot: SessionSlot | None = None) -> tuple[str | None, str | None]:
+    def _normalize_provider(self, raw: object) -> str:
+        s = str(raw or '').strip().lower()
+        if s == 'agy':
+            return 'AGY'
+        if s == 'codex':
+            return 'Codex'
+        return 'follow'
+
+    def _infer_provider_for_model(self, model_id: str, slot: SessionSlot | None = None) -> str:
+        if not model_id or model_id == 'follow':
+            return 'follow'
         s = slot or self._slot()
-        platform = s.platform or self.session.get('platform', '')
-        if platform == 'AGY':
-            fam, eff, label = locator.resolve_agy_model_effort(
-                s.model, self.agy_model, self.agy_effort, self._agy_catalog(),
-            )
-            return (label or fam or s.model), eff
-        if platform == 'Codex':
-            return locator.resolve_codex_model_effort(
-                s.model, self.codex_model, self.codex_effort, self._codex_catalog(s.profile),
-            )
-        return s.model, None
+        agy_ids = {str(it.get('id') or '') for it in self._agy_catalog()}
+        cdx_ids = {str(it.get('id') or '') for it in self._codex_catalog(s.profile)}
+        if model_id in agy_ids and model_id not in cdx_ids:
+            return 'AGY'
+        if model_id in cdx_ids and model_id not in agy_ids:
+            return 'Codex'
+        if model_id.startswith('gemini'):
+            return 'AGY'
+        if model_id.startswith(('gpt-', 'o1', 'o3', 'o4')):
+            return 'Codex'
+        return 'follow'
+
+    def _normalize_task_route(self, raw: object, slot: SessionSlot | None = None) -> dict[str, str]:
+        d = raw if isinstance(raw, dict) else {}
+        prov = self._normalize_provider(d.get('provider'))
+        model = locator._normalize_override(d.get('model'))
+        eff = locator._normalize_override(d.get('effort')).lower()
+        if eff != 'follow' and eff not in locator.VALID_EFFORTS:
+            eff = 'follow'
+        if model != 'follow' and prov == 'follow':
+            prov = self._infer_provider_for_model(model, slot)
+        return {'provider': prov, 'model': model, 'effort': eff}
+
+    def _resolve_task_route(self, mode: str, slot: SessionSlot | None = None) -> tuple[str, str | None, str | None]:
+        s = slot or self._slot()
+        source_platform = s.platform or str(self.session.get('platform') or '')
+        route_cfg = self.task_routes.get(mode) or {'provider': 'follow', 'model': 'follow', 'effort': 'follow'}
+        prov = route_cfg.get('provider', 'follow')
+        model_ov = route_cfg.get('model', 'follow')
+        eff_ov = route_cfg.get('effort', 'follow')
+        if prov == 'follow' and model_ov == 'follow' and eff_ov == 'follow':
+            if source_platform == 'AGY':
+                fam, eff, label = locator.resolve_agy_model_effort(
+                    s.model, self.agy_model, self.agy_effort, self._agy_catalog(),
+                )
+                return 'AGY', (label or fam or s.model), eff
+            if source_platform == 'Codex':
+                m, eff = locator.resolve_codex_model_effort(
+                    s.model, self.codex_model, self.codex_effort, self._codex_catalog(s.profile),
+                )
+                return 'Codex', m, eff
+            return source_platform, s.model, None
+        exec_provider = prov if prov in ('AGY', 'Codex') else source_platform
+        if exec_provider not in ('AGY', 'Codex'):
+            return exec_provider, s.model, None
+        if exec_provider == 'AGY':
+            cat = self._agy_catalog()
+            base_model = s.model if source_platform == 'AGY' else (str(cat[0]['id']) if cat else '')
+            eff_model_ov = model_ov
+            if eff_model_ov == 'follow' and source_platform != 'AGY' and base_model:
+                eff_model_ov = base_model
+            fam, eff, label = locator.resolve_agy_model_effort(base_model, eff_model_ov, eff_ov, cat)
+            return 'AGY', (label or fam or base_model or None), eff
+        cdx_profile = s.profile if source_platform == 'Codex' else None
+        cat = self._codex_catalog(cdx_profile)
+        base_model = s.model if source_platform == 'Codex' else (str(cat[0]['id']) if cat else '')
+        eff_model_ov = model_ov
+        if eff_model_ov == 'follow' and source_platform != 'Codex' and base_model:
+            eff_model_ov = base_model
+        m, eff = locator.resolve_codex_model_effort(base_model, eff_model_ov, eff_ov, cat)
+        return 'Codex', (m or base_model or None), eff
+
+    def _effective_model_effort(self, slot: SessionSlot | None = None) -> tuple[str | None, str | None]:
+        _, m, eff = self._resolve_task_route('realtime', slot)
+        return m, eff
+
+    def _invalidate_route_group(self, group: str) -> None:
+        for s in self.slots.values():
+            if group == 'consult':
+                s.consult_threads.clear()
+                s.consult_meta.clear()
+                continue
+            for k in [k for k in s.route_tracks if k[0] == group]:
+                s.route_tracks.pop(k, None)
+            if group == 'main':
+                s.active_tid = None
+                s.active_turn_id = None
+                s.turn_turns = 0
+                s.turn_bytes = 0
+            elif group == 'draft':
+                s.draft_tid = None
+                s.draft_turn_id = None
+                s.draft_turns = 0
+                s.draft_bytes = 0
 
     def _invalidate_platform_threads(self, platform: str) -> None:
         plat = platform.lower()
         for s in self.slots.values():
+            for k in [k for k in s.route_tracks if k[1].lower() == plat]:
+                s.route_tracks.pop(k, None)
             if (s.platform or '').lower() == plat:
                 s.active_tid = None
                 s.active_turn_id = None
@@ -910,6 +1014,7 @@ class CompanionEngine:
                 s.draft_turns = 0
                 s.draft_bytes = 0
                 s.consult_threads.clear()
+                s.consult_meta.clear()
 
     def snapshot_state(self) -> dict:
         cid = self._conv_id()
@@ -924,6 +1029,10 @@ class CompanionEngine:
         self._last_emitted_bg_risk = bg_risk
         self._last_emitted_bg_sig = self._background_risk_sig(cid)
         eff_model, eff_effort = self._effective_model_effort(slot)
+        effective_routes = {}
+        for m in TASK_ROUTE_MODES:
+            ep, em, ee = self._resolve_task_route(m, slot)
+            effective_routes[m] = {'provider': ep, 'model': em or '', 'effort': ee or 'follow'}
         return {
             'type': 'state',
             'session': self.session,
@@ -940,6 +1049,8 @@ class CompanionEngine:
                 'mention_active': slot.mention_active,
                 'current_turn_id': slot.tail.turn_id if self.session.get('bound') else '',
                 'model_config': {
+                    'task_routes': {m: dict(self.task_routes[m]) for m in TASK_ROUTE_MODES},
+                    'effective_routes': effective_routes,
                     'agy_model': self.agy_model,
                     'agy_effort': self.agy_effort,
                     'codex_model': self.codex_model,
@@ -1003,6 +1114,26 @@ class CompanionEngine:
             self._invalidate_platform_threads('AGY')
         if codex_changed:
             self._invalidate_platform_threads('Codex')
+        if isinstance(msg.get('task_routes'), dict):
+            incoming = msg['task_routes']
+            changed_groups: set[str] = set()
+            for mode in TASK_ROUTE_MODES:
+                if mode not in incoming:
+                    continue
+                old_cfg = self.task_routes[mode]
+                new_cfg = self._normalize_task_route(incoming[mode], slot)
+                if new_cfg != old_cfg:
+                    target_changed = (new_cfg['provider'], new_cfg['model']) != (old_cfg['provider'], old_cfg['model'])
+                    self.task_routes[mode] = new_cfg
+                    if target_changed:
+                        if mode in ('realtime', 'handin'):
+                            changed_groups.add('main')
+                        elif mode == 'draft':
+                            changed_groups.add('draft')
+                        elif mode == 'consult':
+                            changed_groups.add('consult')
+            for grp in changed_groups:
+                self._invalidate_route_group(grp)
         dismiss_oid = msg.get('dismiss_opinion_id')
         if dismiss_oid:
             if self.store.dismiss(cid, dismiss_oid):
@@ -1709,16 +1840,16 @@ class CompanionEngine:
     ) -> None:
         s = slot or self._slot()
         cid = s.session_id or self._conv_id()
-        platform = s.platform or self.session.get('platform', '')
-        model, effort = self._effective_model_effort(s)
+        source_platform = s.platform or self.session.get('platform', '')
         raw_origin = origin if origin in ('main', 'draft') else ('draft' if (editor_text or '').strip() else 'main')
         route = resolve_route(raw_origin, in_progress=s.tail.in_progress, mention_active=s.mention_active)
+        exec_provider, model, effort = self._resolve_task_route(route.mode, s)
         eff_origin = route.origin
         eff_audience = route.audience
         handin_forced = bool(route.mode == 'handin' and (s.handin_pending or route.force_emit))
         pkt_editor = (editor_text or '') if eff_origin == 'draft' else ''
         delta_editor = editor_text if eff_origin == 'draft' else None
-        if not cid or cid == 'unbound' or not model or platform not in ('Codex', 'AGY'):
+        if not cid or cid == 'unbound' or not model or source_platform not in ('Codex', 'AGY') or exec_provider not in ('Codex', 'AGY'):
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'unbound', 'mode': route.mode, 'handin_forced': handin_forced})
             s.obs_running = False
             return
@@ -1736,14 +1867,48 @@ class CompanionEngine:
         if facts.get('claim_checks'):
             trace_log.log_event('core', 'collector', 'claim_checks', session_id=cid, turn_id=turn_id, data={'claim_checks': facts['claim_checks']})
         is_draft = route.mode == 'draft'
-        if is_draft:
-            rotate = s.draft_tid is None or s.draft_turns >= MAX_DELTA_TURNS or s.draft_bytes >= MAX_THREAD_BYTES
-        else:
-            rotate = self.should_rotate_thread(turn_id, slot=s)
+        track_group = 'draft' if is_draft else 'main'
+        track_model_key = str(model or '')
+        if exec_provider == 'AGY':
+            sp = locator.split_agy_model(track_model_key, force_low=False)
+            if sp:
+                track_model_key = sp[0]
+        track_key = (track_group, exec_provider, track_model_key)
+        track = s.route_tracks.get(track_key)
+        same_group_keys = [k for k in s.route_tracks if k[0] == track_group]
+        if track is None:
+            track = ThreadTrack(provider=exec_provider, model=track_model_key)
+            if not same_group_keys and exec_provider == source_platform:
+                if is_draft:
+                    track.tid, track.turn_id, track.turns, track.bytes = s.draft_tid, s.draft_turn_id, s.draft_turns, s.draft_bytes
+                else:
+                    track.tid, track.turn_id, track.turns, track.bytes = s.active_tid, s.active_turn_id, s.turn_turns, s.turn_bytes
+            s.route_tracks[track_key] = track
+            same_group_keys.append(track_key)
+        elif len(same_group_keys) == 1 and exec_provider == source_platform:
+            if is_draft:
+                if s.draft_tid is None:
+                    track.tid = None
+                elif track.tid is None:
+                    track.tid = s.draft_tid
+                track.turns = s.draft_turns
+                track.bytes = s.draft_bytes
+            else:
+                if s.active_tid is None:
+                    track.tid = None
+                elif track.tid is None:
+                    track.tid = s.active_tid
+                track.turns = s.turn_turns
+                track.bytes = s.turn_bytes
+        multi_track = (len(same_group_keys) > 1) or (exec_provider != source_platform)
+        use_cursor = track.cursor if multi_track else None
+        rotate = track.tid is None or track.turns >= MAX_DELTA_TURNS or track.bytes >= MAX_THREAD_BYTES
         active_ops = [o for o in self.store.list_sorted(cid) if o.get('track') != 'consult' and o.get('origin') == eff_origin]
         all_disc = self._flat_discussions(cid)
-        new_disc = all_disc[s.sent_disc_total:]
-        new_images = list(s.tail.image_items[-2:]) if rotate else list(s.tail.image_items[s.tail._sent_image_count:])
+        disc_sent = track.sent_disc_total if multi_track else s.sent_disc_total
+        new_disc = all_disc[disc_sent:]
+        img_sent = track.cursor.sent_image_count if multi_track else s.tail._sent_image_count
+        new_images = list(s.tail.image_items[-2:]) if rotate else list(s.tail.image_items[img_sent:])
         peer_edits = [
             (other_slot.title, set(collector._extract_turn_edited_files(other_slot.tail)))
             for other_cid, other_slot in self.slots.items()
@@ -1776,7 +1941,7 @@ class CompanionEngine:
         else:
             runtime_tail = '【本次去向】面向用户'
         force_delta = bool(pending_ai_ids) or (route.mode == 'handin' and route.bypass_dedup)
-        prev_turn_id = s.draft_turn_id if is_draft else s.active_turn_id
+        prev_turn_id = track.turn_id
         turn_boundary = (
             f'【已进入新轮次 {turn_id}（上一轮 {prev_turn_id} 已结束，以下仅围绕本轮新进展核查，勿翻旧账）】'
             if (not rotate and prev_turn_id and prev_turn_id != turn_id) else ''
@@ -1786,6 +1951,7 @@ class CompanionEngine:
                 s.tail, facts, self.store.rejected.get(cid), pkt_editor,
                 active_opinions=active_ops, recent_discussions=all_disc,
                 global_probes=global_probes, runtime_tail=runtime_tail,
+                cursor=use_cursor,
             )
             if rotate else
             collector.build_delta_packet(
@@ -1794,16 +1960,28 @@ class CompanionEngine:
                 global_probes=global_probes, runtime_tail=runtime_tail,
                 force_emit=force_delta,
                 turn_boundary=turn_boundary,
+                cursor=use_cursor,
             )
         )
+        if use_cursor is None:
+            track.cursor.last_sent_counts = s.tail._last_sent_counts
+            track.cursor.last_sent_tool_seq = s.tail._last_sent_tool_seq
+            track.cursor.emitted_para_count = s.tail._emitted_para_count
+            track.cursor.sent_image_count = s.tail._sent_image_count
+            track.cursor.last_sent_ctx_hash = s.tail._last_sent_ctx_hash
+            track.cursor.last_sent_diff_hash = s.tail._last_sent_diff_hash
         if not pkt.strip():
-            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'empty_packet', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced})
-            s.sent_disc_total = len(all_disc)
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'empty_packet', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'exec_provider': exec_provider})
+            track.sent_disc_total = len(all_disc)
+            if not multi_track:
+                s.sent_disc_total = len(all_disc)
             s.obs_running = False
             return
         if not route.bypass_dedup and self.store.has_done(cid, turn_id, pkt):
-            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'dedup_has_done', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced})
-            s.sent_disc_total = len(all_disc)
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'dedup_has_done', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'exec_provider': exec_provider})
+            track.sent_disc_total = len(all_disc)
+            if not multi_track:
+                s.sent_disc_total = len(all_disc)
             s.obs_running = False
             return
         trace_id = uuid.uuid4().hex[:12]
@@ -1812,7 +1990,7 @@ class CompanionEngine:
             'core', 'observe', 'observe_start',
             session_id=cid, turn_id=turn_id, trace_id=trace_id,
             data={
-                'platform': platform, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'origin': eff_origin, 'audience': eff_audience,
+                'platform': source_platform, 'exec_provider': exec_provider, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'origin': eff_origin, 'audience': eff_audience,
                 'mode': route.mode, 'handin_forced': handin_forced, 'turn_boundary': bool(turn_boundary),
                 'urgent': urgent, 'since_last_realtime_s': since_last_realtime_s,
                 'packet_len': len(pkt), 'packet': pkt,
@@ -1836,16 +2014,19 @@ class CompanionEngine:
 
         ran_model_call = False
         try:
-            if platform == 'Codex':
-                cch = await self._ensure_codex(s.profile)
+            cdx_profile = s.profile if source_platform == 'Codex' else None
+            if exec_provider == 'Codex':
+                cch = await self._ensure_codex(cdx_profile)
                 if gen != s.session_gen:
                     return
                 if rotate:
                     new_tid = await cch.open_thread(model, OBSERVE_CONTRACT)
-                    if is_draft:
-                        s.draft_tid = new_tid; s.draft_turn_id = turn_id; s.draft_turns = 0; s.draft_bytes = 0
-                    else:
-                        s.active_tid = new_tid; s.active_turn_id = turn_id; s.turn_turns = 0; s.turn_bytes = 0
+                    track.tid = new_tid; track.turn_id = turn_id; track.turns = 0; track.bytes = 0
+                    if not multi_track:
+                        if is_draft:
+                            s.draft_tid = new_tid; s.draft_turn_id = turn_id; s.draft_turns = 0; s.draft_bytes = 0
+                        else:
+                            s.active_tid = new_tid; s.active_turn_id = turn_id; s.turn_turns = 0; s.turn_bytes = 0
             else:
                 ach = await self._ensure_agy()
                 if gen != s.session_gen:
@@ -1853,12 +2034,14 @@ class CompanionEngine:
                 if rotate:
                     open_kw = {'effort': effort} if effort is not None else {}
                     new_tid = await ach.open_session(model, force_low=False, **open_kw)
-                    if is_draft:
-                        s.draft_tid = new_tid; s.draft_turn_id = turn_id; s.draft_turns = 0; s.draft_bytes = 0
-                    else:
-                        s.active_tid = new_tid; s.active_turn_id = turn_id; s.turn_turns = 0; s.turn_bytes = 0
-            text_in = pkt if (platform == 'Codex' or not rotate) else (OBSERVE_CONTRACT + '\n\n' + pkt)
-            use_tid = s.draft_tid if is_draft else s.active_tid
+                    track.tid = new_tid; track.turn_id = turn_id; track.turns = 0; track.bytes = 0
+                    if not multi_track:
+                        if is_draft:
+                            s.draft_tid = new_tid; s.draft_turn_id = turn_id; s.draft_turns = 0; s.draft_bytes = 0
+                        else:
+                            s.active_tid = new_tid; s.active_turn_id = turn_id; s.turn_turns = 0; s.turn_bytes = 0
+            text_in = pkt if (exec_provider == 'Codex' or not rotate) else (OBSERVE_CONTRACT + '\n\n' + pkt)
+            use_tid = track.tid
             def _on_delta(chunk: str) -> None:
                 nonlocal pushed_focus
                 if gen != s.session_gen:
@@ -1878,15 +2061,17 @@ class CompanionEngine:
                     })
             turn_eff_kw = {'effort': effort} if effort is not None else {}
             ran_model_call = True
-            if platform == 'Codex':
+            if exec_provider == 'Codex':
                 turn_res = await cch.run_turn(use_tid, model, text_in, _on_delta, low_effort=False, images=new_images, **turn_eff_kw)
             else:
                 turn_res = await ach.run_turn(use_tid, model, text_in, _on_delta, force_low=False, images=new_images, **turn_eff_kw)
                 if isinstance(turn_res, dict) and turn_res.get('sid'):
-                    if is_draft:
-                        s.draft_tid = turn_res['sid']
-                    else:
-                        s.active_tid = turn_res['sid']
+                    track.tid = turn_res['sid']
+                    if not multi_track:
+                        if is_draft:
+                            s.draft_tid = turn_res['sid']
+                        else:
+                            s.active_tid = turn_res['sid']
             if gen != s.session_gen:
                 return
             tr = turn_res if isinstance(turn_res, dict) else {}
@@ -1904,12 +2089,12 @@ class CompanionEngine:
             else:
                 rec = self.store.apply(cid, turn_id, 'observe', parsed, oid=oid, origin=eff_origin, audience=eff_audience)
             if rec and eff_audience == 'user':
-                nudge_hook.remove_nudge(cid, rec['opinion_id'], nudge_dir=self.nudge_dir, platform=platform)
+                nudge_hook.remove_nudge(cid, rec['opinion_id'], nudge_dir=self.nudge_dir, platform=source_platform)
             if rec and rec.get('priority') == 'risk':
                 self._record_recent_risk(s.cwd or '', set(collector._extract_turn_edited_files(s.tail)), str(rec.get('summary') or ''))
             pruned = self.store.prune_stale_observe(cid, turn_id) if turn_id else []
             for poid in pruned:
-                nudge_hook.remove_nudge(cid, poid, nudge_dir=self.nudge_dir, platform=platform)
+                nudge_hook.remove_nudge(cid, poid, nudge_dir=self.nudge_dir, platform=source_platform)
             if pruned:
                 trace_log.log_event(
                     'core', 'observe', 'stale_opinions_pruned',
@@ -1921,16 +2106,22 @@ class CompanionEngine:
                 s.handin_pending = False
                 s.handin_since = 0.0
                 s.handin_done_sig = handin_sig
-            s.sent_disc_total = len(all_disc)
+            track.sent_disc_total = len(all_disc)
+            if not multi_track:
+                s.sent_disc_total = len(all_disc)
             sent_bytes = len(text_in.encode('utf-8'))
-            if is_draft:
-                s.draft_turns += 1
-                s.draft_bytes += sent_bytes
-                s.draft_turn_id = turn_id
-            else:
-                s.turn_turns += 1
-                s.turn_bytes += sent_bytes
-                s.active_turn_id = turn_id
+            track.turns += 1
+            track.bytes += sent_bytes
+            track.turn_id = turn_id
+            if not multi_track:
+                if is_draft:
+                    s.draft_turns += 1
+                    s.draft_bytes += sent_bytes
+                    s.draft_turn_id = turn_id
+                else:
+                    s.turn_turns += 1
+                    s.turn_bytes += sent_bytes
+                    s.active_turn_id = turn_id
             ttft_ms = round(float(tr['ttft']) * 1000, 1) if isinstance(tr.get('ttft'), (int, float)) else None
             total_ms = round((float(tr['total']) if isinstance(tr.get('total'), (int, float)) else (time.perf_counter() - obs_t0)) * 1000, 1)
             trace_log.log_event(
@@ -1939,7 +2130,7 @@ class CompanionEngine:
                 opinion_id=str(rec['opinion_id'] if rec else (parsed.target_id or oid)),
                 trace_id=trace_id,
                 data={
-                    'model': model, 'effort': effort or 'follow', 'platform': platform, 'origin': eff_origin, 'audience': eff_audience,
+                    'model': model, 'effort': effort or 'follow', 'platform': source_platform, 'exec_provider': exec_provider, 'origin': eff_origin, 'audience': eff_audience,
                     'mode': route.mode, 'handin_forced': handin_forced,
                     'cwd': s.cwd or '',
                     'files': sorted(set(collector._extract_turn_edited_files(s.tail))),
@@ -1965,7 +2156,7 @@ class CompanionEngine:
             if retracted_ok:
                 for ck in [k for k in self._nudge_cooldown if k[0] == cid and k[2] == str(parsed.target_id)]:
                     self._nudge_cooldown.pop(ck, None)
-                removed = nudge_hook.remove_nudge(cid, parsed.target_id, nudge_dir=self.nudge_dir, platform=platform)
+                removed = nudge_hook.remove_nudge(cid, parsed.target_id, nudge_dir=self.nudge_dir, platform=source_platform)
                 trace_log.log_event('core', 'observe', 'opinion_retracted', session_id=cid, turn_id=turn_id, opinion_id=str(parsed.target_id), trace_id=trace_id, data={'reason': 'self_corrected'})
                 trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid, turn_id=turn_id, opinion_id=str(parsed.target_id), trace_id=trace_id, data={'reason': 'retract', 'removed_from_queue': removed})
                 s.last_event = {
@@ -1990,7 +2181,7 @@ class CompanionEngine:
                     skip_reason, main_active = 'skipped_mention_active', False
                 else:
                     skip_reason, main_active = '', True
-                self.maybe_nudge(cid, turn_id, rec, parsed.nudge, main_active, skip_reason=skip_reason, trace_id=trace_id, origin=eff_origin, platform=platform)
+                self.maybe_nudge(cid, turn_id, rec, parsed.nudge, main_active, skip_reason=skip_reason, trace_id=trace_id, origin=eff_origin, platform=source_platform)
             if parsed.focus:
                 s.focus_label = parsed.focus
             if self._is_fg(cid):
@@ -2046,16 +2237,16 @@ class CompanionEngine:
         disc.append({'role': 'user', 'content': prompt})
         oid = uuid.uuid4().hex[:10]
         gen = slot.session_gen
-        platform = slot.platform or self.session.get('platform', '')
-        model, effort = self._effective_model_effort(slot)
+        source_platform = slot.platform or self.session.get('platform', '')
+        exec_provider, model, effort = self._resolve_task_route('consult', slot)
         trace_id = uuid.uuid4().hex[:12]
         ask_t0 = time.perf_counter()
         trace_log.log_event(
             'core', 'ask', 'ask_start',
             session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
-            data={'source': source, 'angle': angle, 'prompt': prompt, 'thread_id': tid_ui, 'model': model or '', 'effort': effort or 'follow'},
+            data={'source': source, 'angle': angle, 'prompt': prompt, 'thread_id': tid_ui, 'platform': source_platform, 'exec_provider': exec_provider, 'model': model or '', 'effort': effort or 'follow'},
         )
-        if not model or platform not in ('Codex', 'AGY'):
+        if not model or source_platform not in ('Codex', 'AGY') or exec_provider not in ('Codex', 'AGY'):
             disc.append({'role': 'assistant', 'content': '当前尚未绑定有效会话，请先切到 Codex 或 AGY 对话。', **extra_meta})
             trace_log.log_event(
                 'core', 'ask', 'ask_error',
@@ -2101,7 +2292,10 @@ class CompanionEngine:
             return ''
 
         try:
+            consult_key = (exec_provider, str(model or ''))
             ctid = slot.consult_threads.get(tid_ui)
+            if ctid is not None and slot.consult_meta.get(tid_ui) not in (None, consult_key):
+                ctid = None
             ask_images: list[dict] = []
             def _on_delta(chunk: str) -> None:
                 nonlocal pending_out
@@ -2116,15 +2310,17 @@ class CompanionEngine:
                             'delta': out, 'done': False, 'priority': 'normal', 'stance': consult_stance,
                         })
 
-            if platform == 'Codex':
-                cch = await self._ensure_codex(slot.profile)
+            if exec_provider == 'Codex':
+                cdx_profile = slot.profile if source_platform == 'Codex' else None
+                cch = await self._ensure_codex(cdx_profile)
                 if ctid is None:
                     ctid = await cch.open_thread(model, CONSULT_CONTRACT)
                     slot.consult_threads[tid_ui] = ctid
+                    slot.consult_meta[tid_ui] = consult_key
                     facts = collector.collect_facts(slot.cwd, slot.tail)
                     ask_images = list(slot.tail.image_items[-2:])
                     active_ops = self.store.list_sorted(cid)
-                    ctx = collector.build_initial_packet(slot.tail, facts, self.store.rejected.get(cid), active_opinions=active_ops)
+                    ctx = collector.build_initial_packet(slot.tail, facts, self.store.rejected.get(cid), active_opinions=active_ops, cursor=collector.PacketCursor())
                     full_q = f"【视角】{angle}\n\n{ctx}\n\n【用户提问】\n{prompt}"
                 else:
                     full_q = f"【视角】{angle}\n\n【用户追问】\n{prompt}"
@@ -2136,16 +2332,18 @@ class CompanionEngine:
                 if ctid is None:
                     ctid = await ach.open_session(model, force_low=False, **ask_eff_kw)
                     slot.consult_threads[tid_ui] = ctid
+                    slot.consult_meta[tid_ui] = consult_key
                     facts = collector.collect_facts(slot.cwd, slot.tail)
                     ask_images = list(slot.tail.image_items[-2:])
                     active_ops = self.store.list_sorted(cid)
-                    ctx = collector.build_initial_packet(slot.tail, facts, self.store.rejected.get(cid), active_opinions=active_ops)
+                    ctx = collector.build_initial_packet(slot.tail, facts, self.store.rejected.get(cid), active_opinions=active_ops, cursor=collector.PacketCursor())
                     full_q = CONSULT_CONTRACT + '\n\n' + f"【视角】{angle}\n\n{ctx}\n\n【用户提问】\n{prompt}"
                 else:
                     full_q = f"【视角】{angle}\n\n【用户追问】\n{prompt}"
                 ask_res = await ach.run_turn(ctid, model, full_q, _on_delta, force_low=False, images=ask_images, **ask_eff_kw)
                 if isinstance(ask_res, dict) and ask_res.get('sid') and ask_res['sid'] != ctid:
                     slot.consult_threads[tid_ui] = ask_res['sid']
+                    slot.consult_meta[tid_ui] = consult_key
             if gen != slot.session_gen:
                 return
             ar = ask_res if isinstance(ask_res, dict) else {}
@@ -2178,7 +2376,7 @@ class CompanionEngine:
                 session_id=cid, turn_id=slot.tail.turn_id, opinion_id=linked_oid or oid, trace_id=trace_id,
                 data={
                     'source': source, 'angle': angle, 'prompt': prompt, 'reply': body,
-                    'model': model or '', 'effort': effort or 'follow',
+                    'model': model or '', 'effort': effort or 'follow', 'platform': source_platform, 'exec_provider': exec_provider,
                     'linked_opinion_id': linked_oid or '', 'draft_phrasing': eff_phrasing, 'suggested_append': eff_phrasing,
                     'ttft_ms': ttft_ms, 'total_ms': total_ms, 'usage': ar.get('usage') or {},
                     'image_count': int(ar.get('image_count', len(ask_images))),

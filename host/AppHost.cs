@@ -31,6 +31,7 @@ internal sealed class V2Options
     public string AgyEffort { get; set; } = "follow";
     public string CodexModel { get; set; } = "follow";
     public string CodexEffort { get; set; } = "follow";
+    public Dictionary<string, TaskRouteOption>? TaskRoutes { get; set; }
 }
 
 internal sealed class AppHost : System.Windows.Application
@@ -87,6 +88,7 @@ internal sealed class AppHost : System.Windows.Application
     private V2Options _options = new();
     private UiBridgeServer? _ws;
     private OverlayWindow? _overlay;
+    private TaskRouteWindow? _taskRouteWin;
     private QuoteHaloWindow? _quoteHalo;
     private LowLevelInputGuard? _inputGuard;
     private DispatcherTimer? _presenceTimer;
@@ -402,12 +404,87 @@ internal sealed class AppHost : System.Windows.Application
         return lowercase ? s.ToLowerInvariant() : s;
     }
 
+    private static Dictionary<string, TaskRouteOption> CreateDefaultTaskRoutes() => new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["realtime"] = new TaskRouteOption(),
+        ["handin"] = new TaskRouteOption(),
+        ["draft"] = new TaskRouteOption(),
+        ["consult"] = new TaskRouteOption(),
+    };
+
+    private static string NormalizeProviderValue(string? raw)
+    {
+        var s = (raw ?? "").Trim().ToLowerInvariant();
+        return s switch
+        {
+            "agy" => "AGY",
+            "codex" => "Codex",
+            _ => "follow",
+        };
+    }
+
+    private void EnsureTaskRoutesNormalized()
+    {
+        var normalized = CreateDefaultTaskRoutes();
+        if (_options.TaskRoutes != null)
+        {
+            foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+            {
+                if (_options.TaskRoutes.TryGetValue(key, out var src) && src != null)
+                {
+                    normalized[key] = new TaskRouteOption
+                    {
+                        Provider = NormalizeProviderValue(src.Provider),
+                        Model = NormalizeOptionValue(src.Model),
+                        Effort = NormalizeOptionValue(src.Effort, lowercase: true),
+                    };
+                }
+            }
+        }
+        _options.TaskRoutes = normalized;
+    }
+
+    private Dictionary<string, object> BuildTaskRoutesPayload()
+    {
+        EnsureTaskRoutesNormalized();
+        var payload = new Dictionary<string, object>();
+        foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+        {
+            var r = _options.TaskRoutes![key];
+            payload[key] = new
+            {
+                provider = r.Provider,
+                model = r.Model,
+                effort = r.Effort,
+            };
+        }
+        return payload;
+    }
+
+    private void ApplyTaskRoutesJson(JsonElement trEl)
+    {
+        if (trEl.ValueKind != JsonValueKind.Object) return;
+        EnsureTaskRoutesNormalized();
+        foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+        {
+            if (!trEl.TryGetProperty(key, out var item) || item.ValueKind != JsonValueKind.Object) continue;
+            var cur = _options.TaskRoutes![key];
+            if (item.TryGetProperty("provider", out var pEl) && pEl.ValueKind == JsonValueKind.String)
+                cur.Provider = NormalizeProviderValue(pEl.GetString());
+            if (item.TryGetProperty("model", out var mEl) && mEl.ValueKind == JsonValueKind.String)
+                cur.Model = NormalizeOptionValue(mEl.GetString());
+            if (item.TryGetProperty("effort", out var eEl) && eEl.ValueKind == JsonValueKind.String)
+                cur.Effort = NormalizeOptionValue(eEl.GetString(), lowercase: true);
+        }
+    }
+
     private void SendModelControl()
     {
         SaveOptions();
         SendToCore(new
         {
             type = "control",
+            task_routes = BuildTaskRoutesPayload(),
             agy_model = _options.AgyModel,
             agy_effort = _options.AgyEffort,
             codex_model = _options.CodexModel,
@@ -551,6 +628,7 @@ internal sealed class AppHost : System.Windows.Application
         {
             try { _options = JsonSerializer.Deserialize<V2Options>(File.ReadAllText(_optionsV2Path, Encoding.UTF8)) ?? new(); }
             catch { _options = new(); }
+            EnsureTaskRoutesNormalized();
             return;
         }
         // Migrate only paused/quiet from legacy options.json without modifying legacy file.
@@ -567,6 +645,7 @@ internal sealed class AppHost : System.Windows.Application
             }
             catch { }
         }
+        EnsureTaskRoutesNormalized();
         SaveOptions();
     }
 
@@ -615,6 +694,7 @@ internal sealed class AppHost : System.Windows.Application
             type = "control",
             paused = _options.Paused,
             quiet = _options.Quiet,
+            task_routes = BuildTaskRoutesPayload(),
             agy_model = NormalizeOptionValue(_options.AgyModel),
             agy_effort = NormalizeOptionValue(_options.AgyEffort, lowercase: true),
             codex_model = NormalizeOptionValue(_options.CodexModel),
@@ -772,12 +852,15 @@ internal sealed class AppHost : System.Windows.Application
                     _options.CodexModel = NormalizeOptionValue(cm.GetString());
                 if (root.TryGetProperty("codex_effort", out var ce) && ce.ValueKind == JsonValueKind.String)
                     _options.CodexEffort = NormalizeOptionValue(ce.GetString(), lowercase: true);
+                if (root.TryGetProperty("task_routes", out var trEl) && trEl.ValueKind == JsonValueKind.Object)
+                    ApplyTaskRoutesJson(trEl);
                 SaveOptions();
                 Trace("ui", "ui_message", new
                 {
                     msg_type = "control",
                     paused = _options.Paused,
                     quiet = _options.Quiet,
+                    task_routes = BuildTaskRoutesPayload(),
                     agy_model = _options.AgyModel,
                     agy_effort = _options.AgyEffort,
                     codex_model = _options.CodexModel,
@@ -1392,6 +1475,7 @@ internal sealed class AppHost : System.Windows.Application
             bool receiptSessionIdOk = false;
             string receiptSample = "";
             bool v2ModelConfigOk = false;
+            bool taskRouteConfigOk = false;
             using (var client = new ClientWebSocket())
             {
                 client.Options.SetRequestHeader("Origin", "https://secondlook.ui");
@@ -1413,15 +1497,32 @@ internal sealed class AppHost : System.Windows.Application
                         && mcEl.TryGetProperty("agy_effort", out var mcAe) && mcAe.GetString() == "follow"
                         && mcEl.TryGetProperty("codex_model", out var mcCm) && mcCm.GetString() == "follow"
                         && mcEl.TryGetProperty("codex_effort", out var mcCe) && mcCe.GetString() == "follow"
+                        && mcEl.TryGetProperty("task_routes", out var trEl) && trEl.ValueKind == JsonValueKind.Object
+                        && trEl.TryGetProperty("realtime", out _) && trEl.TryGetProperty("handin", out _)
+                        && trEl.TryGetProperty("draft", out _) && trEl.TryGetProperty("consult", out _)
+                        && mcEl.TryGetProperty("effective_routes", out var erEl) && erEl.ValueKind == JsonValueKind.Object
                         && catEl.TryGetProperty("AGY", out var agyCat) && agyCat.ValueKind == JsonValueKind.Array
                         && catEl.TryGetProperty("Codex", out var cdxCat) && cdxCat.ValueKind == JsonValueKind.Array)
                     {
-                        var defaultOpt = new V2Options();
+                        var defaultOpt = new V2Options { TaskRoutes = CreateDefaultTaskRoutes() };
                         var rtJson = JsonSerializer.Serialize(defaultOpt);
                         v2ModelConfigOk = rtJson.Contains("\"AgyModel\":\"follow\"", StringComparison.Ordinal)
                             && rtJson.Contains("\"AgyEffort\":\"follow\"", StringComparison.Ordinal)
                             && rtJson.Contains("\"CodexModel\":\"follow\"", StringComparison.Ordinal)
-                            && rtJson.Contains("\"CodexEffort\":\"follow\"", StringComparison.Ordinal);
+                            && rtJson.Contains("\"CodexEffort\":\"follow\"", StringComparison.Ordinal)
+                            && rtJson.Contains("\"TaskRoutes\":", StringComparison.Ordinal);
+                        var testCat = ReadCombinedModelCatalog();
+                        await Dispatcher.InvokeAsync(() =>
+                        {
+                            var probeWin = new TaskRouteWindow(CreateDefaultTaskRoutes(), testCat, _ => { });
+                            var collected = probeWin.CollectRoutes();
+                            taskRouteConfigOk = collected.Count == 4
+                                && collected.ContainsKey("realtime")
+                                && collected.ContainsKey("handin")
+                                && collected.ContainsKey("draft")
+                                && collected.ContainsKey("consult");
+                            probeWin.Close();
+                        });
                     }
                 }
                 catch { v2ModelConfigOk = false; }
@@ -1641,6 +1742,7 @@ internal sealed class AppHost : System.Windows.Application
             }
 
             result["v2_model_config_ok"] = v2ModelConfigOk;
+            result["task_route_config_ok"] = taskRouteConfigOk;
             result["receipt_session_id_ok"] = receiptSessionIdOk;
             result["receipt_sample"] = receiptSample;
             result["trace_log_ok"] = traceLogOk;
@@ -1653,7 +1755,7 @@ internal sealed class AppHost : System.Windows.Application
                 && backdropMathOk && backdropLiveToneOk
                 && rotOk && token1 != token2
                 && reconnOk && reg2Ok && badToken403 && badOrigin403 && largeOk
-                && statePreservedAfterReload && draftProofOk && placeholderEmptyOk && imeGuardOk && quoteMatchSafetyOk && v2ModelConfigOk && receiptSessionIdOk && traceLogOk
+                && statePreservedAfterReload && draftProofOk && placeholderEmptyOk && imeGuardOk && quoteMatchSafetyOk && v2ModelConfigOk && taskRouteConfigOk && receiptSessionIdOk && traceLogOk
                 && migratedExists && jsErrList.Length == 0;
             result["all_ok"] = allOk;
             exitCode = allOk ? 0 : 1;
@@ -1760,81 +1862,49 @@ internal sealed class AppHost : System.Windows.Application
         return list;
     }
 
-    private static string EffortDisplayLabel(string effort) => effort switch
+    private List<TaskRouteCatalogItem> ReadCombinedModelCatalog()
     {
-        "low" => "低 (low)",
-        "medium" => "中 (medium)",
-        "high" => "高 (high)",
-        "xhigh" => "极高 (xhigh)",
-        _ => "跟随主会话",
-    };
-
-    private void PopulateModelSubMenu(ToolStripMenuItem parent, string platform)
-    {
-        parent.DropDownItems.Clear();
-        bool isAgy = platform == "AGY";
-        string cur = isAgy ? _options.AgyModel : _options.CodexModel;
-        var follow = new ToolStripMenuItem("跟随主模型") { Checked = cur == "follow" };
-        follow.Click += (_, _) =>
+        var list = new List<TaskRouteCatalogItem>();
+        foreach (var provider in new[] { "AGY", "Codex" })
         {
-            if (isAgy) _options.AgyModel = "follow"; else _options.CodexModel = "follow";
-            SendModelControl();
-            Trace("lifecycle", "tray_action", new { action = "set_model", platform, model = "follow" });
-        };
-        parent.DropDownItems.Add(follow);
-        var items = ReadModelCatalogFromState(platform);
-        if (items.Count > 0)
-            parent.DropDownItems.Add(new ToolStripSeparator());
-        foreach (var (id, name, _) in items)
-        {
-            var mi = new ToolStripMenuItem(name == id ? id : $"{name} ({id})") { Checked = string.Equals(cur, id, StringComparison.Ordinal) };
-            var chosen = id;
-            mi.Click += (_, _) =>
+            foreach (var (id, name, effs) in ReadModelCatalogFromState(provider))
             {
-                if (isAgy) _options.AgyModel = chosen; else _options.CodexModel = chosen;
-                SendModelControl();
-                Trace("lifecycle", "tray_action", new { action = "set_model", platform, model = chosen });
-            };
-            parent.DropDownItems.Add(mi);
+                list.Add(new TaskRouteCatalogItem
+                {
+                    Provider = provider,
+                    Id = id,
+                    Name = name,
+                    Efforts = effs,
+                });
+            }
         }
+        return list;
     }
 
-    private void PopulateEffortSubMenu(ToolStripMenuItem parent, string platform)
+    private void OpenTaskRouteWindow()
     {
-        parent.DropDownItems.Clear();
-        bool isAgy = platform == "AGY";
-        string curEff = isAgy ? _options.AgyEffort : _options.CodexEffort;
-        string curModel = isAgy ? _options.AgyModel : _options.CodexModel;
-        var follow = new ToolStripMenuItem("跟随主会话") { Checked = curEff == "follow" };
-        follow.Click += (_, _) =>
+        EnsureTaskRoutesNormalized();
+        if (_taskRouteWin != null && _taskRouteWin.IsLoaded)
         {
-            if (isAgy) _options.AgyEffort = "follow"; else _options.CodexEffort = "follow";
+            if (_taskRouteWin.WindowState == WindowState.Minimized)
+                _taskRouteWin.WindowState = WindowState.Normal;
+            _taskRouteWin.Activate();
+            return;
+        }
+        var current = new Dictionary<string, TaskRouteOption>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
+            current[key] = _options.TaskRoutes![key].Clone();
+        var win = new TaskRouteWindow(current, ReadCombinedModelCatalog(), saved =>
+        {
+            _options.TaskRoutes = saved;
+            EnsureTaskRoutesNormalized();
             SendModelControl();
-            Trace("lifecycle", "tray_action", new { action = "set_effort", platform, effort = "follow" });
-        };
-        parent.DropDownItems.Add(follow);
-        List<string> effs = new() { "low", "medium", "high", "xhigh" };
-        if (curModel != "follow")
-        {
-            var cat = ReadModelCatalogFromState(platform);
-            var hit = cat.Find(x => string.Equals(x.Id, curModel, StringComparison.Ordinal));
-            if (!string.IsNullOrEmpty(hit.Id))
-                effs = hit.Efforts;
-        }
-        if (effs.Count > 0)
-            parent.DropDownItems.Add(new ToolStripSeparator());
-        foreach (var ef in effs)
-        {
-            var mi = new ToolStripMenuItem(EffortDisplayLabel(ef)) { Checked = string.Equals(curEff, ef, StringComparison.OrdinalIgnoreCase) };
-            var chosen = ef;
-            mi.Click += (_, _) =>
-            {
-                if (isAgy) _options.AgyEffort = chosen; else _options.CodexEffort = chosen;
-                SendModelControl();
-                Trace("lifecycle", "tray_action", new { action = "set_effort", platform, effort = chosen });
-            };
-            parent.DropDownItems.Add(mi);
-        }
+            Trace("lifecycle", "tray_action", new { action = "save_task_routes", task_routes = BuildTaskRoutesPayload() });
+        });
+        win.Closed += (_, _) => { if (ReferenceEquals(_taskRouteWin, win)) _taskRouteWin = null; };
+        _taskRouteWin = win;
+        win.Show();
+        win.Activate();
     }
 
     private void SetupTray()
@@ -1842,21 +1912,7 @@ internal sealed class AppHost : System.Windows.Application
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开另想讨论 (Ctrl+Alt+L / J)", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "open_consult" }); Dispatcher.Invoke(() => _overlay?.OpenConsult()); });
         menu.Items.Add("审阅当前草稿 (Ctrl+Alt+K)", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "review_draft" }); Dispatcher.Invoke(TriggerReviewDraft); });
-        var modelRoot = new ToolStripMenuItem("另想模型与深度");
-        var agyModelItem = new ToolStripMenuItem("AGY 模型");
-        var agyEffortItem = new ToolStripMenuItem("AGY 思考深度");
-        var codexModelItem = new ToolStripMenuItem("Codex 模型");
-        var codexEffortItem = new ToolStripMenuItem("Codex 思考深度");
-        agyModelItem.DropDownOpening += (_, _) => PopulateModelSubMenu(agyModelItem, "AGY");
-        agyEffortItem.DropDownOpening += (_, _) => PopulateEffortSubMenu(agyEffortItem, "AGY");
-        codexModelItem.DropDownOpening += (_, _) => PopulateModelSubMenu(codexModelItem, "Codex");
-        codexEffortItem.DropDownOpening += (_, _) => PopulateEffortSubMenu(codexEffortItem, "Codex");
-        modelRoot.DropDownItems.Add(agyModelItem);
-        modelRoot.DropDownItems.Add(agyEffortItem);
-        modelRoot.DropDownItems.Add(new ToolStripSeparator());
-        modelRoot.DropDownItems.Add(codexModelItem);
-        modelRoot.DropDownItems.Add(codexEffortItem);
-        menu.Items.Add(modelRoot);
+        menu.Items.Add("任务路由配置…", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "open_task_routes" }); Dispatcher.Invoke(OpenTaskRouteWindow); });
         var pinItem = new ToolStripMenuItem("切其他软件时保持显示") { CheckOnClick = true, Checked = _options.PinVisible };
         pinItem.Click += (_, _) =>
         {

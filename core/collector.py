@@ -96,6 +96,18 @@ class EditorSnapshot:
 
 
 @dataclass
+class PacketCursor:
+    """Per-route send cursor isolating incremental packets across different models/providers."""
+    last_sent_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
+    last_sent_tool_seq: int = 0
+    emitted_para_count: int = 0
+    sent_image_count: int = 0
+    sent_disc_count: int = 0
+    last_sent_ctx_hash: str = ''
+    last_sent_diff_hash: str = ''
+
+
+@dataclass
 class TailState:
     offset: int = 0
     user_messages: list[str] = field(default_factory=list)
@@ -1235,6 +1247,7 @@ def build_initial_packet(
     recent_discussions: list[dict] | None = None,
     global_probes: str = '',
     runtime_tail: str = '',
+    cursor: PacketCursor | None = None,
 ) -> str:
     early = [f"[旧轮答复] {_clip(a, 240)}" for a in st.assistant_finals[:-2]]
     recent = [f"[主AI回复]\n{a}" for a in st.assistant_finals[-2:]]
@@ -1258,14 +1271,27 @@ def build_initial_packet(
         f"【全局只读轻探针】\n{global_probes}" if global_probes else '',
         runtime_tail if runtime_tail else '',
     ]
-    st._last_sent_counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
-    st._last_sent_tool_seq = st._tool_update_seq
-    st._emitted_para_count = len(st.assistant_stream_paras)
-    st._sent_image_count = len(st.image_items)
-    if recent_discussions is not None:
-        st._sent_disc_count = len(recent_discussions)
-    st._last_sent_ctx_hash = _text_sha256(facts.get('context_refs') or '')
-    st._last_sent_diff_hash = _text_sha256(facts.get('diff') or '')
+    counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
+    ctx_hash = _text_sha256(facts.get('context_refs') or '')
+    diff_hash = _text_sha256(facts.get('diff') or '')
+    if cursor is not None:
+        cursor.last_sent_counts = counts
+        cursor.last_sent_tool_seq = st._tool_update_seq
+        cursor.emitted_para_count = len(st.assistant_stream_paras)
+        cursor.sent_image_count = len(st.image_items)
+        if recent_discussions is not None:
+            cursor.sent_disc_count = len(recent_discussions)
+        cursor.last_sent_ctx_hash = ctx_hash
+        cursor.last_sent_diff_hash = diff_hash
+    else:
+        st._last_sent_counts = counts
+        st._last_sent_tool_seq = st._tool_update_seq
+        st._emitted_para_count = len(st.assistant_stream_paras)
+        st._sent_image_count = len(st.image_items)
+        if recent_discussions is not None:
+            st._sent_disc_count = len(recent_discussions)
+        st._last_sent_ctx_hash = ctx_hash
+        st._last_sent_diff_hash = diff_hash
     return _clip('\n\n'.join(b for b in blocks if b), 96 * 1024)
 
 
@@ -1280,32 +1306,53 @@ def build_delta_packet(
     runtime_tail: str = '',
     force_emit: bool = False,
     turn_boundary: str = '',
+    cursor: PacketCursor | None = None,
 ) -> str:
-    u0, a0, t0, e0, d0 = st._last_sent_counts
+    if cursor is not None:
+        u0, a0, t0, e0, d0 = cursor.last_sent_counts
+        e0 = min(e0, len(st.error_lines))
+        img0 = cursor.sent_image_count
+        para0 = cursor.emitted_para_count
+        tseq0 = cursor.last_sent_tool_seq
+        ctx_h0 = cursor.last_sent_ctx_hash
+        diff_h0 = cursor.last_sent_diff_hash
+    else:
+        u0, a0, t0, e0, d0 = st._last_sent_counts
+        img0 = st._sent_image_count
+        para0 = st._emitted_para_count
+        tseq0 = st._last_sent_tool_seq
+        ctx_h0 = st._last_sent_ctx_hash
+        diff_h0 = st._last_sent_diff_hash
     parts: list[str] = []
     has_delta = False
     has_new_reply_or_exec = False
     if len(st.user_messages) > u0:
         parts.append('【新增用户原话】\n' + '\n'.join(st.user_messages[u0:]))
         has_delta = True
-    if len(st.image_items) > st._sent_image_count:
-        new_imgs = st.image_items[st._sent_image_count:]
+    if len(st.image_items) > img0:
+        new_imgs = st.image_items[img0:]
         parts.append('【附图】\n' + '\n'.join(f"- {it['desc']}" for it in new_imgs))
-        st._sent_image_count = len(st.image_items)
+        if cursor is not None:
+            cursor.sent_image_count = len(st.image_items)
+        else:
+            st._sent_image_count = len(st.image_items)
         has_delta = True
     if disc_txt := _format_discussions(new_discussions):
         parts.append(f'【新增讨论共识】\n{disc_txt}')
         has_delta = True
-    if len(st.assistant_stream_paras) > st._emitted_para_count:
-        parts.append('【主AI输出中途完整论点】\n' + '\n\n'.join(st.assistant_stream_paras[st._emitted_para_count:]))
-        st._emitted_para_count = len(st.assistant_stream_paras)
+    if len(st.assistant_stream_paras) > para0:
+        parts.append('【主AI输出中途完整论点】\n' + '\n\n'.join(st.assistant_stream_paras[para0:]))
+        if cursor is not None:
+            cursor.emitted_para_count = len(st.assistant_stream_paras)
+        else:
+            st._emitted_para_count = len(st.assistant_stream_paras)
         has_delta = True
         has_new_reply_or_exec = True
     if len(st.assistant_finals) > a0:
         parts.append('【主AI最新回复】\n' + '\n\n'.join(st.assistant_finals[a0:]))
         has_delta = True
         has_new_reply_or_exec = True
-    if len(st.tool_events) > t0 or len(st.error_lines) > e0 or st._tool_update_seq > st._last_sent_tool_seq:
+    if len(st.tool_events) > t0 or len(st.error_lines) > e0 or st._tool_update_seq > tseq0:
         parts.append(f"【新增执行事实】\n{facts['exec_trace']}")
         has_delta = True
         has_new_reply_or_exec = True
@@ -1314,9 +1361,12 @@ def build_delta_packet(
     if len(st.tool_edit_diffs) > d0 and facts['diff']:
         diff_txt = str(facts['diff'])
         diff_hash = _text_sha256(diff_txt)
-        if diff_hash != st._last_sent_diff_hash:
+        if diff_hash != diff_h0:
             parts.append(f"【最新 diff】\n{diff_txt}")
-            st._last_sent_diff_hash = diff_hash
+            if cursor is not None:
+                cursor.last_sent_diff_hash = diff_hash
+            else:
+                st._last_sent_diff_hash = diff_hash
             has_delta = True
     if new_rejected:
         parts.append('【rejected_directions】\n' + '\n'.join(f'- {r}' for r in new_rejected[-10:]))
@@ -1324,8 +1374,13 @@ def build_delta_packet(
     if editor_text is not None:
         parts.append(f"【当前编辑区】\n{editor_text}")
         has_delta = True
-    st._last_sent_counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
-    st._last_sent_tool_seq = st._tool_update_seq
+    counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
+    if cursor is not None:
+        cursor.last_sent_counts = counts
+        cursor.last_sent_tool_seq = st._tool_update_seq
+    else:
+        st._last_sent_counts = counts
+        st._last_sent_tool_seq = st._tool_update_seq
     if not has_delta and not (force_emit and runtime_tail):
         return ''
     if op_txt := _format_active_opinions(active_opinions):
@@ -1335,9 +1390,12 @@ def build_delta_packet(
     ctx_txt = str(facts.get('context_refs') or '')
     if ctx_txt:
         ctx_hash = _text_sha256(ctx_txt)
-        if ctx_hash != st._last_sent_ctx_hash:
+        if ctx_hash != ctx_h0:
             parts.append(f"【关联原件与符号引用】\n{ctx_txt}")
-            st._last_sent_ctx_hash = ctx_hash
+            if cursor is not None:
+                cursor.last_sent_ctx_hash = ctx_hash
+            else:
+                st._last_sent_ctx_hash = ctx_hash
     if global_probes:
         parts.append(f"【全局只读轻探针】\n{global_probes}")
     if runtime_tail:

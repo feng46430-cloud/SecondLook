@@ -2861,6 +2861,134 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('bg-idle', eng.slots)
             self.assertEqual(eng.session['id'], 'bg-idle')
 
+    async def test_task_routes_cross_platform_isolation_and_same_model_effort_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'agy_src.jsonl'
+            nudge_dir = Path(td) / 'nudge'
+            log.write_text(
+                json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>跨平台路由测试</USER_REQUEST>'}) + '\n',
+                encoding='utf-8',
+            )
+            cdx_calls: list[dict] = []
+            agy_calls: list[dict] = []
+            agy_eff_sets: list[tuple[str, str]] = []
+
+            class _FakeCdx:
+                def __init__(self, profile=None):
+                    self.profile = profile
+                    self.n = 0
+                async def open_thread(self, model, contract):
+                    self.n += 1
+                    cdx_calls.append({'op': 'open', 'model': model, 'profile': self.profile, 'contract': contract[:12]})
+                    return f'cdx-t-{self.n}'
+                async def run_turn(self, tid, model, text, on_delta, *, low_effort=False, effort=None, images=None):
+                    cdx_calls.append({'op': 'turn', 'tid': tid, 'model': model, 'effort': effort, 'text': text})
+                    on_delta('FOCUS: 执行盯梢\nNUDGE: 检查关键改动\n\n核对核心路径\n\n详情依据')
+                    return {'ttft': 0.01, 'total': 0.02, 'usage': {}}
+
+            class _FakeAgy:
+                def __init__(self):
+                    self.n = 0
+                    self._session_effort: dict[str, str] = {}
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    self.n += 1
+                    sid = f'agy-s-{self.n}'
+                    if effort:
+                        self._session_effort[sid] = effort
+                    agy_calls.append({'op': 'open', 'model': model, 'effort': effort, 'sid': sid})
+                    return sid
+                async def run_turn(self, sid, model, text, on_delta, *, force_low=False, effort=None, images=None):
+                    if effort and sid in self._session_effort and self._session_effort[sid] != effort:
+                        agy_eff_sets.append((sid, effort))
+                        self._session_effort[sid] = effort
+                    agy_calls.append({'op': 'turn', 'sid': sid, 'model': model, 'effort': effort, 'text': text})
+                    on_delta('FOCUS: 交卷把关\n交卷核查完成\n\n一切稳妥\n\n详情')
+                    return {'sid': sid, 'ttft': 0.01, 'total': 0.02, 'usage': {}}
+
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=nudge_dir)
+            cdx = _FakeCdx(profile=None)
+            agy = _FakeAgy()
+            eng.codex_channels[None] = cdx
+            eng.agy = agy
+            slot = companion.SessionSlot(
+                session_id='rt-src', platform='AGY', title='RT', model='gemini-4-neon-high',
+                record_path=str(log), cwd=td,
+            )
+            eng.slots = {'rt-src': slot}
+            eng.session = {'id': 'rt-src', 'platform': 'AGY', 'title': 'RT', 'bound': True}
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+
+            with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]), \
+                 mock.patch.object(eng, '_codex_catalog', return_value=[
+                     {'id': 'gpt-6.2-sol', 'name': 'GPT-6.2-Sol', 'efforts': ['low', 'medium', 'high']},
+                     {'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['low', 'medium', 'high']},
+                 ]):
+                eng.handle_control({
+                    'task_routes': {
+                        'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'},
+                        'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
+                        'draft': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                        'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                    },
+                })
+                with log.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/core_fix.py'}}]}) + '\n')
+                    f.write(json.dumps({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'edited'}) + '\n')
+                companion.collector.tail_session('AGY', str(log), slot.tail)
+                await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+                cdx_turns = [c for c in cdx_calls if c['op'] == 'turn']
+                self.assertEqual(len(cdx_turns), 1)
+                self.assertEqual((cdx_turns[0]['model'], cdx_turns[0]['effort']), ('gpt-6.2-sol', 'low'))
+                self.assertEqual(nudge_hook._peek_queue_count('rt-src', nudge_dir=nudge_dir, platform='AGY'), (True, 1))
+                self.assertEqual(nudge_hook._peek_queue_count('rt-src', nudge_dir=nudge_dir, platform='Codex'), (False, 0))
+
+                with log.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '已修改完毕。'}) + '\n')
+                companion.collector.tail_session('AGY', str(log), slot.tail)
+                await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+                agy_turns = [c for c in agy_calls if c['op'] == 'turn']
+                self.assertEqual(len(agy_turns), 1)
+                self.assertIn('core_fix.py', agy_turns[0]['text'])
+                self.assertEqual(agy_turns[0]['effort'], 'high')
+
+                await eng._run_observe(slot.session_gen, '先检查并发锁', slot=slot, origin='draft')
+                await eng.handle_ask({'prompt': '给我独立判断', 'angle': 'free', 'thread_id': 'c-xplat'})
+                cdx_turns = [c for c in cdx_calls if c['op'] == 'turn']
+                self.assertEqual(len(cdx_turns), 3)
+                self.assertEqual((cdx_turns[1]['model'], cdx_turns[1]['effort']), ('gpt-6.3-astra', 'high'))
+                self.assertEqual((cdx_turns[2]['model'], cdx_turns[2]['effort']), ('gpt-6.3-astra', 'high'))
+
+                prev_main_tracks = dict(slot.route_tracks)
+                eng.handle_control({'task_routes': {'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'}}})
+                self.assertEqual(set(slot.route_tracks.keys()), set(prev_main_tracks.keys()))
+                eng.handle_control({'task_routes': {'consult': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'}}})
+                self.assertEqual(slot.consult_threads, {})
+                self.assertEqual(set(slot.route_tracks.keys()), set(prev_main_tracks.keys()))
+
+                agy_calls.clear(); agy_eff_sets.clear()
+                eng.handle_control({
+                    'task_routes': {
+                        'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'},
+                        'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
+                    },
+                })
+                slot.tail.in_progress = True
+                with log.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/reuse.py'}}]}) + '\n')
+                companion.collector.tail_session('AGY', str(log), slot.tail)
+                await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+                slot.tail.in_progress = False
+                with log.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '再交卷。'}) + '\n')
+                companion.collector.tail_session('AGY', str(log), slot.tail)
+                await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+                agy_opens = [c for c in agy_calls if c['op'] == 'open']
+                agy_turns = [c for c in agy_calls if c['op'] == 'turn']
+                self.assertEqual(len(agy_opens), 1)
+                self.assertEqual(len(agy_turns), 2)
+                self.assertEqual(agy_turns[0]['sid'], agy_turns[1]['sid'])
+                self.assertEqual(agy_eff_sets, [(agy_opens[0]['sid'], 'high')])
+
 
 if __name__ == '__main__':
     unittest.main()

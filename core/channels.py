@@ -291,6 +291,7 @@ class AgyChannel:
         self._nid = 1
         self._pending: dict[int, asyncio.Future] = {}
         self._chunks: dict[str, object] = {}
+        self._session_effort: dict[str, str] = {}
         self.permission_requests = 0
         self.discovered_models: list[dict] | None = None
         self._start_lock: asyncio.Lock | None = None
@@ -494,13 +495,19 @@ class AgyChannel:
             use_eff = eff_req if eff_req in locator.VALID_EFFORTS else orig_eff
             for cid, val in (('mode', 'plan'), ('model', family), ('thought_level', use_eff)):
                 await self._call('session/set_config_option', {'sessionId': sid, 'configId': cid, 'value': val}, 15)
+            if sid:
+                self._session_effort[sid] = use_eff
         elif eff_req in locator.VALID_EFFORTS:
             family = locator.canonical_model('AGY', model) or model
             for cid, val in (('mode', 'plan'), ('model', family), ('thought_level', eff_req)):
                 await self._call('session/set_config_option', {'sessionId': sid, 'configId': cid, 'value': val}, 15)
+            if sid:
+                self._session_effort[sid] = eff_req
         else:
             await self._call('session/set_mode', {'sessionId': sid, 'modeId': 'plan'}, 15)
             await self._call('session/set_model', {'sessionId': sid, 'modelId': locator.canonical_model('AGY', model) or model}, 15)
+            if sid:
+                self._session_effort[sid] = ''
         return sid
 
     async def run_turn(self, sid: str, model: str, text: str, on_delta, *, force_low: bool = False, effort: str | None = None, images: list[dict] | None = None, on_reset=None) -> dict:
@@ -530,6 +537,13 @@ class AgyChannel:
         sent_images = encoded_count
         image_fallback = False
         transient_retry = False
+        eff_req = str(effort).strip().lower() if effort else ''
+        if eff_req in locator.VALID_EFFORTS and cur_sid in self._session_effort and self._session_effort[cur_sid] != eff_req:
+            try:
+                await self._call('session/set_config_option', {'sessionId': cur_sid, 'configId': 'thought_level', 'value': eff_req}, 15)
+                self._session_effort[cur_sid] = eff_req
+            except Exception:
+                pass
         try:
             try:
                 res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, 90)
@@ -543,6 +557,8 @@ class AgyChannel:
                     cur_sid = await self.open_session(model, force_low=force_low, effort=effort)
                     tracked_sids.add(cur_sid)
                     self._chunks[cur_sid] = _make_cb(attempt_chunks)
+                    if eff_req in locator.VALID_EFFORTS:
+                        self._session_effort[cur_sid] = eff_req
                     res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, 90)
                 elif encoded_count > 0:
                     self._chunks.pop(cur_sid, None)
