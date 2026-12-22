@@ -69,6 +69,7 @@ def _looks_like_error(out: str, code: int | None) -> bool:
 
 def _clear_turn_errors(st: 'TailState') -> None:
     st.error_lines.clear()
+    st._dirty_fail_tool_idxs.clear()
     u0, a0, t0, _e0, d0 = st._last_sent_counts
     st._last_sent_counts = (u0, a0, t0, 0, d0)
     st._turn_tool_start = len(st.tool_events)
@@ -118,6 +119,7 @@ class TailState:
     _codex_call_idx: dict[str, int] = field(default_factory=dict)
     _tool_update_seq: int = 0
     _last_sent_tool_seq: int = 0
+    _dirty_fail_tool_idxs: list[int] = field(default_factory=list)
     _turn_tool_start: int = 0
     _last_sent_ctx_hash: str = ''
     _last_sent_diff_hash: str = ''
@@ -506,17 +508,26 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                 code = None
             if target_idx is not None and 0 <= target_idx < len(st.tool_events):
                 ev = st.tool_events[target_idx]
+                prev_exit = ev.get('exit')
+                was_nonzero = isinstance(prev_exit, int) and not isinstance(prev_exit, bool) and prev_exit != 0
+                was_serr = bool(ev.get('structured_error'))
                 updated = False
+                newly_failed = False
                 if code is not None:
                     ev['exit'] = code
                     updated = True
-                if structured_err and not ev.get('structured_error'):
+                    if code != 0 and not was_nonzero:
+                        newly_failed = True
+                if structured_err and not was_serr:
                     ev['structured_error'] = True
                     updated = True
+                    newly_failed = True
                 res_sum = _summarize_tool_output(ev['name'], out, code)
                 if res_sum:
                     ev['result'] = res_sum
                     updated = True
+                if newly_failed and target_idx not in st._dirty_fail_tool_idxs:
+                    st._dirty_fail_tool_idxs.append(target_idx)
                 if updated:
                     st._tool_update_seq += 1
             if not non_exec and _looks_like_error(out, code):
@@ -594,14 +605,21 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
             code = None
         if target_idx is not None and 0 <= target_idx < len(st.tool_events):
             ev = st.tool_events[target_idx]
+            prev_exit = ev.get('exit')
+            was_nonzero = isinstance(prev_exit, int) and not isinstance(prev_exit, bool) and prev_exit != 0
             updated = False
+            newly_failed = False
             if code is not None:
                 ev['exit'] = code
                 updated = True
+                if code != 0 and not was_nonzero:
+                    newly_failed = True
             res_sum = _summarize_tool_output(ev['name'], content, code)
             if res_sum:
                 ev['result'] = res_sum
                 updated = True
+            if newly_failed and target_idx not in st._dirty_fail_tool_idxs:
+                st._dirty_fail_tool_idxs.append(target_idx)
             if updated:
                 st._tool_update_seq += 1
         raw_err = row.get('error')
@@ -612,6 +630,8 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
             err_target = target_idx if (target_idx is not None and 0 <= target_idx < len(st.tool_events)) else (len(st.tool_events) - 1 if st.tool_events else None)
             if err_target is not None and not st.tool_events[err_target].get('structured_error'):
                 st.tool_events[err_target]['structured_error'] = True
+                if err_target not in st._dirty_fail_tool_idxs:
+                    st._dirty_fail_tool_idxs.append(err_target)
                 st._tool_update_seq += 1
         if err_text or (has_int_ec and raw_ec != 0) or (not non_exec and _looks_like_error(content, code)):
             lines = content.splitlines()

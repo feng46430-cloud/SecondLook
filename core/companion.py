@@ -18,6 +18,7 @@ import collector, locator, nudge_hook, trace_log
 MAX_DELTA_TURNS = 16
 MAX_THREAD_BYTES = 180 * 1024
 MERGE_WINDOW_S = 1.5
+HANDIN_DEBOUNCE_S = MERGE_WINDOW_S
 READONLY_MERGE_WINDOW_S = 8.0
 REALTIME_MIN_INTERVAL_S = 12.0
 NUDGE_COOLDOWN_S = 35.0
@@ -576,6 +577,7 @@ class SessionSlot:
     last_event: dict | None = None
     mention_active: bool = False
     handin_pending: bool = False
+    handin_since: float = 0.0
     handin_done_sig: tuple[str, int, int] = ('', -1, -1)
     auto_discovered: bool = False
     dirty_high_signal: bool = False
@@ -1326,16 +1328,20 @@ class CompanionEngine:
                 cur_handin_sig = (slot.tail.turn_id, len(slot.tail.assistant_finals), slot.tail.last_edit_idx)
                 if slot.tail.in_progress:
                     slot.handin_pending = False
+                    slot.handin_since = 0.0
                 else:
                     if slot.tail.turn_id != prev_tid:
                         slot.handin_pending = False
+                        slot.handin_since = 0.0
                     stopped_now = (
                         (prev_in_progress and not slot.tail.in_progress)
                         or (after[2] > before[2])
                         or (after[4] > before[4])
                     )
                     if stopped_now and cur_handin_sig != slot.handin_done_sig:
-                        slot.handin_pending = True
+                        if not slot.handin_pending:
+                            slot.handin_pending = True
+                            slot.handin_since = now
                 if slot.tail.turn_id != prev_tid:
                     slot.last_realtime_done_at = 0.0
                     if slot.tail.turn_id and self.store.demote_stale_risks(cid_slot, slot.tail.turn_id):
@@ -1356,12 +1362,13 @@ class CompanionEngine:
                     trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid_slot, turn_id=slot.tail.turn_id, data={'reason': 'new_turn', 'prev_turn_id': prev_tid, 'platform': platform})
                 if after != before or prev_in_progress != slot.tail.in_progress:
                     new_tools = slot.tail.tool_events[prev_tool_len:]
-                    updated_tools = slot.tail.tool_events[-6:] if slot.tail._tool_update_seq != prev_tool_seq else ()
-                    check_tools = (*new_tools, *updated_tools)
+                    new_fail_idxs = list(slot.tail._dirty_fail_tool_idxs)
+                    slot.tail._dirty_fail_tool_idxs.clear()
                     is_urgent = (
                         after[1] > before[1]
                         or not slot.tail.in_progress
-                        or any(_is_structured_tool_failure(ev) or _is_high_risk_tool_event(ev) for ev in check_tools)
+                        or bool(new_fail_idxs)
+                        or any(_is_structured_tool_failure(ev) or _is_high_risk_tool_event(ev) for ev in new_tools)
                     )
                     is_high_signal = (
                         is_urgent
@@ -1413,12 +1420,16 @@ class CompanionEngine:
                 or slot.last_realtime_done_at <= 0.0
                 or (now - slot.last_realtime_done_at >= REALTIME_MIN_INTERVAL_S)
             )
+            handin_waiting = slot.handin_pending and (now - slot.handin_since < HANDIN_DEBOUNCE_S)
+            handin_ready = slot.handin_pending and not handin_waiting
             if (slot.obs_dirty and not slot.obs_running and (
-                    slot.handin_pending
-                    or slot.editor_dirty
-                    or slot.active_tid is None
-                    or slot.active_turn_id != slot.tail.turn_id
-                    or (now - slot.dirty_since >= merge_win and interval_ok))):
+                    slot.editor_dirty
+                    or (not handin_waiting and (
+                        handin_ready
+                        or slot.active_tid is None
+                        or slot.active_turn_id != slot.tail.turn_id
+                        or (now - slot.dirty_since >= merge_win and interval_ok)
+                    )))):
                 urgent_flag = slot.dirty_urgent
                 since_last = round(now - slot.last_realtime_done_at, 2) if slot.last_realtime_done_at > 0 else None
                 if slot.main_dirty:
@@ -1843,6 +1854,7 @@ class CompanionEngine:
             self.store.mark_done(cid, turn_id, pkt)
             if route.mode == 'handin':
                 s.handin_pending = False
+                s.handin_since = 0.0
                 s.handin_done_sig = handin_sig
             s.sent_disc_total = len(all_disc)
             sent_bytes = len(text_in.encode('utf-8'))
@@ -1934,12 +1946,13 @@ class CompanionEngine:
             if gen == s.session_gen:
                 if route.mode == 'handin':
                     s.handin_pending = False
+                    s.handin_since = 0.0
                 s.focus_label = f'核对暂未完成：{str(e)[:28]}'
                 if self._is_fg(cid):
                     self.emit({'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None, 'delta': '', 'done': True, **stream_meta})
         finally:
             if gen == s.session_gen:
-                if ran_model_call and route.mode == 'realtime':
+                if ran_model_call and route.mode in ('realtime', 'handin'):
                     s.last_realtime_done_at = time.monotonic()
                 s.obs_running = False
                 self._end_op(s)

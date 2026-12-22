@@ -270,6 +270,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             await first_task
             self.assertFalse(eng._obs_running)
             eng._dirty_since = time.monotonic() - (companion.MERGE_WINDOW_S + 0.1)
+            eng._slot().handin_since = eng._dirty_since
             await eng.poll_tick()
             await eng.obs_task
             self.assertEqual(len(eng.codex.turns), 2)
@@ -1800,10 +1801,15 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             slot.active_turn_id = 'agy-1'
             self.assertTrue(slot.tail.in_progress)
 
-            # 2. Stop transition in poll_tick sets handin_pending=True and bypasses MERGE_WINDOW_S immediately
+            # 2. Stop transition in poll_tick sets handin_pending=True with 1.5s debounce before firing
             with log.open('a', encoding='utf-8') as f:
                 f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '修改已完成，全部通过。'}, ensure_ascii=False) + '\n')
-            await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=500.0):
+                await eng.poll_tick()
+            self.assertTrue(slot.handin_pending)
+            self.assertIsNone(slot.obs_task)
+            with mock.patch.object(companion.time, 'monotonic', return_value=501.6):
+                await eng.poll_tick()
             self.assertIsNotNone(slot.obs_task)
             await slot.obs_task
             self.assertEqual(len(seen_packets), 1)
@@ -2449,6 +2455,9 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 101.0):
                 await eng.poll_tick()
             self.assertTrue(slot.handin_pending)
+            self.assertEqual(spawned, [])
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 102.6):
+                await eng.poll_tick()
             self.assertEqual(len(spawned), 1)
 
     async def test_high_risk_exemption_survives_long_args_and_escaped_paths(self):
@@ -2613,6 +2622,148 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 await eng.poll_tick()
             self.assertEqual(len(spawned), 1)
             self.assertTrue(spawned[-1]['urgent'])
+
+    async def test_no_urgent_cascade_from_old_tools_and_no_back_to_back_handin(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'session.jsonl'
+            log.write_text(
+                json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>测试两项止血</USER_REQUEST>'}) + '\n',
+                encoding='utf-8',
+            )
+            seen_calls: list[dict] = []
+
+            class _FakeAgy:
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    return 'hem-agy'
+                async def run_turn(self, sid, model, text, on_delta, *, force_low=False, effort=None, images=None):
+                    on_delta('FOCUS: 检查\nSILENT')
+                    return {'sid': sid, 'ttft': 0.01, 'total': 0.02, 'usage': {}}
+
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
+            eng.agy = _FakeAgy()
+            slot = companion.SessionSlot(
+                session_id='hm1', platform='AGY', title='HM', model='gemini-4-neon-high',
+                record_path=str(log), active_tid='hem-agy', active_turn_id='agy-1',
+            )
+            eng.slots = {'hm1': slot}
+            eng.session = {'id': 'hm1', 'platform': 'AGY', 'title': 'HM', 'bound': True}
+            orig_spawn = eng._spawn_observe
+
+            def _rec_spawn(ed, slot=None, origin=None, *, urgent=False, since_last_realtime_s=None):
+                seen_calls.append({'urgent': urgent, 'since_last': since_last_realtime_s, 'origin': origin, 'in_progress': slot.tail.in_progress})
+
+            eng._spawn_observe = _rec_spawn
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+            slot.last_tool_update_seq = slot.tail._tool_update_seq
+            slot.last_stat = (log.stat().st_size, log.stat().st_mtime_ns)
+            slot.tail.in_progress = True
+
+            def _append(obj: dict) -> None:
+                with log.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps(obj, ensure_ascii=False) + '\n')
+
+            # --- Part 1: Old failed / high-risk tools must NOT cascade urgent to subsequent normal tools ---
+            base_t = 300.0
+            slot.last_realtime_done_at = base_t
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest'}}]})
+            _append({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 1, 'content': 'fail'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 1.0):
+                await eng.poll_tick()
+            self.assertTrue(slot.dirty_urgent)
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 2.6):
+                await eng.poll_tick()
+            self.assertEqual(len(seen_calls), 1)
+            self.assertTrue(seen_calls[-1]['urgent'])
+
+            # High-risk command call fires urgent on arrival
+            seen_calls.clear()
+            slot.last_realtime_done_at = base_t + 10.0
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'git push origin main'}}]})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 11.0):
+                await eng.poll_tick()
+            self.assertTrue(slot.dirty_urgent)
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 12.6):
+                await eng.poll_tick()
+            self.assertEqual(len(seen_calls), 1)
+            self.assertTrue(seen_calls[-1]['urgent'])
+
+            # High-risk command completes with exit=0 -> must NOT re-trigger urgent
+            seen_calls.clear()
+            slot.last_realtime_done_at = base_t + 20.0
+            _append({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'pushed ok'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 21.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 23.0):
+                await eng.poll_tick()
+            self.assertFalse(slot.dirty_urgent)
+            self.assertEqual(seen_calls, [])
+
+            # Three normal read/edit tools returning exit=0 while old fail/high-risk remain in last 6 tools -> NO urgent cascade
+            for k, tname in enumerate(('read_file', 'edit_file', 'read_file')):
+                _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': tname, 'args': {'Path': f'src/f{k}.py'}}]})
+                _append({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'ok'})
+                with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 24.0 + k):
+                    await eng.poll_tick()
+            self.assertFalse(slot.dirty_urgent)
+            self.assertEqual(seen_calls, [])
+
+            # Delayed structured failure on a tool MUST still fire urgent immediately
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'echo x'}}]})
+            _append({'source': 'TOOL', 'type': 'GENERIC', 'status': 'FAILED', 'error': 'boom', 'content': 'boom'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 27.5):
+                await eng.poll_tick()
+            self.assertEqual(len(seen_calls), 1)
+            self.assertTrue(seen_calls[-1]['urgent'])
+
+            # --- Part 2: False-stop debounce cancels handin; real handin refreshes cooldown to stop back-to-back realtime ---
+            seen_calls.clear()
+            slot.last_realtime_done_at = base_t + 40.0
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '阶段小结。'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 41.0):
+                await eng.poll_tick()
+            self.assertTrue(slot.handin_pending)
+            self.assertEqual(seen_calls, [])
+            # Tool starts 0.5s later -> cancels false handin cleanly
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'read_file', 'args': {'Path': 'src/next.py'}}]})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 41.5):
+                await eng.poll_tick()
+            self.assertFalse(slot.handin_pending)
+            self.assertEqual(slot.handin_since, 0.0)
+            self.assertEqual(seen_calls, [])
+
+            # Real stop held past 1.5s fires handin once; running real _run_observe updates last_realtime_done_at
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '全部完成。'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 50.0):
+                await eng.poll_tick()
+            self.assertTrue(slot.handin_pending)
+            self.assertEqual(seen_calls, [])
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 51.6):
+                await eng.poll_tick()
+            self.assertEqual(len(seen_calls), 1)
+            self.assertFalse(seen_calls[-1]['in_progress'])
+
+            slot.last_realtime_done_at = 0.0
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertFalse(slot.handin_pending)
+            self.assertGreater(slot.last_realtime_done_at, 0.0)
+
+            # Same-turn normal delta 1.0s after handin completion must be held by 12s min interval (no back-to-back realtime)
+            seen_calls.clear()
+            done_ts = slot.last_realtime_done_at
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/after.py'}}]})
+            with mock.patch.object(companion.time, 'monotonic', return_value=done_ts + 1.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=done_ts + 3.0):
+                await eng.poll_tick()
+            self.assertEqual(seen_calls, [])
+
+            # New turn still resets last_realtime_done_at for zero-delay first observation
+            _append({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>新轮次</USER_REQUEST>'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=done_ts + 4.0):
+                await eng.poll_tick()
+            self.assertEqual(slot.last_realtime_done_at, 0.0)
+            self.assertEqual(len(seen_calls), 1)
+            eng._spawn_observe = orig_spawn
 
 
 if __name__ == '__main__':
