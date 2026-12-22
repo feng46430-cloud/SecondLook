@@ -19,8 +19,39 @@ MAX_DELTA_TURNS = 16
 MAX_THREAD_BYTES = 180 * 1024
 MERGE_WINDOW_S = 1.5
 READONLY_MERGE_WINDOW_S = 8.0
+REALTIME_MIN_INTERVAL_S = 12.0
 NUDGE_COOLDOWN_S = 35.0
 _MENTION_SEPS = '，,：:、'
+
+_HIGH_RISK_TOOL_NAME_RE = re.compile(r'(?:publish|deploy|delete|kill|send_mail|push)', re.I)
+_HIGH_RISK_CMD_RE = re.compile(
+    r'(?:rm\s+-r|remove-item|rmdir|del\s+/f|'
+    r'git\s+(?:reset\s+--hard|clean\s+-f|checkout\s+--|push\b)|'
+    r'drop\s+table|truncate\s+table|delete\s+from|'
+    r'npm\s+publish|nuget\s+push|deploy_v2|deploy\.ps1|-action\s+(?:deploy|rollback)|'
+    r'install\.ps1|uninstall\.ps1|stop-process|taskkill|restart-service|register-scheduledtask|'
+    r'curl\b.*-x\s*(?:post|put|delete)|'
+    r'hooks\.json|config\.toml|options\.json|mcp_config\.json|settings\.json|agents\.md|'
+    r'\.gemini[\\/]config[\\/]rules|secondlook[\\/]app-v2|\.env\b)',
+    re.I,
+)
+
+
+def _is_structured_tool_failure(ev: dict) -> bool:
+    """Only trust real non-zero integer exit codes or explicit structured error markers."""
+    code = ev.get('exit')
+    if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+        return True
+    return bool(ev.get('structured_error'))
+
+
+def _is_high_risk_tool_event(ev: dict) -> bool:
+    """Detect zero-exit high-risk commands, deploys, deletes, pushes, or global config writes."""
+    name = str(ev.get('name') or '').strip().lower()
+    if name in collector._NON_EXEC_TOOL_NAMES:
+        return False
+    summary = str(ev.get('summary') or '')
+    return bool(_HIGH_RISK_TOOL_NAME_RE.search(name) or _HIGH_RISK_CMD_RE.search(summary))
 
 
 def _parse_mention_prefix(text: str) -> str | None:
@@ -556,6 +587,9 @@ class SessionSlot:
     handin_done_sig: tuple[str, int, int] = ('', -1, -1)
     auto_discovered: bool = False
     dirty_high_signal: bool = False
+    dirty_urgent: bool = False
+    last_realtime_done_at: float = 0.0
+    last_tool_update_seq: int = 0
 
 
 class CompanionEngine:
@@ -1210,13 +1244,21 @@ class CompanionEngine:
             s.dirty_since = time.monotonic()
 
     @staticmethod
-    def _tail_sig_for(t: collector.TailState) -> tuple[int, int, int, int, int, int, int]:
-        return (t.offset, len(t.user_messages), len(t.assistant_finals), len(t.assistant_stream_paras), len(t.tool_events), len(t.error_lines), len(t.image_items))
+    def _tail_sig_for(t: collector.TailState) -> tuple[int, int, int, int, int, int, int, int]:
+        return (t.offset, len(t.user_messages), len(t.assistant_finals), len(t.assistant_stream_paras), len(t.tool_events), len(t.error_lines), len(t.image_items), t._tool_update_seq)
 
-    def _tail_sig(self) -> tuple[int, int, int, int, int, int, int]:
+    def _tail_sig(self) -> tuple[int, int, int, int, int, int, int, int]:
         return self._tail_sig_for(self._slot().tail)
 
-    def _spawn_observe(self, editor_text: str | None, slot: SessionSlot | None = None, origin: str | None = None) -> None:
+    def _spawn_observe(
+        self,
+        editor_text: str | None,
+        slot: SessionSlot | None = None,
+        origin: str | None = None,
+        *,
+        urgent: bool = False,
+        since_last_realtime_s: float | None = None,
+    ) -> None:
         s = slot or self._slot()
         cid = s.session_id or self._conv_id()
         platform = s.platform or self.session.get('platform', '')
@@ -1231,7 +1273,10 @@ class CompanionEngine:
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'unbound'})
             return
         s.obs_running = True
-        s.obs_task = asyncio.create_task(self._run_observe(s.session_gen, editor_text, slot=s, origin=origin))
+        s.obs_task = asyncio.create_task(self._run_observe(
+            s.session_gen, editor_text, slot=s, origin=origin,
+            urgent=urgent, since_last_realtime_s=since_last_realtime_s,
+        ))
 
     def _check_file_stat(self, slot: SessionSlot) -> bool:
         if not slot.record_path:
@@ -1281,7 +1326,9 @@ class CompanionEngine:
                 prev_in_progress = slot.tail.in_progress
                 prev_edit_idx = slot.tail.last_edit_idx
                 prev_tool_len = len(slot.tail.tool_events)
+                prev_tool_seq = slot.last_tool_update_seq
                 collector.tail_session(platform, slot.record_path, slot.tail)
+                slot.last_tool_update_seq = slot.tail._tool_update_seq
                 after = self._tail_sig_for(slot.tail)
                 cid_slot = slot.session_id or self._conv_id()
                 cur_handin_sig = (slot.tail.turn_id, len(slot.tail.assistant_finals), slot.tail.last_edit_idx)
@@ -1298,6 +1345,7 @@ class CompanionEngine:
                     if stopped_now and cur_handin_sig != slot.handin_done_sig:
                         slot.handin_pending = True
                 if slot.tail.turn_id != prev_tid:
+                    slot.last_realtime_done_at = 0.0
                     if slot.tail.turn_id and self.store.demote_stale_risks(cid_slot, slot.tail.turn_id):
                         trace_log.log_event(
                             'core', 'observe', 'stale_risks_demoted',
@@ -1316,20 +1364,27 @@ class CompanionEngine:
                     trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid_slot, turn_id=slot.tail.turn_id, data={'reason': 'new_turn', 'prev_turn_id': prev_tid, 'platform': platform})
                 if after != before or prev_in_progress != slot.tail.in_progress:
                     new_tools = slot.tail.tool_events[prev_tool_len:]
-                    is_high_signal = (
+                    updated_tools = slot.tail.tool_events[-6:] if slot.tail._tool_update_seq != prev_tool_seq else ()
+                    check_tools = (*new_tools, *updated_tools)
+                    is_urgent = (
                         after[1] > before[1]
+                        or not slot.tail.in_progress
+                        or any(_is_structured_tool_failure(ev) or _is_high_risk_tool_event(ev) for ev in check_tools)
+                    )
+                    is_high_signal = (
+                        is_urgent
                         or after[2] > before[2]
                         or after[3] > before[3]
                         or after[5] > before[5]
                         or after[6] > before[6]
                         or slot.tail.last_edit_idx > prev_edit_idx
-                        or not slot.tail.in_progress
                         or any(
                             str(ev.get('name') or '').strip().lower() not in collector._NON_EXEC_TOOL_NAMES
-                            or (isinstance(ev.get('exit'), int) and ev.get('exit') != 0)
                             for ev in new_tools
                         )
                     )
+                    if is_urgent:
+                        slot.dirty_urgent = True
                     if is_high_signal:
                         slot.dirty_high_signal = True
                     trace_log.log_event(
@@ -1349,6 +1404,7 @@ class CompanionEngine:
                             'errors_cleared': len(slot.tail.error_lines) < prev_err_cnt,
                             'in_progress': slot.tail.in_progress,
                             'image_count': len(slot.tail.image_items),
+                            'urgent': is_urgent,
                         },
                     )
                     slot.main_dirty = True
@@ -1356,17 +1412,27 @@ class CompanionEngine:
             if len(self._flat_discussions(slot.session_id or self._conv_id())) > slot.sent_disc_total:
                 slot.main_dirty = True
                 slot.dirty_high_signal = True
+                slot.dirty_urgent = True
                 self._mark_dirty(slot)
-            merge_win = MERGE_WINDOW_S if (slot.dirty_high_signal or not slot.tail.in_progress or not slot.main_dirty) else READONLY_MERGE_WINDOW_S
+            merge_win = MERGE_WINDOW_S if (slot.dirty_urgent or slot.dirty_high_signal or not slot.tail.in_progress or not slot.main_dirty) else READONLY_MERGE_WINDOW_S
+            interval_ok = (
+                not slot.tail.in_progress
+                or slot.dirty_urgent
+                or slot.last_realtime_done_at <= 0.0
+                or (now - slot.last_realtime_done_at >= REALTIME_MIN_INTERVAL_S)
+            )
             if (slot.obs_dirty and not slot.obs_running and (
                     slot.handin_pending
                     or slot.editor_dirty
                     or slot.active_tid is None
                     or slot.active_turn_id != slot.tail.turn_id
-                    or now - slot.dirty_since >= merge_win)):
+                    or (now - slot.dirty_since >= merge_win and interval_ok))):
+                urgent_flag = slot.dirty_urgent
+                since_last = round(now - slot.last_realtime_done_at, 2) if slot.last_realtime_done_at > 0 else None
                 if slot.main_dirty:
                     slot.main_dirty = False
                     slot.dirty_high_signal = False
+                    slot.dirty_urgent = False
                     if slot.editor_dirty and slot.last_editor_text.strip():
                         slot.obs_dirty = True
                         slot.dirty_since = now
@@ -1374,17 +1440,19 @@ class CompanionEngine:
                         slot.editor_dirty = False
                         slot.obs_dirty = False
                         slot.dirty_since = 0.0
-                    self._spawn_observe(None, slot=slot, origin='main')
+                    self._spawn_observe(None, slot=slot, origin='main', urgent=urgent_flag, since_last_realtime_s=since_last)
                 elif slot.editor_dirty and slot.last_editor_text.strip():
                     slot.editor_dirty = False
                     slot.obs_dirty = False
                     slot.dirty_since = 0.0
-                    self._spawn_observe(slot.last_editor_text, slot=slot, origin='draft')
+                    slot.dirty_urgent = False
+                    self._spawn_observe(slot.last_editor_text, slot=slot, origin='draft', urgent=urgent_flag, since_last_realtime_s=since_last)
                 else:
                     slot.editor_dirty = False
                     slot.obs_dirty = False
                     slot.dirty_since = 0.0
-                    self._spawn_observe(None, slot=slot, origin='main')
+                    slot.dirty_urgent = False
+                    self._spawn_observe(None, slot=slot, origin='main', urgent=urgent_flag, since_last_realtime_s=since_last)
 
     def discover_background_sessions(self, *, max_age_s: float = 1800.0, limit: int = 8) -> list[str]:
         """Attach recent interactive AGY/Codex sessions into self.slots without claiming foreground or spamming LLM calls."""
@@ -1561,7 +1629,16 @@ class CompanionEngine:
             self.agy = AgyChannel()
         return self.agy
 
-    async def _run_observe(self, gen: int, editor_text: str | None, slot: SessionSlot | None = None, origin: str | None = None) -> None:
+    async def _run_observe(
+        self,
+        gen: int,
+        editor_text: str | None,
+        slot: SessionSlot | None = None,
+        origin: str | None = None,
+        *,
+        urgent: bool = False,
+        since_last_realtime_s: float | None = None,
+    ) -> None:
         s = slot or self._slot()
         cid = s.session_id or self._conv_id()
         platform = s.platform or self.session.get('platform', '')
@@ -1669,6 +1746,7 @@ class CompanionEngine:
             data={
                 'platform': platform, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'origin': eff_origin, 'audience': eff_audience,
                 'mode': route.mode, 'handin_forced': handin_forced, 'turn_boundary': bool(turn_boundary),
+                'urgent': urgent, 'since_last_realtime_s': since_last_realtime_s,
                 'packet_len': len(pkt), 'packet': pkt,
                 'global_probes_len': len(global_probes),
                 'image_count': len(new_images),
@@ -1688,6 +1766,7 @@ class CompanionEngine:
         def _stream_oid() -> str:
             return parser.target_id or oid
 
+        ran_model_call = False
         try:
             if platform == 'Codex':
                 cch = await self._ensure_codex(s.profile)
@@ -1730,6 +1809,7 @@ class CompanionEngine:
                         **stream_meta,
                     })
             turn_eff_kw = {'effort': effort} if effort is not None else {}
+            ran_model_call = True
             if platform == 'Codex':
                 turn_res = await cch.run_turn(use_tid, model, text_in, _on_delta, low_effort=False, images=new_images, **turn_eff_kw)
             else:
@@ -1867,6 +1947,8 @@ class CompanionEngine:
                     self.emit({'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None, 'delta': '', 'done': True, **stream_meta})
         finally:
             if gen == s.session_gen:
+                if ran_model_call and route.mode == 'realtime':
+                    s.last_realtime_done_at = time.monotonic()
                 s.obs_running = False
                 self._end_op(s)
                 if self._is_fg(cid):

@@ -1083,7 +1083,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             import collector
             t_st = collector.TailState()
             self.assertFalse(hasattr(t_st, 'assistant_thinking'))
-            self.assertEqual(len(companion.CompanionEngine._tail_sig_for(t_st)), 7)
+            self.assertEqual(len(companion.CompanionEngine._tail_sig_for(t_st)), 8)
 
     async def test_quiet_blocks_nudge_and_clears_pending_queue(self):
         import nudge_hook
@@ -1971,6 +1971,10 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(slot.dirty_high_signal)
             slot.dirty_since = time.monotonic() - 1.7
             await eng.poll_tick()
+            self.assertIsNone(slot.obs_task)
+            self.assertEqual(len(obs_calls), 1)
+            slot.last_realtime_done_at = time.monotonic() - companion.REALTIME_MIN_INTERVAL_S - 0.1
+            await eng.poll_tick()
             self.assertIsNotNone(slot.obs_task)
             await slot.obs_task
             self.assertEqual(len(obs_calls), 2)
@@ -2340,6 +2344,112 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order, ['exec_begin', 'exec_done', 'terminated'])
         self.assertIsNone(ach.proc)
         self.assertFalse(ach._initialized)
+
+    async def test_realtime_trailing_coalesce_and_strict_exemptions(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'session.jsonl'
+            log.write_text(
+                json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>开始重构</USER_REQUEST>'}) + '\n',
+                encoding='utf-8',
+            )
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
+            slot = companion.SessionSlot(
+                session_id='tm1', platform='AGY', title='TM', model='model-alpha-high',
+                record_path=str(log), active_tid='tid-1', active_turn_id='agy-1',
+            )
+            eng.slots = {'tm1': slot}
+            eng.session = {'id': 'tm1', 'platform': 'AGY', 'title': 'TM', 'bound': True}
+            spawned: list[dict] = []
+
+            def _fake_spawn(editor_text, slot=None, origin=None, *, urgent=False, since_last_realtime_s=None):
+                spawned.append({'urgent': urgent, 'since_last': since_last_realtime_s, 'origin': origin})
+
+            eng._spawn_observe = _fake_spawn
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+            slot.last_tool_update_seq = slot.tail._tool_update_seq
+            slot.last_stat = (log.stat().st_size, log.stat().st_mtime_ns)
+            slot.tail.in_progress = True
+
+            def _append_row(obj: dict) -> None:
+                with log.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps(obj, ensure_ascii=False) + '\n')
+
+            base_t = 100.0
+            slot.last_realtime_done_at = base_t
+            _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/app.py'}}]})
+            _append_row({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'ok'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 3.0):
+                await eng.poll_tick()
+            self.assertTrue(slot.obs_dirty)
+            self.assertFalse(slot.dirty_urgent)
+            self.assertEqual(spawned, [])
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 6.0):
+                await eng.poll_tick()
+            self.assertEqual(spawned, [])
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + companion.REALTIME_MIN_INTERVAL_S + 0.1):
+                await eng.poll_tick()
+            self.assertEqual(len(spawned), 1)
+            self.assertFalse(spawned[-1]['urgent'])
+
+            spawned.clear()
+            slot.last_realtime_done_at = base_t + 20.0
+            _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'echo check'}}]})
+            _append_row({'source': 'TOOL', 'type': 'GENERIC', 'content': 'RuntimeError: benign text in stdout'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 22.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 24.0):
+                await eng.poll_tick()
+            self.assertFalse(slot.dirty_urgent)
+            self.assertEqual(spawned, [])
+
+            _append_row({'source': 'TOOL', 'type': 'GENERIC', 'status': 'FAILED', 'error': 'permission denied', 'content': 'failed'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 24.5):
+                await eng.poll_tick()
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(spawned[-1]['urgent'])
+
+            spawned.clear()
+            slot.last_realtime_done_at = base_t + 40.0
+            _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest'}}]})
+            _append_row({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 1, 'content': '1 failed'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 41.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 42.6):
+                await eng.poll_tick()
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(spawned[-1]['urgent'])
+
+            self.assertFalse(companion._is_high_risk_tool_event({'name': 'read_file', 'summary': '{"Path":"hooks.json"}'}))
+            self.assertTrue(companion._is_high_risk_tool_event({'name': 'edit_file', 'summary': '{"Path":"~/.codex/hooks.json"}'}))
+            self.assertTrue(companion._is_high_risk_tool_event({'name': 'run_command', 'summary': 'git push origin main'}))
+            self.assertTrue(companion._is_high_risk_tool_event({'name': 'run_command', 'summary': 'deploy_v2.ps1 -Action deploy'}))
+            spawned.clear()
+            slot.last_realtime_done_at = base_t + 60.0
+            _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'git push origin main'}}]})
+            _append_row({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'pushed'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 61.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 62.6):
+                await eng.poll_tick()
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(spawned[-1]['urgent'])
+
+            spawned.clear()
+            slot.last_realtime_done_at = base_t + 80.0
+            _append_row({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>下一轮</USER_REQUEST>'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 81.0):
+                await eng.poll_tick()
+            self.assertEqual(slot.last_realtime_done_at, 0.0)
+            self.assertEqual(len(spawned), 1)
+
+            spawned.clear()
+            slot.active_turn_id = slot.tail.turn_id
+            slot.last_realtime_done_at = base_t + 100.0
+            _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '已完成修改。'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 101.0):
+                await eng.poll_tick()
+            self.assertTrue(slot.handin_pending)
+            self.assertEqual(len(spawned), 1)
 
 
 if __name__ == '__main__':

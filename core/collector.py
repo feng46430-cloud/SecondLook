@@ -392,7 +392,14 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
             if any(k in low for k in _REAL_ENTRY_KEYWORDS):
                 st.seen_real_entry = True; st.only_isolated_unit = False
         elif ptype in ('function_call_output', 'custom_tool_call_output'):
-            out = _extract_codex_output_text(pl.get('output'))
+            raw_output = pl.get('output')
+            out = _extract_codex_output_text(raw_output)
+            pl_status = str(pl.get('status') or '').strip().lower()
+            structured_err = (
+                pl_status in ('failed', 'error')
+                or bool(pl.get('error'))
+                or (isinstance(raw_output, dict) and bool(raw_output.get('isError') or raw_output.get('error')))
+            )
             call_id = str(pl.get('call_id') or '')
             target_idx: int | None = None
             if call_id and call_id in st._codex_call_idx:
@@ -415,6 +422,9 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                 updated = False
                 if code is not None:
                     ev['exit'] = code
+                    updated = True
+                if structured_err and not ev.get('structured_error'):
+                    ev['structured_error'] = True
                     updated = True
                 res_sum = _summarize_tool_output(ev['name'], out, code)
                 if res_sum:
@@ -502,6 +512,13 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
                 st._tool_update_seq += 1
         raw_err = row.get('error')
         err_text = raw_err.strip() if isinstance(raw_err, str) and raw_err.strip() else ''
+        row_status = str(row.get('status') or '').strip().upper()
+        structured_err = bool(err_text) or row_status in ('ERROR', 'FAILED')
+        if structured_err:
+            err_target = target_idx if (target_idx is not None and 0 <= target_idx < len(st.tool_events)) else (len(st.tool_events) - 1 if st.tool_events else None)
+            if err_target is not None and not st.tool_events[err_target].get('structured_error'):
+                st.tool_events[err_target]['structured_error'] = True
+                st._tool_update_seq += 1
         if err_text or (has_int_ec and raw_ec != 0) or (not non_exec and _looks_like_error(content, code)):
             lines = content.splitlines()
             st.error_lines.extend((lines[:20] + lines[-20:]) if len(lines) > 40 else lines)
