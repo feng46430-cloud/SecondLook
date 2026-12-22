@@ -1,4 +1,4 @@
-// Synthetic state only. Run from SecondLook-v2 with node ui/tests/panel.cjs --nudge.
+// Synthetic state only. Run from SecondLook-v2 with ai-node ui/tests/panel.cjs --nudge.
 const assert = require('node:assert/strict');
 
 module.exports = async function checkNudges(page,packet) {
@@ -8,7 +8,7 @@ module.exports = async function checkNudges(page,packet) {
   const phase = (name,patch={}) => ({...first,nudge_status:{phase:name,revision:'r1'},...patch});
   const state = (opinions,id='A',status={}) => packet({type:'state',session:{platform:'AGY',id,bound:true},
     status:{focus_label:'核对订单',...status},opinions});
-  const headline = page.locator('#headline'), trace = page.locator('#tapTrace');
+  const headline = page.locator('#headline'), trace = page.locator('#tapHistory[role=button]');
   const signal = page.locator('#tapSignal'), rows = page.locator('#tapRows');
   const flow = page.locator('#flow'), reading = page.locator('#reading');
   const waitFor = (selector,text,timeout=5500) => page.waitForFunction(

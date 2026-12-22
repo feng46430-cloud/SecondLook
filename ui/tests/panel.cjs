@@ -1,4 +1,4 @@
-// Run with node ui/tests/panel.cjs. Only synthetic state enters this isolated browser.
+// Run with ai-node ui/tests/panel.cjs. Only synthetic state enters this isolated browser.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -63,6 +63,7 @@ async function check(browser, suite) {
   const {opinion_id:id,suggested_append:text,revision:rev}=note, seq=1;
   assert.equal(await tip.textContent(),text);
   await append.waitFor();
+  assert.equal(await page.locator('#meta [data-append]').count(),0);
   await page.waitForTimeout(650);
   assert.deepEqual(await page.evaluate(()=>window.requests), []);
   await title.hover();
@@ -76,7 +77,7 @@ async function check(browser, suite) {
   assert.equal(await tip.textContent(), text);
   await title.click();
   assert.deepEqual(await sent(), []);
-  await append.click();
+  await require('./clickPhrase.cjs')(page);
   assert.deepEqual(await sent(), [{type:'adopt',mode:'append',opinion_id:id,expected_revision:rev,expected_text:text}]);
   await receipt({session_id:'B'});
   assert.equal(await undo.count(), 0);
@@ -100,7 +101,7 @@ async function check(browser, suite) {
   assert.equal(await tip.textContent(), modern.draft_phrasing);
   await title.click();
   assert.equal((await sent()).length, 3);
-  await append.click();
+  await require('./clickPhrase.cjs')(page);
   assert.deepEqual((await sent()).at(-1),{type:'adopt',mode:'append',opinion_id:id,expected_revision:rev,expected_text:modern.draft_phrasing});
   await receipt({session_id:'B',receipt_id:'r2',source:'opinion'});
   await undo.click();
@@ -188,7 +189,7 @@ async function check(browser, suite) {
     await noOverflow();
   }
   assert.equal((await sent()).length,5);
-  await append.click();
+  await require('./clickPhrase.cjs')(page);
   assert.deepEqual((await sent()).slice(5),[{type:'adopt',mode:'append',opinion_id:'o',
     expected_revision:'r265',expected_text:candidate(265).draft_phrasing}]);
   await state([], {}, 'F');
@@ -210,6 +211,11 @@ async function run(suite) {
 module.exports=run;
 if(require.main===module){
   const suite = process.argv.includes('--ime') ? require('./ime.cjs') :
+    process.argv.includes('--quiet') ? require('./quiet.cjs') :
+    process.argv.includes('--phrase') ? require('./phrase.cjs') :
+    process.argv.includes('--rest') ? require('./rest.cjs') :
+    process.argv.includes('--handover') ? require('./handover.cjs') :
+    process.argv.includes('--glance') ? require('./glance.cjs') :
     process.argv.includes('--model-review') ? require('./model_review.cjs') :
     process.argv.includes('--silk') ? require('./silk.cjs') :
     process.argv.includes('--consult') ? require('./consult.cjs') :

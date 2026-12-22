@@ -1,4 +1,4 @@
-// node ui/tests/panel.cjs --silk. Sample the same animation phases at fixed times.
+// ai-node ui/tests/panel.cjs --silk. Sample the same animation phases at fixed times.
 const assert=require('node:assert/strict');
 module.exports=async function checkSilk(page,packet){
  await packet({type:'state',session:{platform:'AGY',id:'silk',bound:true},opinions:[],status:{}});
@@ -9,7 +9,7 @@ module.exports=async function checkSilk(page,packet){
    const canvas=document.querySelector('#silk'),ctx=canvas.getContext('2d');
    const box=canvas.getBoundingClientRect(),art=document.querySelector('#artboard').getBoundingClientRect();
    const region=window.hitBoxes[0],focus=document.querySelector('#flow').getBoundingClientRect();
-   const fixed=()=>JSON.stringify(['#reading','#flow','#life','#tone','#speak'].map(q=>document.querySelector(q).getBoundingClientRect()));
+   const fixed=()=>JSON.stringify(['#reading','#flow','#historyMark','#turnHome'].map(q=>document.querySelector(q).getBoundingClientRect()));
    const before=fixed(),rest={...motion};
    let frames=0,minTop=Infinity,minBottom=Infinity,minSide=Infinity,minGap=Infinity,scaleError=0;
    for(const pose of [{},{found:1},{found:1,read:1},{found:1,divide:1},{found:1,side:-1,lift:1},

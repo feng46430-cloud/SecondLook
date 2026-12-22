@@ -310,9 +310,6 @@ header{grid-template-columns:auto 1fr auto;gap:6px}.brand{font-size:18px;gap:5px
 #stage .by{min-height:32px;gap:9px}
 #stage #flow{font-weight:450;color:#514b91;animation:none;letter-spacing:.015em;overflow-wrap:anywhere}
 #stage .star{filter:drop-shadow(0 0 6px #897bfb65)}
-.by #speak{margin-left:auto;flex-shrink:0;width:31px;height:31px;opacity:.64;color:#6254bd}
-.by #speak:hover,.by #speak:focus-visible{opacity:1}
-#speak .ic{width:17px;height:17px}
 #turnHome{cursor:pointer}
 #stage #headline{font-weight:600;font-size:min(6.55cqw,32px);text-wrap:pretty}
 #stage #threadText{overflow-wrap:anywhere}
@@ -356,7 +353,6 @@ header{grid-template-columns:auto 1fr auto;gap:6px}.brand{font-size:18px;gap:5px
 .qhead #exit{font-size:12px;padding:4px 7px;color:#5e5794}
 #stage #askBox button{padding:3px 8px 4px;color:#5a50bb}
 #stage #askBox button:hover{background:#dfddff80}
-#life{display:none}
 #stage #meta{display:none}
 #stage #claimed{display:none}
 #stage #tip{font-size:12px;font-weight:400;line-height:1.7;color:#6c6787}
@@ -375,8 +371,8 @@ header{grid-template-columns:auto 1fr auto;gap:6px}.brand{font-size:18px;gap:5px
 }
 @media(min-width:861px) and (max-height:720px){#stage #side{padding-top:2.5vh}#stage #artboard{height:25vh}}
 @media(max-width:1090px){#stage .by{gap:6px}#stage #flow{font-size:12px}}
-@media(max-width:860px){#stage .by{gap:5px;padding-right:65px}#stage #artboard{width:72px}#stage #reason{font-size:14px}#stage #headline{font-size:min(6cqw,26px)}#stage #side{height:clamp(106px,17vh,154px)}.expanded #stage #side{height:43dvh}.talking #stage #side{height:49dvh}#stage #speak{width:24px}}
-@media(max-width:430px){#stage .by{padding-right:59px}#stage #artboard{width:62px}#stage #flow{font-size:11.5px}#stage #speak{width:19px}}
+@media(max-width:860px){#stage .by{gap:5px;padding-right:65px}#stage #artboard{width:72px}#stage #reason{font-size:14px}#stage #headline{font-size:min(6cqw,26px)}#stage #side{height:clamp(106px,17vh,154px)}.expanded #stage #side{height:43dvh}.talking #stage #side{height:49dvh}}
+@media(max-width:430px){#stage .by{padding-right:59px}#stage #artboard{width:62px}#stage #flow{font-size:11.5px}}
 @media(prefers-reduced-motion:reduce){#stage *{animation:none!important;transition:none!important}}
 /* WebView2 gets only the companion, never a demo conversation. */
 html.host,html.host body{background:transparent;color-scheme:light}
@@ -391,7 +387,6 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage .by .div{margin-top:12px}
 .host #stage .by #flow{padding-block:2px}
 .host #stage #flow{font-size:13px;min-width:0}
-.host #stage #speak{flex:none;width:25px;height:25px}
 .host #stage #turnHome{font-size:15px}
 .host #stage #threadText{padding:0 0 4px;min-height:0}
 .host #stage #headline{font-size:clamp(18px,5.95cqw,26px);margin-top:8px;line-height:1.52;white-space:pre-wrap}
@@ -400,17 +395,11 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side #askBox{flex:none;margin:5px 8px 2px;background:#f7f7fffd;border:1px solid #dcdaf8}
 .host #stage #meta{display:flex;align-items:center;gap:8px;font-size:12px;color:#6e6995;margin-top:10px;line-height:1.62}
 .host #stage #meta:empty{display:none}
-.host #meta button{font-size:inherit;padding:4px 5px;color:#574e9d}
 .host #stage #claimed:not(:empty){display:block;color:#565180;line-height:1.72;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0 4px;border-left:2px solid #a693e6;padding-left:11px}
 .host #stage #tip{
  margin:12px 0 6px;padding:2px 0 2px 12px;white-space:pre-wrap;overflow-wrap:anywhere;
  font-size:14px;color:var(--body);border-left:2px solid color-mix(in srgb,var(--accent) 40%,transparent)
 }
-.host #stage #side #meta button[data-append]{
- padding:4px 10px;min-height:28px;font-size:13px;font-weight:500;
- color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,rgb(var(--paper)));border-radius:8px
-}
-.host #stage #side #meta button[data-append]:hover{background:color-mix(in srgb,var(--accent) 17%,rgb(var(--paper)))}
 .host #stage #side #draftResult:not(:empty){
  flex:none;align-self:flex-start;display:flex;align-items:center;gap:10px;
  margin:2px 16px 5px;padding:3px 4px 3px 12px;max-width:calc(100% - 32px);
@@ -424,10 +413,8 @@ html.host,html.host body{background:transparent;color-scheme:light}
 }
 .host #stage #draftResult button:hover{background:color-mix(in srgb,var(--accent) 17%,rgb(var(--paper)))}
 .host #stage #draftResult button:disabled{opacity:.65;cursor:default}
-.host #stage #artboard #life{position:absolute;bottom:3px;left:13px;border:1px solid #e3e1fc90;border-radius:14px;display:flex;color:#5b5588;background:#fafafff2;opacity:0;transition:opacity .3s;padding:4px 7px;cursor:move;font-size:12px}
-.host #stage #artboard:hover #life,.host #stage #life:focus-visible{opacity:1}
 .host #notice{bottom:8px;font-size:12px}
-@media(max-height:420px){.host #stage #artboard{height:65px}.host #stage #reading{padding:9px 13px}.host.talking #stage #artboard{height:32px}}
+@media(max-height:420px){.host #stage #artboard{height:65px}.host #stage #reading{padding:9px 13px}}
 /* Text sits directly on the host surface. The fog has no hit target. */
 .host #stage #reading,.host .expanded #stage #reading{
  background:transparent;border:none;box-shadow:none;border-radius:0;mask-image:none;
@@ -441,8 +428,6 @@ html.host,html.host body{background:transparent;color-scheme:light}
 }
 
 .host #stage #reading{color:#252440;text-shadow:0 0 5px #fff,0 0 9px #fff,0 0 15px white}
-#stage .by #speak{opacity:0;transition:opacity .32s}
-#stage .by:hover #speak,#stage .by #speak:focus-visible,.talking #stage .by #speak{opacity:.78}
 #stage .by #flow{animation:none;background:none;color:#55508a}
 #stage #artboard #silk{transition:transform .94s cubic-bezier(.2,.64,.25,1),opacity .78s}
 .expanded #stage #artboard #silk{transform:translateY(-3%) scale(.90)}
@@ -452,16 +437,12 @@ html.host,html.host body{background:transparent;color-scheme:light}
 #stage #headline{letter-spacing:0}
 #stage #artboard{overflow:visible}
 .host #stage #silk{mask-image:radial-gradient(ellipse 50% 49%,#000 72%,transparent)}
-.host #stage #meta button{background:none}
-.host #stage #meta button:hover{text-decoration:underline}
 #composer #editor{transition:min-height .24s ease-out}
 #composer #mirror{height:auto;overflow:visible;line-height:1.65}
 #composer #ghost{color:#8174c0}
 #composer #ghost:hover{color:#594ac4}
 @media(prefers-reduced-motion:reduce){#stage #growth,#stage #artboard #silk{transition:none}}
 
-.host #stage #meta button[data-secondary]{opacity:.8}
-.host #stage #meta button[data-secondary]:is(:hover,:focus-visible){opacity:1}
 .host #stage #reading .by{margin:0}
 #stage #growth #reason{text-wrap:pretty}
 #stage #growth #reason:empty{padding-top:0}
@@ -485,7 +466,7 @@ html.host,html.host body{background:transparent;color-scheme:light}
 @keyframes revealOther{from{opacity:0;transform:scale(.55)}}
 #side #other:is(:hover,:focus-visible):before{opacity:1;transform:scale(1)}
 #side #other:is(:hover,:focus-visible):after{transform:scale(1.2);opacity:1}
-#stage #side #other[hidden],#tone{display:none}
+#stage #side #other[hidden]{display:none}
 #side #threadText:has(+ #other:not([hidden])){padding-bottom:1px}
 #stage #mirror{transition:opacity .2s ease-out}
 #stage #mirror.evaporate{opacity:0;pointer-events:none}
@@ -510,23 +491,18 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side #reading{color:var(--letters);text-shadow:0 0 2px rgb(var(--paper)),0 0 4px rgb(var(--paper)),0 0 5px rgb(var(--paper)),0 0 9px rgb(var(--paper)),0 0 14px rgb(var(--paper))}
 .host #stage #side #headline{color:var(--letters);text-shadow:inherit}
 .host #stage #side #reason,.host #stage #side .answer,.host #stage #side .qhead{color:var(--body)}
-.host #stage #side #flow,.host #stage #side #meta button{color:var(--muted)}
+.host #stage #side #flow{color:var(--muted)}
 .host #stage #side .by,.host #stage #side .by b,.host #stage #side .by button,.host #stage #side #other:after{color:var(--accent);text-shadow:inherit}
 .host #stage #side #headline.ready:hover{color:var(--accent)}
 .host #stage #side #other:after{box-shadow:0 0 5px 2px rgb(var(--paper));opacity:.62}
 .host #stage #side #headline,.host #stage #side #reason,.host #stage #side #flow,.host #stage #side #lead{transition:opacity .36s,filter .37s}
 .host #stage #side .bubble,.host #stage #side #askBox{text-shadow:none;background:rgb(var(--paper)/.95);color:var(--body)}
 .host #stage #askBox textarea,.host #stage #askBox select{color:var(--letters);background:rgb(var(--paper))}
-.host #stage #side #artboard #tone{display:block;position:absolute;bottom:1px;right:13px;width:27px;height:27px;color:var(--muted);font-size:19px;padding:4px;line-height:1;background:none;opacity:0;transition:opacity .34s}
-.host #stage #side #artboard:hover #tone,.host #stage #side #artboard #tone:focus-visible{opacity:.86}
-.host #stage #artboard #life{background:none;color:var(--muted);border:none;text-shadow:0 0 6px rgb(var(--paper))}
 .host #stage #reading #meta{flex-wrap:wrap;margin-top:4px}
-.host #stage #meta button[data-secondary]{margin-left:auto}
 @media(max-width:355px){
  .host #stage #reading .by{position:relative;padding-right:30px;flex-wrap:wrap;row-gap:0}
  .host #stage .by .div{display:none}
  .host #stage .by #flow{flex-basis:max-content}
- .host #stage .by #speak{position:absolute;right:0;top:0}
 }
 @media(prefers-reduced-motion:reduce){#stage *,#stage *:before,#stage *:after{transition-duration:0s!important;animation:none!important}}
 /* The focus line is the stable anchor. All extra reading space is below it. */
@@ -573,22 +549,8 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side #actions #other:after{width:6px;height:6px;opacity:.85}
 .host #stage #side #actions #other:before{transform:scale(1);opacity:.7}
 .host #stage #side #actions #other:hover:before{transform:scale(1.35);opacity:1}
-.host #stage #side #actions #meta button{white-space:nowrap}
-.host #stage #side #actions #meta [aria-expanded]{display:inline-flex;align-items:center;gap:6px;min-height:29px}
-.host #stage #side #actions #meta [aria-expanded]:after{
- content:"";width:5px;height:5px;border:solid currentColor;border-width:0 1px 1px 0;
- transform:translateY(-1px) rotate(45deg)
-}
-.host #stage #side #actions #meta [aria-expanded=true]{color:var(--accent)}
-.host #stage #side #actions #meta [aria-expanded=true]:after{transform:translateY(2px) rotate(225deg)}
 .host #reading:not(.card) :is(#lead,#reason){display:none}
 .host #stage #side #lead{white-space:pre-wrap}
-.host #stage #side :is(#life,#tone,#speak){
- opacity:.78;background:rgb(var(--paper)/.94);color:var(--muted);border-radius:9px
-}
-.host #stage #side #artboard :is(#life,#tone){opacity:.82;background:rgb(var(--paper)/.94)}
-.host #stage #side #artboard :is(#life,#tone):is(:hover,:focus-visible),
-.host #stage #side .by #speak:is(:hover,:focus-visible){opacity:1;color:var(--accent)}
 .host #stage #side:before{
  top:0;height:var(--reading-y,0px);
  width:var(--orb-width,60%);left:50%;right:auto;transform:translateX(-50%);
@@ -602,24 +564,6 @@ html.host,html.host body{background:transparent;color-scheme:light}
   #000 calc(100% - var(--rim) - 6px),transparent calc(100% - var(--rim))),
   linear-gradient(transparent 16.9%,#000 calc(16.9% + 6px),#000 calc(var(--end) - 6px),transparent var(--end))
 }
-/* In opposite tones the card needs a complete contour, independent of the orb
-   and the three isolated controls. Shadows fit in the existing click region. */
-.host [data-contrast] #stage #side:after{
- top:calc(var(--reading-y) + 7px);height:calc(var(--reading-h) - 15px);left:14px;right:14px;
- border-radius:15px;mask-image:none;
- background:linear-gradient(115deg,color-mix(in srgb,rgb(var(--paper)) 94%,var(--accent)),rgb(var(--paper)) 68%);
- box-shadow:0 1px 5px #14133822,0 0 5px rgb(var(--paper)/.6);filter:blur(1px)
-}
-.host [data-contrast] #stage #side #reading{padding-top:14px;padding-bottom:17px}
-.host [data-contrast] #stage #side #artboard :is(#life,#tone,#tapTrace){
- color:var(--outside-ink);background:rgb(var(--outside-paper)/.82);opacity:.95;text-shadow:none
-}
-.host [data-contrast] #stage #side #artboard :is(#life,#tone,#tapTrace):is(:hover,:focus-visible){
- background:rgb(var(--outside-paper));box-shadow:inset 0 0 0 1px currentColor
-}
-.host [data-contrast][data-tone=dark]{--outside-ink:#565082;--outside-paper:249 250 255}
-.host [data-contrast][data-tone=light]{--outside-ink:#d0cbff;--outside-paper:22 23 40}
-.host [data-contrast] #stage #side #tapTrace.unread:after{background:var(--outside-ink);box-shadow:0 0 0 1px rgb(var(--outside-paper))}
 .host #stage #side #headline{
  font-family:inherit;font-size:16px;font-weight:600;line-height:1.56;letter-spacing:.012em;
  margin:8px 0 0;
@@ -645,7 +589,7 @@ html.host,html.host body{background:transparent;color-scheme:light}
 #stage #side #growth #reason:empty{padding:0}
 #stage #side #other{margin-top:2px}
 .host #stage #side:before{transition:opacity .45s}
-@media(max-height:435px){.host #stage #side #artboard{height:80px}.host .talking #stage #side #artboard{height:36px}}
+@media(max-height:435px){.host #stage #side #artboard{height:80px}}
 
 #stage #side #lead{font-size:clamp(14px,3.98cqw,17px);line-height:1.72;color:#4a4966;overflow-wrap:anywhere;margin-top:5px;text-wrap:pretty;transition:color .32s}
 #stage #side #lead:empty{display:none}
@@ -681,30 +625,18 @@ html.host,html.host body{background:transparent;color-scheme:light}
 }
 .host #stage #side .by #tapSignal:not(:empty):before{content:'·';opacity:.75;margin-right:7px}
 .host #stage #side #reading .by.stackFocus{
- display:grid;grid-template-columns:22px auto minmax(0,1fr) 25px;grid-template-rows:auto auto;
+ display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto auto;
  align-items:start;column-gap:7px;row-gap:1px;padding-right:0;line-height:1.65
 }
 .host #stage #side .by.stackFocus .div{display:none}
-.host #stage #side .by.stackFocus #tapSignal{grid-row:1;grid-column:3}
+.host #stage #side .by.stackFocus #tapHistory{grid-row:1;grid-column:2}
 .host #stage #side .by.stackFocus #flow{
  grid-column:1/-1;grid-row:2;padding:0;line-height:1.62;letter-spacing:.01em;text-wrap:pretty
 }
-.host #stage #side .by.stackFocus #speak{position:static;grid-column:4;grid-row:1}
 .host #reading.lightNote :is(#passage,#actions){display:none!important}
 .host #reading.lightNote #headline{cursor:pointer}
 .host #reading.lightNote #threadText:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
-.host #stage #side #tapTrace{
- position:absolute;z-index:3;bottom:1px;right:46px;display:flex;gap:6px;
- min-width:26px;height:25px;padding:0 5px;color:var(--muted);border-radius:20px;font-size:12px;
- background:rgb(var(--paper)/.92);transition:background .32s
-}
-.host #stage #side #tapTrace:is(:hover,:focus-visible,[aria-expanded=true]){background:rgb(var(--paper));color:var(--accent)}
-#tapTrace .ic{width:16px;height:16px}
-#tapTrace.unread:after{content:"";position:absolute;right:3px;top:3px;width:5px;height:5px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 1px rgb(var(--paper))}
 #tapSignal:empty{display:none}
-.host #stage #side #tapTrace.signalling{color:var(--accent)}
-#tapTrace.signalling .ic{animation:tapPulse 1.6s ease-in-out infinite}
-@keyframes tapPulse{50%{opacity:.54;transform:translateY(-1.5px)}}
 .host #side #reading.reviewing>:not(#tapLog){display:none!important}
 #tapLog{color:var(--body);font-size:14px;line-height:1.7;overflow-wrap:anywhere;padding-bottom:5px}
 #tapLog .tapTitle{display:flex;align-items:center;justify-content:space-between;font-size:13px;color:var(--muted)}
@@ -714,23 +646,25 @@ html.host,html.host body{background:transparent;color-scheme:light}
 #tapLog small{color:var(--muted);font-size:12px;display:block;margin-left:16px}
 #tapLog p{white-space:pre-wrap;margin:7px 0 0 16px}
 .host #stage .passing #flow{color:var(--accent);animation:tapArrive .45s ease-out both}
-.host #stage #reading.finishing{animation:finishReading .32s ease-in both}
-@keyframes finishReading{to{opacity:0;transform:translateY(-5px)}}
+/* Keep the focus and silk present through a handover. Only the lines being
+   replaced recede. Layout, pointer targets and the native hit mask stay put. */
+.host #stage #reading.finishing :is(#insight,#passage,#actions),
+.host #stage #reading.yielding :is(#insight,#passage,#actions){animation:finishReading .32s ease-in both}
+.host #stage #reading:is(.finishing,.yielding) #tapSignal{animation:finishReading .32s ease-in both}
+@keyframes finishReading{to{opacity:.06}}
 @keyframes tapArrive{from{opacity:0;transform:translateY(5px)}}
-@media(max-height:435px){.host #stage #side #tapTrace{bottom:0}}
 
 /* Discussion shares the observation type and colour scale. Only its transcript scrolls. */
-.host .talking #stage #side #artboard{height:clamp(60px,16vh,136px);transition:none}
 .host .talking #stage #side #reading:not(.reviewing){
  display:flex;flex-direction:column;min-height:0;overflow:clip;mask-image:none;flex:0 1 auto
 }
 .host .talking #overview,.host .talking #actions{display:block;flex:none}
 .host .talking #stage #side #reading .by{
- display:flex;align-items:center;flex-wrap:nowrap;min-height:31px;padding:0;gap:6px;margin-bottom:3px
+ display:flex;align-items:flex-start;flex-wrap:nowrap;min-height:28px;padding:0;gap:6px;margin-bottom:3px
 }
 .host .talking #stage #side .by :is(.star,.div){margin-top:0}
 .host .talking #stage #side .by #flow{flex:1;line-height:1.6}
-.host .talking #stage #side :is(#speak,.qhead,#tapSignal){display:none}
+.host .talking #stage #side :is(.qhead,#tapSignal){display:none}
 #latestReply,.host #exit{display:none}
 .host .talking #stage #side .by :is(#exit,#latestReply){
  display:inline-flex;gap:3px;padding:4px 5px;line-height:1.6;font-size:12px;color:var(--muted)
@@ -798,12 +732,9 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host .talking #stage #side #draftResult:not(:empty){margin:0 18px 2px;font-size:12px;padding:1px 2px 1px 8px;border:none;box-shadow:none}
 .host .talking #stage #side #draftResult button{font-size:12px;background:transparent}
 @media(max-height:450px){
- .host .talking #stage #side #artboard{height:44px}
  .host .talking #stage #side #askBox{padding-block:5px}
  .host .talking #askBox .inline{margin-top:1px}
 }
-/* Utility controls share the existing tool row and never move the reading surface. */
-#modelPanel,.toolKey{display:none}
 .host .imeAway :is(#stage,#notice),
 .host .imeWriting :is(#artboard,#reading,#draftResult,#notice,#askBox .inline){
  opacity:0!important;pointer-events:none!important
@@ -814,39 +745,151 @@ html.host,html.host body{background:transparent;color-scheme:light}
  .host #stage{transition:opacity .32s ease-out}
  .host .imeAway #stage{transition:none}
 }
-.host #stage #side .toolKey:not([hidden]){
- display:grid;place-items:center;position:absolute;bottom:1px;z-index:3;
- width:27px;height:26px;padding:0;border-radius:9px;color:var(--muted);
- background:rgb(var(--paper)/.93);opacity:.83;transition:color .22s,background .22s
+.host #stage #side{
+ --quiet-ink:color-mix(in srgb,var(--muted) 78%,var(--body));
+ --thread:linear-gradient(105deg,#77acff,#9487f4 53%,#d099f0);
+ --trace:color-mix(in srgb,var(--accent) 13%,transparent)
 }
-.host #stage #side .toolKey .ic{width:16px;height:16px;stroke-width:1.65}
-.host #stage #side .toolKey:is(:hover,:focus-visible,[aria-expanded=true]){
- color:var(--accent);background:color-mix(in srgb,var(--accent) 11%,rgb(var(--paper)));opacity:1
+.host #stage #side #reading .by{gap:6px}
+.host #stage #side #reading .by #flow{color:var(--quiet-ink);letter-spacing:.01em}
+.host #stage #side #reading .by b{font-size:14px;letter-spacing:.055em}
+.host #stage #side #reading #headline{
+ font-size:16px;line-height:1.55;letter-spacing:.018em;margin-top:6px;text-wrap:pretty;
+ background-image:linear-gradient(105deg,color-mix(in srgb,var(--letters) 87%,var(--accent)),color-mix(in srgb,var(--letters) 57%,var(--accent)) 78%,var(--accent))
 }
-#reviewDraft{left:48px}#modelToggle{left:79px}
-#modelPanel:not([hidden]){
- display:block;position:absolute;top:var(--reading-y);left:12px;right:12px;z-index:5;
- max-height:calc(100% - var(--reading-y) - 14px);overflow:auto;overscroll-behavior:contain;
- border-radius:17px;background:rgb(var(--paper));padding:12px 15px 16px;color:var(--body);
- border:1px solid color-mix(in srgb,var(--muted) 16%,transparent);font-size:13px;
- scrollbar-width:thin;line-height:1.6
+.host #stage #side #passage :is(#lead,#reason,#tip){text-shadow:none}
+.host #stage #side #passage #tip:not(:empty){
+ margin:11px 0 6px;padding:5px 0 6px 23px;
+ color:var(--quiet-ink);line-height:1.75;
+ width:fit-content;max-width:100%
 }
-#modelPanel .modelHead{display:flex;align-items:center;justify-content:space-between;color:var(--letters);font-size:15px}
-#modelPanel button{color:var(--accent);padding:4px 6px;font-size:13px}
-#modelPanel fieldset{border:0;margin:13px 0 0;padding:0;min-width:0;display:grid;grid-template-columns:minmax(0,1.6fr) minmax(104px,1fr);gap:10px}
-#modelPanel legend{padding:0 0 5px;color:var(--letters);font-weight:600;letter-spacing:.025em}
-#modelPanel label{min-width:0;font-size:12px;color:var(--muted)}
-#modelPanel select{display:block;margin:4px 0 0;width:100%;min-width:0;max-width:100%;font:inherit;font-size:13px;
- background:color-mix(in srgb,var(--accent) 6%,rgb(var(--paper)));color:var(--letters);
- border:1px solid color-mix(in srgb,var(--muted) 18%,transparent);border-radius:9px;
- padding:6px 4px;cursor:pointer;text-overflow:ellipsis;height:35px}
-.host [data-tone=dark] #modelPanel select{color-scheme:dark}
-#modelPanel select:disabled{opacity:.64;cursor:default}
-#modelActual{margin-top:13px;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
-#modelActual:empty{display:none}
-#side:has(#modelPanel:not([hidden])) :is(#reading,#draftResult,#askBox){visibility:hidden;pointer-events:none}
-.host #stage #side:has(#modelPanel:not([hidden])):after{display:none}
-@media(max-width:320px){#modelPanel:not([hidden]){padding-inline:10px}#modelPanel fieldset{gap:5px}}
+.host #stage #side #passage #tip:before{content:none}
+.host #tip .phrase{
+ user-select:none;-webkit-user-select:none;touch-action:pan-y;box-decoration-break:clone;-webkit-box-decoration-break:clone;
+ padding-bottom:3px;transition:color .22s ease-out,background-size .32s var(--ease)
+}
+.host #tip .phrase:not([data-order]):before{
+ content:'“';position:absolute;top:2px;left:-2px;font:italic bold 34px/1 Georgia,serif;
+ background:linear-gradient(145deg,#70aeff,#9581ed 60%,#d99dec);background-clip:text;color:transparent
+}
+.host #tip .phrase[data-order]:before{position:absolute;left:0;top:7px}
+.host #tip [data-append]{
+ background:linear-gradient(90deg,#78b9fa,#9982f5 52%,#dba1ef88 93%,transparent) left bottom / 0% 1.5px no-repeat
+}
+.host #tip [data-append]:is(:hover,:focus-visible){
+ color:color-mix(in srgb,var(--accent) 78%,var(--letters));background-size:100% 1.5px
+}
+.host #tip [data-append]:active{text-shadow:0 0 7px #9c8aff88}
+.host #tip[aria-busy=true] .phrase{color:var(--accent)}
+.host #reading .inkTrail{
+ position:absolute;z-index:6;top:0;left:0;width:42px;height:2px;pointer-events:none;
+ border-radius:100%;background:linear-gradient(90deg,transparent,#9c85ff99 55%,#6eacff 92%,#e0deff);
+ filter:drop-shadow(0 0 3px #968cff88);offset-anchor:100% 50%
+}
+@media(prefers-reduced-motion:reduce){
+ .host #tip .phrase{transition:none}
+}
+@media(forced-colors:active){.host #tip [data-append]:is(:hover,:focus-visible){text-decoration:underline}}
+.host #stage #side #actions #meta{gap:7px}
+.host #stage #side #actions:has(#other.showNext,>#nextSummary){flex-wrap:wrap;row-gap:0}
+.host #stage #side #reading #actions #other:not([hidden]){
+ display:flex;justify-content:flex-start;gap:7px;margin:6px 0 0;padding:2px 3px;
+ font-size:12px;line-height:1.6;font-variant-numeric:tabular-nums;color:var(--quiet-ink);
+ height:auto;min-height:28px;min-width:0;white-space:normal;border-radius:7px
+}
+.host #stage #side #reading #actions #other.showNext{
+ flex-basis:100%;margin-top:9px;padding:8px 4px 3px 1px;
+ background:linear-gradient(90deg,var(--trace),transparent) top left/100% 1px no-repeat
+}
+.host #stage #side #reading #actions #other:before,.host #stage #side #reading #actions #other:after,
+.host #stage #side #reading #actions #other:not(.showNext){display:none}
+.host #stage #side #reading #actions #other:hover{color:var(--accent)}
+#nextSummary{
+ display:flex;flex-direction:column;gap:4px;
+ font-size:13px;line-height:1.65;letter-spacing:.01em;overflow-wrap:anywhere;text-align:left;
+ color:inherit;flex:1;min-width:0;text-shadow:none
+}
+#nextSummary :is(span,button){
+ display:flex;justify-content:flex-start;align-items:baseline;gap:9px;
+ font:inherit;white-space:normal;text-align:left;line-height:1.65;overflow-wrap:anywhere
+}
+#nextSummary :is(span,button):before{
+ content:'';flex:none;display:block;width:11px;height:11px;background:var(--thread);
+ clip-path:polygon(50% 0,64% 35%,100% 50%,64% 65%,50% 100%,36% 65%,0 50%,36% 35%)
+}
+#nextSummary button{padding-block:3px;border-radius:5px}
+#nextSummary button:hover{color:var(--accent);background:var(--trace)}
+#nextSummary:empty{display:none}
+:is(#actions,#passage)>#nextSummary:not(:empty){
+ flex-basis:100%;padding:6px 0 2px;margin-top:8px;color:var(--quiet-ink);
+ background:linear-gradient(90deg,var(--trace),transparent) top left/100% 1px no-repeat
+}
+#passage>#nextSummary:not(:empty):before{content:'其他提醒';font-size:12px;letter-spacing:.04em;color:var(--accent)}
+/* When the quote can scroll out above other judgments, match the pinned title
+   and its append action by number, even with no hover or keyboard focus. */
+.host #stage #side #reading [data-order]:before{
+ content:attr(data-order);display:inline-block;flex:none;width:auto;height:auto;clip-path:none;
+ font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:.02em;
+ color:var(--accent);-webkit-text-fill-color:currentColor;background:none
+}
+#headline[data-order]:before{margin-right:7px;vertical-align:2px}
+#other .position{font-size:11.5px;letter-spacing:.04em;opacity:.85}
+@media(max-width:350px){
+ .host #stage #side #actions #meta{gap:3px}
+}
+.host #stage #side #draftResult:not(:empty){gap:7px;padding-left:9px;box-shadow:none;border-color:transparent}
+.host #stage #side #draftResult:not(:empty):before{
+ content:'';width:10px;height:6px;border:solid var(--accent);border-width:0 0 1.6px 1.6px;transform:translateY(-1px) rotate(-45deg)
+}
+@media(prefers-reduced-motion:no-preference){
+ .host .deliberating:not(.imeAway,.imeWriting) #stage #side .by .star{animation:starBreathe 2.7s ease-in-out infinite}
+ @keyframes starBreathe{50%{filter:drop-shadow(0 0 4px #9b88fa80);transform:scale(.9) rotate(-6deg)}}
+ /* No movement of the hit regions. New text settles in reading order without a blank frame. */
+ .host #stage #side #headline.new{animation:readFade .32s var(--ease) both}
+ .host #stage #side #lead.entering{animation:readIn .32s .055s var(--ease) both}
+ .host #reading.card #tip:not(:empty){animation:readIn .32s .095s var(--ease) both}
+ .host #reading.card #nextSummary:not(:empty){animation:readFade .32s .135s var(--ease) both}
+ @keyframes readFade{from{opacity:.42}to{opacity:1}}
+ @keyframes readIn{from{opacity:.42;transform:translateY(2px)}to{opacity:1;transform:none}}
+}
+/* Use the existing words and star as the reading surface. There is no approach toolbar. */
+.host #stage #side #artboard,.host #stage #side #artboard:active{cursor:default}
+.host #stage #side #reading .by{padding-right:0}
+.host #stage #side #turnHome{min-height:26px;flex:none;user-select:none}
+.host #stage #side #turnHome .div{margin:0}
+.host #stage #side #turnHome #historyMark{align-self:center}
+.host #stage #side #turnHome .star{margin:0}
+.host #stage #side #tapHistory:not([role]),.host .talking #stage #side #tapHistory{display:none}
+.host #stage #side #tapHistory[role]{
+ display:inline-flex;align-items:center;min-height:24px;min-width:21px;justify-content:center;justify-self:end;
+ flex:none;color:var(--muted);user-select:none
+}
+.host #stage #side #tapHistory:not(.signalling):after{
+ content:'';width:12px;height:12px;border-radius:50%;
+ background:radial-gradient(circle,currentColor 1px,transparent 2px 4px,currentColor 5px,transparent 6px);
+ opacity:.66;transition:transform .22s var(--ease)
+}
+.host #stage #side #tapHistory.unread:after{color:var(--accent);filter:drop-shadow(0 0 3px currentColor)}
+.host #stage #side #tapHistory:is(:hover,:focus-visible):after{transform:scale(1.24)}
+.host #stage #side #tapHistory:is(:hover,:focus-visible) #tapSignal{text-decoration:underline;text-underline-offset:3px}
+
+.host #stage #side #historyMark{display:inline-flex;position:relative;flex:none;width:21px;align-self:flex-start}
+.host #stage #side #turnHome:is(:hover,:focus-visible) .star{filter:drop-shadow(0 0 4px #9185fa)}
+.host #stage #side #turnHome:is(:hover,:focus-visible) #historyMark{transform:rotate(-14deg)}
+.host #stage #side #historyMark{transition:transform .26s var(--ease)}
+.host #stage #side #turnHome{background:none;cursor:default}
+.host #stage #side #turnHome:is(:hover,:focus-visible) b{color:var(--accent);text-shadow:0 0 7px var(--trace)}
+.host #stage #side #reading #headline[aria-controls]{cursor:auto}
+.host #stage #side #reading #headline[aria-controls]:is(:hover,:focus-visible){text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 36%,transparent);text-underline-offset:4px}
+.host #stage #side #reading.card #actions:has(#meta:empty):has(#other[hidden]):not(:has(>#nextSummary)){display:none}
+.host #stage #side #reading.card #actions #meta:empty{display:none}
+.host #stage #side #reading.card #actions #other:not(.showNext){margin-left:auto}
+.host #stage #side #reading.card #actions #other.showNext{margin-top:4px}
+.host .resting.awayTools #stage #side #draftResult{opacity:0;pointer-events:none}
+.host #stage #side #draftResult{transition:opacity .22s}
+.host #side #draftResult .ic{width:14px;height:14px}
+@media(prefers-reduced-motion:reduce){.host #stage #side #historyMark{transition:none}}
+@media(forced-colors:active){.host #stage #side #reading #headline{background:none;-webkit-text-fill-color:currentColor}}
 </style>
 <script>if(location.hostname==="secondlook.ui"||window.SecondLookHost)document.documentElement.classList.add("host")</script>
 </head>
@@ -890,28 +933,12 @@ html.host,html.host body{background:transparent;color-scheme:light}
 </div></div>
 </section>
 <aside id="side" aria-label="另想">
-<div id="artboard"><canvas id="silk" aria-hidden="true"></canvas><button id="tone" aria-label="切换明暗"></button><button id="life" aria-label="按住移动，双击归位"><svg width="18" height="16" viewBox="0 0 18 16" aria-hidden="true"><path d="M6 3h.1M12 3h.1M6 8h.1M12 8h.1M6 13h.1M12 13h.1" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></button>
-<button type="button" class="toolKey" id="reviewDraft" hidden title="审阅当前草稿 (Ctrl+Alt+K)" aria-label="审阅当前草稿" aria-keyshortcuts="Control+Alt+K"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M8 9h3M8 13h1m3 3 1-4 7-8 2 2-7 8-3 2Z"/></svg></button>
-<button type="button" class="toolKey" id="modelToggle" hidden aria-controls="modelPanel" aria-haspopup="dialog" aria-expanded="false" title="模型与思考深度" aria-label="模型与思考深度"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m5 0h9M3 17h9m5 0h4M7 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M12 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0"/></svg></button>
-<button type="button" id="tapTrace" hidden aria-controls="tapLog" aria-expanded="false" aria-label="回看轻拍" title="回看轻拍">
-<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5 M3.5 10a9 9 0 1 1 1.6 7 M12 7v5l3 2"/></svg>
-</button></div>
-<section id="modelPanel" role="dialog" aria-labelledby="modelTitle" hidden>
-<div class="modelHead"><b id="modelTitle">模型与思考深度</b><button type="button" id="modelDone">完成</button></div>
-<fieldset><legend>AGY</legend>
-<label>模型<select id="agy_model" aria-label="AGY 模型"></select></label>
-<label>思考深度<select id="agy_effort" aria-label="AGY 思考深度"></select></label></fieldset>
-<fieldset><legend>Codex</legend>
-<label>模型<select id="codex_model" aria-label="Codex 模型"></select></label>
-<label>思考深度<select id="codex_effort" aria-label="Codex 思考深度"></select></label></fieldset>
-<div id="modelActual" role="status"></div>
-</section>
+<div id="artboard"><canvas id="silk" aria-hidden="true"></canvas></div>
 <div id="reading" aria-label="另想的实时观察">
 <section id="tapLog" hidden aria-label="本次会话的轻拍"><div class="tapTitle">最近的轻拍<button id="tapBack" type="button">返回</button></div><div id="tapRows"></div></section>
 <div id="pages"><div id="overview">
 <div class="by">
-<svg class="star" viewBox="0 0 24 24" fill="currentColor"><path d="M10.6 1.6Q11.9 11.2 21 12.6Q11.9 13.8 10.6 23.6Q9.3 14.1.3 12.6Q9.1 11.2 10.6 1.6"/><path d="M19 0Q19.4 4.2 24 5Q19.6 5.4 19 10Q18.2 5.6 14 5Q18.3 4.4 19 0"/></svg>
-<button id="turnHome"><b>另想</b></button><span class="div"></span><span id="flow" aria-live="polite"></span><span id="tapSignal" role="status"></span><button id="speak" data-icon="chat" aria-label="和另想讨论"></button>
+<button id="turnHome" type="button" aria-controls="dialog askBox" aria-expanded="false"><span id="historyMark" aria-hidden="true"><svg class="star" viewBox="0 0 24 24" fill="currentColor"><path d="M10.6 1.6Q11.9 11.2 21 12.6Q11.9 13.8 10.6 23.6Q9.3 14.1.3 12.6Q9.1 11.2 10.6 1.6"/><path d="M19 0Q19.4 4.2 24 5Q19.6 5.4 19 10Q18.2 5.6 14 5Q18.3 4.4 19 0"/></svg></span><b>另想</b><span class="div"></span></button><span id="flow" aria-live="polite"></span><span id="tapHistory"><span id="tapSignal" role="status"></span></span>
 </div>
 <div id="insight"><div id="threadText" tabindex="-1" aria-label="另想的判断和说明" aria-live="polite"><h1 id="headline"></h1><div id="growth"><div id="reason"></div></div></div></div>
 </div><div id="passage"><div id="lead"></div>
@@ -919,7 +946,7 @@ html.host,html.host body{background:transparent;color-scheme:light}
 <div class="qhead">独立讨论 · 仅当前会话<button id="exit">返回</button></div>
 <div id="welcome" hidden><b>想一起聊点什么？</b>讨论仅限当前会话。按 Shift + Enter 换行。</div>
 <div id="messages" aria-live="polite"></div>
-</div><div id="claimed"></div><div id="tip" aria-label="可追加到草稿的内容"></div></div></div>
+</div><div id="claimed"></div><div id="tip"></div></div></div>
 <div id="actions"><div id="meta"></div><button type="button" id="other" aria-label="查看另一条判断" hidden></button></div>
 </div>
 <div id="draftResult"></div>
@@ -988,7 +1015,9 @@ const draft=$('#draft'),question=$('#question'),view=$('#view'),reading=$('#read
 const states=new Map();
 let current=0,host='Codex',s,d,paused=false,typing=false,browsing=false,manual=false,typingTimer,noticeTimer,idleTimer,prevFocus;
 const c=(n,v)=>body.classList.toggle(n,v),has=n=>body.classList.contains(n);
-function notice(msg){clearTimeout(noticeTimer);$('#notice').textContent=msg;noticeTimer=setTimeout(()=>$('#notice').textContent='',2600)}
+let pendingReview='';
+function clearNotice(){clearTimeout(noticeTimer);pendingReview='';$('#notice').textContent=''}
+function notice(msg){clearNotice();$('#notice').textContent=msg;noticeTimer=setTimeout(clearNotice,2600)}
 function animate(el){el.classList.remove('appear');void el.offsetWidth;el.classList.add('appear')}
 function grow(el){el.style.height='0';el.style.height=el.scrollHeight+'px'}
 function bottom(){
@@ -1162,7 +1191,7 @@ function startPassage(key){
  if(tapLog.hidden&&!has('talking'))reading.scrollTop=overview.scrollTop=passage.scrollTop=0
 }
 function canAdvanceReading(){
- return live&&!ime.away&&!asleep&&!paused&&!manualReading&&tapLog.hidden&&modelPanel.hidden&&(!has('talking')||!question.value)&&!has('quiet')&&
+ return live&&!ime.away&&!asleep&&!paused&&!manualReading&&tapLog.hidden&&(!has('talking')||!question.value)&&!has('quiet')&&
   !has('typing')&&!selectingText()&&!reading.querySelector('button:focus-visible:not([aria-expanded])')&&
   readSurface().clientHeight>0&&readingGap()>1
 }
@@ -1205,8 +1234,9 @@ function arrangeFocus(){
  const style=getComputedStyle(focusLine);
  measureFocus.font=style.fontWeight+' '+style.fontSize+' '+style.fontFamily;
  measureFocus.letterSpacing='.2px';
- // The name, controls and longest receipt take up to 232px together.
- const split=!has('talking')&&(byline.offsetWidth<310||lastStatus.includes('\n')||measureFocus.measureText(lastStatus).width>byline.offsetWidth-232);
+ // Keep room for a late receipt on light notes. A normal card can use the full line.
+ const reserved=isLight(N.item)||holdingTap()?204:tapBook?.size?114:96;
+ const split=!has('talking')&&(byline.offsetWidth<310||lastStatus.includes('\n')||measureFocus.measureText(lastStatus).width>byline.offsetWidth-reserved);
  byline.classList.toggle('stackFocus',split)
 }
 function statusText(next){
@@ -1349,7 +1379,7 @@ function retireObservation(talking){
   stopText(prose);prose.replaceChildren();claimed.replaceChildren();headLine.textContent=lead.textContent=continuation='';resetFold();report()
  };
  insight.inert=true;
- if(talking||!headLine.textContent||reduced.matches||live&&tap?.passing){clearTimeout(retiring);erase();return}
+ if(talking||!headLine.textContent||reduced.matches||live&&(tap?.passing||reading.classList.contains('released'))){clearTimeout(retiring);erase();return}
  insight.classList.add('receding');retiring=setTimeout(erase,490)
 }
 const lead=$('#lead');
@@ -1412,6 +1442,7 @@ function observe(item,focus,thinking,quiet,attending){
  N.thinking=thinking;N.divided=item?.stance==='diverge'&&!quiet;
  c('quiet',quiet&&!talking);c('deliberating',thinking&&!quiet);
  c('contrary',N.divided);c('alight',!!item&&!quiet&&!talking);
+ if(live&&lastStatus===focus&&reading.classList.contains('lightNote')!==isLight(item))arrangeFocus();
  statusText(focus);markOther();
  const visible=!!item&&!quiet&&!talking;
  if(live){
@@ -1433,7 +1464,7 @@ function observe(item,focus,thinking,quiet,attending){
    stopText(prose);prose.replaceChildren();claimed.replaceChildren();reading.scrollTop=0;
    if(!turning||!has('expanded'))resetFold();
    else fold.solid=0;
-   if(turning)$('#threadText').animate([{opacity:0,transform:'translateY(4px)'},{opacity:1,transform:'none'}],{duration:350,easing:'cubic-bezier(.19,.62,.26,1)'})
+   if(turning)$('#threadText').animate([{opacity:.42},{opacity:1}],{duration:320,easing:'cubic-bezier(.19,.62,.26,1)'})
   }
   ink(headLine,item.summary,0,N.restoring||id===N.shown&&!!headLine.textContent&&item.summary.startsWith(headLine.textContent));
   explain(item);N.shown=id;
@@ -1658,7 +1689,7 @@ document.documentElement.addEventListener('pointerleave',cancelDwell);
 $('#threadText').onfocus=e=>{if(e.target.matches(':focus-visible'))setDetail(true)};
 let finger,tapTimer;
 reading.addEventListener('pointerdown',e=>{
- if(e.target.closest('button,textarea,select,#tapLog'))return;
+ if(e.target.closest('button,textarea,select,#tapLog,#tip'))return;
  if(e.pointerType!=='touch')return;
  if(has('talking')){finger=[e.clientX,e.clientY];return}
  finger=[e.clientX,e.clientY];clearTimeout(tapTimer);
@@ -1836,7 +1867,7 @@ document.onkeydown=e=>{
  if(e.isComposing||ime.local||composing||e.keyCode===229)return;
  if(e.key==='Escape'){
   cancelDwell();cancelPreview();
-  if(live){if(!modelPanel.hidden)closeModels();else if(!tapLog.hidden)openTapLog(false);else if(has('talking'))liveClose();else if(has('expanded'))setDetail(false);else{s.folded=!s.folded;liveRender()}return}
+  if(live){if(!tapLog.hidden)openTapLog(false);else if(has('talking'))liveClose();else if(has('expanded'))setDetail(false);else{s.folded=!s.folded;liveRender()}return}
   if(!$('#platformMenu').hidden)$('#platform').click();
   else if(has('talking'))closeAsk();
   else if(has('expanded'))setDetail(false);
@@ -1861,7 +1892,7 @@ $('#latest').onclick=()=>view.scrollTo({top:view.scrollHeight,behavior:reduced.m
 $('#side').addEventListener('pointerdown',touch);
 window.addEventListener('resize',()=>{
  if(live){
-  arrangeFocus();
+  arrangeFocus();markOther();
   if(N.item&&tapLog.hidden&&reading.classList.contains('card')){explain(N.item);liveMeta();layoutReading()}
   clearQuote();report();wake();return
  }
@@ -1895,9 +1926,10 @@ function hostComposing(){return ime.presence??ime.snapshot}
 function syncIme(){
  const host=hostComposing();
  if(host||ime.local){
-  clearTimeout(ime.returnTimer);ime.returnTimer=0;
+  cancelRecall();
+  dragPoint=null;cancelPhrase();clearTimeout(ime.returnTimer);ime.returnTimer=0;
   if(!ime.away){
-   ime.away=true;stopMotionClock();stopReading();cancelDwell();clearTimeout(tapTimer);finger=null;
+   ime.away=true;stopInk();holdReviewNotice();stopMotionClock();stopReading();cancelDwell();clearTimeout(tapTimer);finger=null;
    clearQuote();dimSource();spring.tx=spring.ty=0
   }
   c('imeAway',!ime.local);c('imeWriting',ime.local);
@@ -1906,7 +1938,7 @@ function syncIme(){
  if(!ime.away||ime.returnTimer)return;
  ime.returnTimer=setTimeout(()=>{
   ime.returnTimer=0;ime.away=false;c('imeAway',false);c('imeWriting',false);
-  reportBounds();layoutReading();paintTap();wake(520)
+  showReviewNotice();reportBounds();layoutReading();paintTap();wake(520)
  },650)
 }
 function resetIme(){
@@ -1952,9 +1984,9 @@ function reportBounds(){
   const w=orbWidth(art.width,art.height);
   const orb={x:Math.floor(art.left+(art.width-w)/2),y:Math.floor(art.top),w,h:Math.ceil(art.height)};
   $('#side').style.setProperty('--orb-width',w+'px');
-  const buttons=[$('#life'),tone,tapTrace,modelToggle,reviewDraft];
-  const surfaces=modelPanel.hidden?[reading,draftResult,$('#askBox')]:[modelPanel];
-  const boxes=[...(ime.away?[]:[orb]),...(ime.away?[$('#askBox')]:buttons.concat(surfaces,$('#notice'))).filter(el=>el.offsetHeight>0&&!el.hidden).map(el=>{
+  const resting=toolsParked&&has('resting');
+  const surfaces=resting?[reading]:[reading,draftResult,$('#askBox')];
+  const boxes=[...(ime.away?[]:[orb]),...(ime.away?[$('#askBox')]:surfaces.concat($('#notice'))).filter(el=>el.offsetHeight>0&&!el.hidden).map(el=>{
    const r=el.getBoundingClientRect(),x=Math.floor(r.left),y=Math.floor(r.top);
    return {x,y,w:Math.ceil(r.right)-x,h:Math.ceil(r.bottom)-y}
   })];
@@ -1965,106 +1997,52 @@ function sendLive(msg){
  if(ime.local||hostComposing()||!N.connected||N.socket?.readyState!==WebSocket.OPEN)return false;
  N.socket.send(JSON.stringify(msg));return true
 }
-// Tools belong to the host. Opening settings must not switch the active opinion.
-const modelPanel=$('#modelPanel'),modelToggle=$('#modelToggle'),reviewDraft=$('#reviewDraft');
-const modelPlatforms=['AGY','Codex'],depthLabels={low:'低',medium:'中',high:'高',xhigh:'极高'};
-const modelKeys=['agy_model','agy_effort','codex_model','codex_effort'];
-let modelState={},modelCatalog={},modelPlatform='',modelTimer=0,modelPending=null;
-function clearModelUpdates(){
- clearTimeout(modelTimer);modelPending=null
-}
-function closeModels(keepFocus=false){
- if(modelPanel.hidden)return;
- modelPanel.hidden=true;modelToggle.setAttribute('aria-expanded','false');
- if(ime.away||keepFocus)return;
- if(!has('talking'))api?.focus(false);
- else if(document.activeElement===document.body||modelPanel.contains(document.activeElement))question.focus({preventScroll:true});
- queueReading();if(holdingTap())paintTap();report()
-}
-function modelOptions(el,values,current){
- const signature=JSON.stringify([values,current]);
- if(signature===el.dataset.options)return;
- el.dataset.options=signature;
- const items=values.map(([id,label])=>new Option(label,id));
- // A stale catalog must not silently turn an explicit setting into "follow".
- if(!values.some(([id])=>id===current)){
-  const saved=new Option((Object.hasOwn(depthLabels,current)?depthLabels[current]:current)+'（暂不可用）',current);
-  saved.disabled=true;items.push(saved)
- }
- el.replaceChildren(...items);el.value=current;
- el.title=el.selectedOptions[0]?.textContent||'';
- el.disabled=items.length===1
-}
-function platformModels(name){
- const list=modelCatalog[name];
- return Array.isArray(list)?list.filter(m=>m&&typeof m.id==='string'&&m.id&&m.id!=='follow'):[]
-}
-function renderModels(){
- const selected=modelPending||modelState;
- for(const name of modelPlatforms){
-  const prefix=name.toLowerCase(),items=platformModels(name);
-  const model=selected[prefix+'_model'],depth=selected[prefix+'_effort'];
-  modelOptions($('#'+prefix+'_model'),[['follow','跟随主模型'],...items.map(m=>[m.id,m.name||m.id])],model);
-  const supported=items.find(m=>m.id===model)?.efforts;
-  const choices=Object.keys(depthLabels).filter(d=>model==='follow'||(Array.isArray(supported)&&supported.includes(d)));
-  modelOptions($('#'+prefix+'_effort'),[['follow','跟随主会话'],...choices.map(d=>[d,depthLabels[d]])],depth)
- }
- const {effective_model:model,effective_effort:effort}=N.status.model_config||{};
- const actual=[modelPlatform,model,depthLabels[effort]&&'思考深度'+depthLabels[effort]].filter(Boolean).join(' · ');
- $('#modelActual').textContent=modelPending?'正在更新…':N.bound&&model?'当前使用　'+actual:''
-}
-function syncTools(status,session){
- const config=status.model_config,catalog=status.model_catalog;
- reviewDraft.hidden=!N.connected;
- modelToggle.hidden=!N.connected||!config||!catalog;
- if(modelToggle.hidden){clearModelUpdates();closeModels();return}
- modelPlatform=session.platform||'';modelCatalog=catalog;
- modelState=Object.fromEntries(modelKeys.map(k=>[k,typeof config[k]==='string'&&config[k]||'follow']));
- // Rapid edits can cross an earlier echo. Preserve the last requested tuple until echoed.
- if(modelPending&&modelKeys.every(k=>modelState[k]===modelPending[k]))clearModelUpdates();
- renderModels()
-}
-function updateModels(event){
- const key=event.target.id;
- if(!modelKeys.includes(key)||modelPanel.hidden)return;
- const next={...(modelPending||modelState),[key]:event.target.value};
- if(key.endsWith('_model')&&next[key]!=='follow'){
-  const name=key==='agy_model'?'AGY':'Codex',effort=key.replace('_model','_effort');
-  const item=platformModels(name).find(m=>m.id===next[key]);
-  if(!Array.isArray(item?.efforts)||!item.efforts.includes(next[effort]))next[effort]='follow'
- }
- if(!sendLive({type:'control',...next})){event.target.value=(modelPending||modelState)[key];notice('未连接，设置未更新');return}
- clearModelUpdates();modelPending=next;renderModels();
- modelTimer=setTimeout(()=>{
-  clearModelUpdates();renderModels();notice('未收到设置回执，已显示上次确认的配置')
- },5000)
-}
 function reviewNotice(packet){
  const id=N.bound?JSON.parse(N.key)[1]:'unbound';
  if(packet.session_id&&packet.session_id!==id)return;
  const fallback=packet.ok?(packet.reason==='queued'?'草稿审阅已排队':'正在审阅当前草稿'):'暂时无法审阅草稿';
- notice(packet.message||fallback);report()
+ pendingReview=packet.message||fallback;
+ showReviewNotice()
 }
+// The native window is fully transparent to clicks during composition. Count only visible time.
+function holdReviewNotice(){
+ if(!pendingReview)return;
+ clearTimeout(noticeTimer);$('#notice').textContent=''
+}
+function showReviewNotice(){
+ if(!pendingReview||ime.away||asleep)return;
+ clearTimeout(noticeTimer);$('#notice').textContent=pendingReview;
+ noticeTimer=setTimeout(clearNotice,2600);report()
+}
+let toolsFar=null,toolsParked=false,toolRestTimer=0;
+function settleTools(){
+ const away=(toolsFar??(has('resting')&&!tapBook?.size))&&!coarse.matches&&!has('talking')&&tapLog.hidden&&
+  !$('#side').matches(':focus-within')&&!reading.matches(':hover')&&!silkZone.matches(':hover');
+ if(away===has('awayTools'))return;
+ clearTimeout(toolRestTimer);
+ c('awayTools',away);
+ if(!away){toolsParked=false;reportBounds();return}
+ // Let the fade finish before clipping the tools from the native region.
+ toolRestTimer=setTimeout(()=>{toolsParked=true;reportBounds()},reduced.matches?0:240)
+}
+let dragPoint=null;
 function bindTools(){
- for(const b of [reviewDraft,modelToggle])b.onpointerdown=e=>e.stopPropagation();
- reviewDraft.onmousedown=e=>e.preventDefault();
- reviewDraft.onclick=()=>{
-  if(!sendLive({type:'review_draft'}))notice('未连接，无法审阅草稿')
- };
- modelToggle.onclick=()=>{
-  if(!modelPanel.hidden){closeModels();return}
-  modelPanel.hidden=false;modelToggle.setAttribute('aria-expanded','true');
-  stopReading();if(holdingTap())paintTap();
-  if(!has('talking'))api?.focus(true);
-  modelPanel.scrollTop=0;reportBounds();$('#modelDone').focus({preventScroll:true})
- };
- modelPanel.onchange=updateModels;$('#modelDone').onclick=()=>closeModels();
- document.addEventListener('pointerdown',e=>{
-  if(!modelPanel.hidden&&!modelPanel.contains(e.target)&&!modelToggle.contains(e.target))closeModels()
- },true);
- modelPanel.addEventListener('keydown',e=>{
-  if(e.key==='Escape'){e.stopPropagation();closeModels()}
- })
+ for(const type of ['focusin','focusout','pointerenter','pointerleave'])
+  $('#side').addEventListener(type,()=>queueMicrotask(settleTools));
+ document.addEventListener('contextmenu',e=>e.preventDefault());
+ silkZone.addEventListener('pointerdown',e=>{
+  if(e.button!==0||e.altKey||ime.away||!e.isPrimary)return;
+  dragPoint={id:e.pointerId,x:e.clientX,y:e.clientY};
+  silkZone.setPointerCapture(e.pointerId)
+ });
+ silkZone.addEventListener('pointermove',e=>{
+  if(!dragPoint||e.pointerId!==dragPoint.id||!(e.buttons&1)||ime.away)return;
+  if(Math.hypot(e.clientX-dragPoint.x,e.clientY-dragPoint.y)<6)return;
+  dragPoint=null;silkZone.releasePointerCapture(e.pointerId);api?.startDrag()
+ });
+ for(const event of ['pointerup','pointercancel','lostpointercapture'])
+  silkZone.addEventListener(event,()=>{dragPoint=null});
+ silkZone.ondblclick=e=>{if(e.button===0&&!ime.away)api?.resetPosition()};
 }
 const other=$('#other'),secondView={
  title:'超时后，先查支付结果。',lead:'客户端没等到回执，网关却已经扣了款。',
@@ -2074,7 +2052,7 @@ const other=$('#other'),secondView={
 const secondIdea=['请先按订单号查支付结果，再决定是否重试。','也查一下超时后的支付状态。',/支付|扣款|超时|重试|网关/];
 function draftIdea(){return current===0&&s.alt?secondIdea:ideas[current]}
 // Optional, version-bound delivery information. No inference from ranking, elapsed time or model activity.
-const tapTrace=$('#tapTrace'),tapSignal=$('#tapSignal'),tapLog=$('#tapLog'),tapRows=$('#tapRows');
+const tapTrace=$('#tapHistory'),tapSignal=$('#tapSignal'),tapLog=$('#tapLog'),tapRows=$('#tapRows');
 const tapLabels={sent:'已向主 AI 发出轻拍',received:'主 AI 已收到提醒',checking:'主 AI 正在核查'};
 const tapBooks=new Map();
 let tapBook=null,tap=null,nudgeTimer=0,reviewTop=null;
@@ -2092,6 +2070,7 @@ function tapEntry(item){
  return item&&tapBook?.get(versionKey(item))
 }
 function openTapLog(open,target=null){
+ if(open)stopInk();
  if(open===!tapLog.hidden)return;
  if(open){
   tapTrace.classList.remove('unread');
@@ -2120,8 +2099,16 @@ function openTapLog(open,target=null){
  }
  paintTap();report()
 }
-tapTrace.onpointerdown=e=>e.stopPropagation();
-tapTrace.onclick=()=>openTapLog(tapLog.hidden);
+function enableHistory(enabled){
+ if(enabled){
+  tapTrace.tabIndex=0;tapTrace.setAttribute('role','button');tapTrace.setAttribute('aria-controls','tapLog');
+  tapTrace.setAttribute('aria-label','回看轻拍')
+ }else{
+  for(const key of ['tabindex','role','aria-controls','aria-label','aria-expanded'])tapTrace.removeAttribute(key)
+ }
+}
+tapTrace.onclick=()=>{if(tapTrace.hasAttribute('role')&&!ime.away)openTapLog(true)};
+tapTrace.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();tapTrace.click()}};
 $('#tapBack').onclick=()=>openTapLog(false);
 function cancelTap(){
  clearTimeout(nudgeTimer);nudgeTimer=0;tap=null;reading.classList.remove('passing','finishing')
@@ -2131,7 +2118,7 @@ function bindTapBook(key){
  for(const s of lightStreams.values())if(s.row)discardRow(s.row);
  lightStreams.clear();nextLight=null;
  cancelTap();tapLog.hidden=true;reading.classList.remove('reviewing');tapRows.replaceChildren();
- tapTrace.hidden=true;tapTrace.classList.remove('unread');tapTrace.setAttribute('aria-expanded','false');tapTrace.setAttribute('aria-label','回看轻拍');
+ enableHistory(false);tapTrace.classList.remove('unread');
  tapSignal.textContent='';
  tapBook=key?(tapBooks.get(key)||new Map()):null;
  if(tapBook){
@@ -2145,7 +2132,7 @@ function isLight(item){return item?.audience==='ai'}
 const lightStreams=new Map();
 let nextLight=null;
 function lightBlocked(item){
- if(asleep||paused||N.status.quiet||s.folded||has('talking')||!tapLog.hidden||!modelPanel.hidden||has('expanded'))return true;
+ if(asleep||paused||N.status.quiet||s.folded||has('talking')||!tapLog.hidden||has('expanded'))return true;
  const turn=N.status.current_turn_id||item.turn_id;
  if(turn&&item.turn_id&&turn!==item.turn_id)return true;
  const protectedCard=o=>o&&!isLight(o)&&o.track!=='consult'&&(o.origin==='draft'||
@@ -2193,7 +2180,7 @@ function addRow(row,first=false){
  if(first)tapRows.prepend(detail);else tapRows.append(detail)
 }
 function registerRow(item,key){
- const row={key,phase:''};
+ const row={key,opinion_id:item.opinion_id,turn_id:item.turn_id,revision:item.revision,phase:''};
  setRowContent(row,item);tapBook.set(key,row);
  if(!tapLog.hidden)addRow(row,true);
  return row
@@ -2248,7 +2235,7 @@ function promoteStream(item){
   discardRow(row);
   return existing
  }
- tapBook.delete(row.key);row.key=versionKey(item);tapBook.set(row.key,row);
+ tapBook.delete(row.key);row.key=versionKey(item);row.revision=item.revision;tapBook.set(row.key,row);
  setRowContent(row,item);
  syncLight(tap,item,row);syncLight(nextLight,item,row);
  return row
@@ -2325,8 +2312,180 @@ function atReadingEnd(){
  return readingGap()<=1
 }
 function safeToRetire(){
- return holdingTap()&&!ime.away&&!asleep&&!paused&&tapLog.hidden&&modelPanel.hidden&&!N.pending&&!has('typing')&&!has('talking')&&
+ return holdingTap()&&readyToLeave()
+}
+let readingPress=null;
+function readyToLeave(){
+ return readingPress===null&&!ime.away&&!asleep&&!paused&&!document.hidden&&tapLog.hidden&&!N.pending&&!has('typing')&&!has('talking')&&
   !has('quiet')&&!readerEngaged()&&!quoteZone?.hovered&&atReadingEnd()
+}
+// Passing over a reminder only retires this version locally. Silence is not a
+// rejected direction and must never cancel a nudge or change the user's draft.
+const finishedBySession=new Map();
+const sequence={done:new Set(),pin:'',key:'',timer:0,started:0,left:0,saved:null};
+function pauseSequence(){
+ if(sequence.timer){
+  clearTimeout(sequence.timer);sequence.timer=0;
+  sequence.left=Math.max(1500,sequence.left-performance.now()+sequence.started)
+ }
+ reading.classList.remove('yielding')
+}
+function resetSequence(key=''){
+ pauseSequence();cancelRecall();sequence.key=sequence.pin='';sequence.left=0;
+ // Session memory only. Keep one read-only fallback for an observation pruned on a new turn.
+ sequence.saved=finishedBySession.get(key)||{done:new Set(),last:null};
+ sequence.done=sequence.saved.done;
+ if(!key)return;
+ finishedBySession.delete(key);finishedBySession.set(key,sequence.saved);
+ if(finishedBySession.size>48)finishedBySession.delete(finishedBySession.keys().next().value)
+}
+let recallTimer=0,recallPoint=null;
+function cancelRecall(){
+ clearTimeout(recallTimer);recallTimer=0;recallPoint=null
+}
+function pastReminder(){
+ const saved=sequence.saved?.last;
+ if(saved&&N.status.current_turn_id&&saved.turn_id!==N.status.current_turn_id)return saved;
+ const row=[...(tapBook?.values()||[])].reverse().find(r=>r.summary&&!r.noRecall&&r.revision);
+ if(!row)return null;
+ return {opinion_id:row.opinion_id,turn_id:row.turn_id,revision:row.revision,summary:row.summary,body:row.body,
+  archived:true,historyLabel:tapLabels[row.phase]||'面向主 AI'}
+}
+function lastReminder(){
+ if(N.item||tap||!N.connected||!N.bound||paused||has('talking')||s.folded||N.status.quiet||
+    !tapLog.hidden)return null;
+ const current=new Map(ranked().map(o=>[versionKey(o),o]));
+ for(const key of [...sequence.done].reverse())if(current.has(key))return current.get(key);
+ return pastReminder()
+}
+function syncResting(){
+ const resting=!!lastReminder();
+ if(has('resting')===resting)return;
+ cancelRecall();c('resting',resting);
+ if(resting){
+  focusLine.tabIndex=0;focusLine.setAttribute('role','button');
+  focusLine.setAttribute('aria-description','回看刚才的提醒')
+ }else{
+  for(const attr of ['tabindex','role','aria-description'])focusLine.removeAttribute(attr)
+ }
+ settleTools();report()
+}
+function recallReminder(){
+ cancelRecall();
+ if(asleep||ime.away||selectingText()||readingPress!==null)return;
+ const item=lastReminder();
+ if(!item)return;
+ N.chosen=item.archived?'':item.opinion_id;N.item=item;handover()
+}
+function bindRecall(){
+ const linger=e=>{
+  if(dragPoint||!has('resting')||ime.away||asleep||e.pointerType==='touch'||e.buttons||e.target.closest('button,#tapHistory[role]')){
+   cancelRecall();return
+  }
+  if(recallPoint&&Math.hypot(e.clientX-recallPoint.x,e.clientY-recallPoint.y)<6)return;
+  cancelRecall();recallPoint={x:e.clientX,y:e.clientY};
+  recallTimer=setTimeout(()=>{
+   if(toolsFar===true)cancelRecall();
+   else recallReminder()
+  },380)
+ };
+ for(const area of [silkZone,byline]){
+  area.addEventListener('pointermove',linger);
+  area.addEventListener('pointerleave',cancelRecall);
+  area.addEventListener('pointerdown',cancelRecall)
+ }
+ for(const event of ['pointerenter','pointerleave'])silkZone.addEventListener(event,()=>{
+  if(N.item&&(N.item.archived||sequence.done.has(versionKey(N.item))))paceJudgments()
+ });
+ focusLine.addEventListener('click',recallReminder);
+ focusLine.addEventListener('keydown',e=>{
+  if(has('resting')&&['Enter',' '].includes(e.key)){e.preventDefault();recallReminder()}
+ })
+}
+function ordinary(o){
+ return o?.origin==='main'&&o.revision&&o.turn_id&&!isLight(o)&&o.priority!=='risk'&&
+  (!N.status.current_turn_id||o.turn_id===N.status.current_turn_id)
+}
+function sameBatch(items,current){
+ return ordinary(current)&&items.length>1&&items.every(o=>ordinary(o)&&o.turn_id===current.turn_id)
+}
+function canAdvance(items,current){
+ if(sameBatch(items,current))return true;
+ // Draft review can coexist with a final check. Keep incoming risk and stream
+ // prioritisation separate from advancing a fully displayed reminder.
+ const turn=current.turn_id;
+ return turn&&(!N.status.current_turn_id||turn===N.status.current_turn_id)&&
+  items.some(o=>o.origin==='draft')&&items.every(o=>o.revision&&o.turn_id===turn&&
+   !isLight(o)&&(o.origin==='main'||o.origin==='draft'))
+}
+function keepReadingDuringStream(stream){
+ return ordinary(N.item)&&stream.origin==='main'&&stream.priority!=='risk'&&stream.turn_id===N.item.turn_id&&
+  stream.opinion_id!==N.item.opinion_id&&!isLight(stream)
+}
+function nextJudgment(){
+ // undefined holds the current card. null is a completed pass, including a single card.
+ if(tap||!N.connected||!N.item?.revision||isLight(N.item)||
+    !reading.classList.contains('card')||!readyToLeave()||N.thoughts.has(N.item.opinion_id))return;
+ if(N.item.archived||sequence.done.has(versionKey(N.item))){
+  if(!toolsFar&&silkZone.matches(':hover'))return;
+  return null
+ }
+ if(has('expanded'))return;
+ const list=ranked();
+ const i=list.findIndex(o=>versionKey(o)===versionKey(N.item));
+ if(i<0)return;
+ const next=list.slice(i+1).concat(list.slice(0,i)).find(o=>!sequence.done.has(versionKey(o)));
+ if(!next)return null;
+ if(N.chosen||manualReading||!canAdvance(list,N.item))return;
+ return next
+}
+function paceJudgments(){
+ if(sequence.key!==readingKey){
+  pauseSequence();sequence.key=readingKey;sequence.left=0
+ }
+ if(nextJudgment()===undefined){pauseSequence();return}
+ if(sequence.timer)return;
+ const source=sequence.key;
+ const finish=()=>{
+  const next=nextJudgment();
+  if(source!==readingKey||next===undefined){pauseSequence();return}
+  if(!reduced.matches&&!reading.classList.contains('yielding')){
+   reading.classList.add('yielding');sequence.timer=setTimeout(finish,320);return
+  }
+  sequence.timer=0;reading.classList.remove('yielding');
+  if(!N.item.archived){
+   const key=versionKey(N.item);
+   sequence.done.delete(key);sequence.done.add(key);
+   if(sequence.done.size>128)sequence.done.delete(sequence.done.values().next().value);
+   const {opinion_id,turn_id,revision,summary,body,lead,reason}=N.item;
+   sequence.saved.last={opinion_id,turn_id,revision,summary,body,lead,reason,
+    archived:true,historyLabel:'此前的提醒',wording:tip.textContent}
+  }
+  sequence.pin=next?versionKey(next):'';N.chosen='';
+  clearQuote();N.item=next;handover()
+ };
+ // Start only after the last line clears the fade. Give longer sentences more time.
+ const letters=headLine.textContent.length+lead.textContent.length+tip.textContent.length;
+ if(!sequence.left){
+  const minimum=N.item.priority==='risk'?16000:6500;
+  sequence.left=N.item.archived||sequence.done.has(versionKey(N.item))?3200:Math.min(20000,Math.max(minimum,letters*125))
+ }
+ sequence.started=performance.now();sequence.timer=setTimeout(finish,sequence.left)
+}
+function handover(){
+ const before=reading.offsetHeight;
+ reading.classList.add('released');
+ liveRender();
+ reading.classList.remove('released');
+ if(reduced.matches||ime.away||asleep)return;
+ const after=reading.offsetHeight;
+ if(before>after+3){
+  reading.animate([{minHeight:before+'px'},{minHeight:after+'px'}],{duration:330,easing:'cubic-bezier(.25,.7,.2,1)'})
+ }
+ if(N.item&&!isLight(N.item)){
+  passage.animate([{opacity:.4},{opacity:1}],{duration:350,easing:'ease-out'})
+ }
+ wake(650)
 }
 function pauseLight(){
  if(!tap?.ai)return;
@@ -2354,7 +2513,7 @@ function timeLight(){
  const finish=()=>{
   if(tap!==note)return;
   if(!safeToRetire()||document.hidden){pauseLight();return}
-  cancelTap();startNextLight();selectLiveItem();liveRender()
+  cancelTap();startNextLight();selectLiveItem();handover()
  };
  note.runningSince=performance.now();
  nudgeTimer=setTimeout(()=>{
@@ -2364,8 +2523,9 @@ function timeLight(){
  },note.remaining)
 }
 function paintTap(){
+ paceJudgments();
  const visible=!asleep&&!paused&&!has('quiet')&&!has('talking')&&!s.folded;
- tapTrace.hidden=!visible||!tapBook?.size;
+ enableHistory(visible&&!!tapBook?.size);
  const label=visible&&tapLog.hidden&&holdingTap()&&tap.row.phase?tapLabels[tap.row.phase]:'';
  if(tapSignal.textContent!==label)tapSignal.textContent=label;
  tapTrace.classList.toggle('signalling',!!label);
@@ -2383,9 +2543,9 @@ function paintTap(){
   reading.classList.remove('finishing');
   if(!safeToRetire())return;
   tap.passing=true;withdraw();clearQuote();cancelDwell();
-  N.chosen='';N.item=null;reading.scrollTop=0;liveRender();
+  N.chosen='';N.item=null;reading.scrollTop=0;handover();
   nudgeTimer=setTimeout(()=>{
-   cancelTap();startNextLight();selectLiveItem();liveRender();
+   cancelTap();startNextLight();selectLiveItem();handover();
    if(N.item)discovery()
   },1900)
  };
@@ -2398,7 +2558,7 @@ function paintTap(){
 }
 function selectLiveItem(){
  if(tap?.ai){
-  if(!tapLog.hidden||!lightBlocked(tap.item)){N.item=tap.item;return}
+  if(asleep||!tapLog.hidden||!lightBlocked(tap.item)){N.item=tap.item;return}
   cancelTap()
  }
  if(tap?.passing){N.item=null;return}
@@ -2408,7 +2568,7 @@ function selectLiveItem(){
  }
  N.item=selectRecord();
  const ongoing=[...N.thoughts.values()].find(r=>r.summary);
- if(ongoing&&(!N.item||ongoing.priority==='risk'||N.item.opinion_id===ongoing.opinion_id||!has('expanded')&&N.item.priority!=='risk'))N.item=ongoing;
+ if(ongoing&&!keepReadingDuringStream(ongoing)&&(!N.item||ongoing.priority==='risk'||N.item.opinion_id===ongoing.opinion_id||!has('expanded')&&N.item.priority!=='risk'))N.item=ongoing;
 }
 function ranked(){
  const ordered=N.records.filter(o=>o.track!=='consult'&&!isLight(o)&&o.summary&&!tapEntry(o));
@@ -2417,30 +2577,93 @@ function ranked(){
 }
 function selectRecord(){
  const items=ranked(),pick=items.find(o=>o.opinion_id===N.chosen);
- if(pick)return pick;
+ const fresh=items.filter(o=>!sequence.done.has(versionKey(o)));
+ if(!fresh.length&&N.item?.archived){
+  const past=pastReminder();
+  if(past&&versionKey(past)===versionKey(N.item))return past
+ }
+ if(pick&&(!sequence.done.has(versionKey(pick))||!fresh.length))return pick;
  const readingNow=has('expanded')&&items.find(o=>o.opinion_id===N.item?.opinion_id);
  if(readingNow&&(items[0]?.priority!=='risk'||readingNow.priority==='risk'))return readingNow;
- return items[0]||null
+ const key=sequence.pin||(N.item&&versionKey(N.item));
+ const pin=key&&items.find(o=>versionKey(o)===key);
+ if(pin&&!sequence.done.has(key)&&sameBatch(items,pin))return pin;
+ return fresh[0]||null
 }
 let swapDelay=0,swapLock=false,swapping=false;
+const nextSummary=document.createElement('span');
+function matchAppend(){
+ const button=tip.querySelector('[data-append]');
+ if(!button)return;
+ if(headLine.dataset.order)button.dataset.order=headLine.dataset.order;
+ else delete button.dataset.order
+}
+nextSummary.id='nextSummary';
+function previewNext(items,enabled){
+ const index=items.findIndex(o=>o.opinion_id===N.item?.opinion_id);
+ const rest=enabled?items.slice(index+1).concat(items.slice(0,Math.max(0,index))):[];
+ const next=rest[0],text=next?.summary||'';
+ other.setAttribute('aria-label',text?'查看另一条判断，'+text:'查看另一条判断');
+ // A long aside belongs in the hands-free reading surface. Never squeeze the main text
+ // down to a single line or push the actions outside the native window.
+ const signature=JSON.stringify([innerWidth,innerHeight,N.key,index,rest.map(o=>[versionKey(o),o.summary])]);
+ if(nextSummary.signature===signature)return;
+ nextSummary.signature=signature;
+ const width=innerWidth-82;
+ let below=false,group=false;
+ if(text&&width>0&&innerHeight>=460){
+  measureFocus.font='13px '+getComputedStyle(reading).fontFamily;
+  measureFocus.letterSpacing='.13px';
+  const fits=(o,w)=>!o.summary.includes('\n')&&measureFocus.measureText(o.summary).width+22<w;
+  below=rest.length===1&&fits(next,width*1.8);
+  group=rest.length===2&&innerHeight>=600&&rest.every(o=>fits(o,innerWidth-66))
+ }
+ other.classList.toggle('showNext',below);
+ const numbered=!below&&!group&&text&&index>=0;
+ const order=i=>String(i+1).padStart(2,'0');
+ if(numbered)headLine.dataset.order=order(index);
+ else delete headLine.dataset.order;
+ matchAppend();
+ nextSummary.replaceChildren();
+ for(const [i,item] of rest.entries()){
+  const row=document.createElement(below?'span':'button');
+  row.textContent=item.summary;
+  if(numbered)row.dataset.order=order((index+i+1)%items.length);
+  if(!below){
+   row.type='button';row.onmousedown=e=>e.preventDefault();
+   row.onclick=()=>{if(row.isConnected)cycleItem(item)}
+  }
+  nextSummary.append(row)
+ }
+ if(below||!text)other.prepend(nextSummary);
+ else (group?$('#actions'):passage).append(nextSummary)
+}
+function visibleJudgments(){
+ const items=ranked();
+ // Deliberate recall can browse the full list. In the automatic pass, don't
+ // re-advertise a reminder that just left as the next one.
+ return sequence.done.has(versionKey(N.item))?items:items.filter(o=>!sequence.done.has(versionKey(o)))
+}
 function markOther(){
- const enabled=!!N.item&&!isLight(N.item)&&!has('talking')&&!paused&&!has('quiet')&&!has('typing')&&
-  (live?(!N.thoughts.has(N.item.opinion_id)&&ranked().length>(holdingTap()?0:1)):current===0&&s.step===2);
+ const items=live&&N.item?visibleJudgments():[];
+ const enabled=!!N.item&&!N.item.archived&&!isLight(N.item)&&!has('talking')&&!paused&&!has('quiet')&&(live||!has('typing'))&&
+  (live?(!N.thoughts.has(N.item.opinion_id)&&items.length>(holdingTap()?0:1)):current===0&&s.step===2);
+ if(live)previewNext(items,enabled);
  if(other.hidden===enabled)other.hidden=!enabled;
  if(!enabled){clearTimeout(swapDelay);swapLock=false}
 }
-function cycleItem(){
+function cycleItem(selected=null){
  if(other.hidden||swapping)return;
- const old=N.item?.opinion_id,session=N.key,slot=s;
- const list=live?ranked():[];
- const next=list[(list.findIndex(o=>o.opinion_id===old)+1)%list.length];
+ const old=N.item?.opinion_id,session=N.key,slot=s,source=readingKey;
+ const list=live?visibleJudgments():[];
+ const next=selected||list[(list.findIndex(o=>o.opinion_id===old)+1)%list.length];
  const change=()=>{
   swapping=false;
-  if(other.hidden||N.item?.opinion_id!==old||s!==slot||N.key!==session)return;
+  if(other.hidden||N.item?.opinion_id!==old||s!==slot||N.key!==session||live&&(source!==readingKey||ime.away||!tapLog.hidden))return;
   cancelDwell();clearQuote();
   if(live){
    const target=ranked().find(o=>o.opinion_id===next?.opinion_id);
-   if(!target)return;
+   if(!target||versionKey(target)!==versionKey(next))return;
    cancelTap();N.chosen=target.opinion_id;N.item=target;liveRender();requestQuote()
   }else{
    clearGhost();s.alt=!s.alt;currentOrigin();updateStatus();shine()
@@ -2448,8 +2671,8 @@ function cycleItem(){
  };
  if(reduced.matches){change();return}
  swapping=true;
- const fade=$('#threadText').animate([{opacity:1},{opacity:0,transform:'translateY(-3px)'}],
-  {duration:154,easing:'ease-in-out'});
+ const fade=$(live?'#pages':'#threadText').animate([{opacity:1},{opacity:.45}],
+  {duration:115,easing:'ease-in'});
  fade.onfinish=change;fade.oncancel=()=>{swapping=false}
 }
 other.addEventListener('pointerenter',e=>{
@@ -2460,13 +2683,16 @@ other.addEventListener('pointerenter',e=>{
 other.addEventListener('pointerleave',()=>{clearTimeout(swapDelay);swapLock=false});
 other.onpointerdown=()=>clearTimeout(swapDelay);
 other.onclick=()=>{clearTimeout(swapDelay);cycleItem()};
-function liveReset(keepFocus=false){
+function liveReset(keepFocus=false,key=''){
+ stopInk();cancelPhrase();
+ for(const a of viewMotion)a.cancel();viewMotion=[];$('#turnHome').setAttribute('aria-expanded','false');$('#turnHome').setAttribute('aria-label','和另想讨论');
+ resetSequence(key);
  keepFocus=keepFocus||ime.away;
- closeModels(keepFocus);resetIme();modelToggle.hidden=reviewDraft.hidden=true;
+ resetIme();
  reviewTop=null;
  clearTimeout(quoteHover);quoteZone=null;
  clearQuote();ambientRisk=false;
- if(N.key)hostDrafts.set(N.key,{text:question.value,angle:$('#angle').selectedIndex,thread:N.thread,tone:overrideTone});
+ if(N.key)hostDrafts.set(N.key,{text:question.value,angle:$('#angle').selectedIndex,thread:N.thread});
  if(has('talking')&&!keepFocus)api?.focus(false);
  resetReading();cancelDwell();
  Object.assign(N,{records:[],item:null,chosen:'',pending:null,writes:[],received:new Set(),lastEvent:'',shown:'',divided:false,thread:'',discussions:[],attention:false,thinking:false,selected:null});
@@ -2475,18 +2701,14 @@ function liveReset(keepFocus=false){
  delete meta.dataset.key;meta.replaceChildren();tip.replaceChildren();claimed.replaceChildren();$('#messages').replaceChildren();
  lastReadout='';question.value='';s.folded=false;s.q='';speaking=false;
  submittedQuestion=null;consultPosition=cardPosition=null;latestReply.hidden=true;passage.removeAttribute('tabindex');
- $('#notice').textContent='';$('#receiptStatus').textContent='';reading.scrollTop=0;
+ clearNotice();$('#receiptStatus').textContent='';reading.scrollTop=0;
  draftResult.replaceChildren();delete draftResult.dataset.key;
  for(const k of ['talking','typing','expanded','linked','quiet','attentive','resolved'])c(k,false);
-}
-function liveAction(label,fn){
- const b=document.createElement('button');b.textContent=label;if(label==='忽略')b.dataset.secondary='';
- b.onmousedown=e=>e.preventDefault();b.onclick=fn;meta.append(b);return b
 }
 function panelSuggestion(){
  if(asleep||!tapLog.hidden||!N.bound||!N.connected||paused||N.status.quiet||s.folded)return null;
  const item=has('talking')?N.records.find(x=>x.opinion_id===N.selected):N.item;
- if(isLight(item)||!item?.opinion_id||!item.revision||N.thoughts.has(item.opinion_id))return null;
+ if(item?.archived||isLight(item)||!item?.opinion_id||!item.revision||N.thoughts.has(item.opinion_id))return null;
  const text=item.draft_phrasing??(item.can_adopt===false?'':item.suggested_append);
  if(typeof text!=='string'||!text.trim())return null;
  return {key:N.key,id:item.opinion_id,revision:item.revision,text}
@@ -2495,14 +2717,74 @@ function mayAppend(t){
  return t&&!N.pending&&!hostComposing()&&!N.writes.some(w=>
   w.source==='opinion'&&w.id===t.id&&w.revision===t.revision)
 }
-function liveAdopt(token){
+// WebView2 clips to the reading surface. Keep the trail inside it and follow
+// the host's direction to the editor without extending the native hit region.
+function stopInk(){for(const el of reading.querySelectorAll('.inkTrail'))el.remove()}
+function sendInk(point){
+ stopInk();
+ if(!point||reduced.matches||ime.away||asleep)return;
+ const r=reading.getBoundingClientRect();
+ const x=point.x-r.left,y=point.y-r.top+7;
+ const [dx,dy]=Math.hypot(motion.dx,motion.dy)>.1?[motion.dx,motion.dy]:[-1,0];
+ const reach=Math.min((dx>0?r.width-x:x)/Math.abs(dx),(dy>0?r.height-y:y)/Math.abs(dy));
+ if(!Number.isFinite(reach)||reach<10)return;
+ const ex=x+dx*reach,ey=y+dy*reach;
+ for(const i of [0,1]){
+  const trail=document.createElement('i');
+  trail.className='inkTrail';trail.ariaHidden='true';
+  const mid=(x+ex)/2,bend=Math.min(r.height-4,(y+ey)/2+Math.min(28,reach*.16)+i*8);
+  trail.style.offsetPath='path("M '+x+' '+y+' Q '+mid+' '+bend+' '+ex+' '+ey+'")';
+  reading.append(trail);
+  const a=trail.animate([{offsetDistance:'0%',opacity:0},{offsetDistance:'32%',opacity:i?.44:1,offset:.29},{offsetDistance:'100%',opacity:0}],
+   {duration:340,delay:36*i,easing:'ease-out',fill:'both'});
+  a.onfinish=a.oncancel=()=>trail.remove()
+ }
+}
+function liveAdopt(token,point){
  const t=panelSuggestion();
  if(!mayAppend(t)||t.key!==token.key||t.id!==token.id||t.revision!==token.revision||
     t.text!==token.text||tip.textContent!==t.text){
   notice('建议已更新，请重新核对');return
  }
  if(sendLive({type:'adopt',mode:'append',opinion_id:t.id,expected_revision:t.revision,expected_text:t.text})){
-  N.pending={action:'adopt',key:t.key,id:t.id,revision:t.revision};liveMeta()
+  N.pending={action:'adopt',key:t.key,id:t.id,revision:t.revision};liveMeta();sendInk(point)
+ }
+}
+// Commit on release. A drag, long press or changed suggestion is never an adoption.
+let phrasePress=null;
+function cancelPhrase(){phrasePress=null}
+function renderPhrase(text,token){
+ const key=JSON.stringify([text,token?.key,token?.id,token?.revision,has('talking')]);
+ if(tip.dataset.key===key&&tip.textContent===text)return;
+ cancelPhrase();tip.dataset.key=key;tip.replaceChildren();
+ if(!text)return;
+ const line=document.createElement('span');
+ line.className='phrase';line.textContent=text;tip.append(line);
+ if(!token)return;
+ line.dataset.append='';line.tabIndex=0;
+ line.setAttribute('role','button');line.setAttribute('aria-label','追加到草稿');
+ line.setAttribute('aria-description',text);matchAppend();
+ const valid=()=>line.isConnected&&!asleep&&!ime.away&&!document.hidden&&
+  tapLog.hidden&&!selectingText()&&!swapping&&mayAppend(token);
+ const commit=point=>{if(valid())liveAdopt(token,point)};
+ line.onmousedown=e=>{if(e.button===0)e.preventDefault()};
+ line.onpointerdown=e=>{
+  if(e.button!==0||!e.isPrimary||e.ctrlKey||e.altKey||e.shiftKey||e.metaKey||!valid())return;
+  phrasePress={line,x:e.clientX,y:e.clientY,at:performance.now()}
+ };
+ line.onpointerleave=cancelPhrase;
+ line.onpointermove=e=>{
+  if(phrasePress&&Math.hypot(e.clientX-phrasePress.x,e.clientY-phrasePress.y)>5)phrasePress=null
+ };
+ line.onclick=e=>{
+  const start=phrasePress;phrasePress=null;
+  if(e.detail===0){commit();return}
+  if(start?.line!==line||e.detail!==1||performance.now()-start.at>500||
+     Math.hypot(e.clientX-start.x,e.clientY-start.y)>5||!valid())return;
+  commit({x:e.clientX,y:e.clientY})
+ };
+ line.onkeydown=e=>{
+  if(!e.repeat&&!e.isComposing&&(e.key==='Enter'||e.key===' ')){e.preventDefault();commit()}
  }
 }
 // Retain undo for confirmed writes from older hosts during a rolling upgrade.
@@ -2519,6 +2801,7 @@ function renderUndo(){
  const button=document.createElement('button');
  button.type='button';button.disabled=!!N.pending||hostComposing();
  button.textContent=N.pending?.rid===last.rid?'正在撤回…':completion?'撤回补写':'撤回追加';
+ if(!button.disabled)button.insertAdjacentHTML('afterbegin',icon('undo'));
  button.onmousedown=e=>e.preventDefault();
  button.onclick=()=>{
   if(N.pending||hostComposing()||last!==N.writes.at(-1)||!last.canUndo)return;
@@ -2545,36 +2828,28 @@ function liveMeta(){
  renderUndo();
  if(!tapLog.hidden)return;
  const t=panelSuggestion(),allowed=!!mayAppend(t);
- const dismiss=!isLight(N.item)&&!N.pending&&!paused&&!N.status.quiet&&!hostComposing()&&!s.folded&&
-  !has('talking')&&tapLog.hidden&&N.item?.revision&&N.item.opinion_id;
  const details=reading.classList.contains('card')&&!!continuation;
- const controls=JSON.stringify([N.key,N.pending?.action,dismiss,t?.id,t?.revision,allowed,details,hostComposing(),paused,has('talking')]);
- const text=t?.text||'';
+ const controls=JSON.stringify([N.key,N.pending?.action,t?.id,t?.revision,allowed,details,hostComposing(),paused,has('talking')]);
+ const text=N.item?.archived&&!has('talking')?N.item.wording||'':t?.text||'';
  if(!details)setEvidence(false);
  prose.hidden=!has('expanded');
  showEvidence(prose.hidden?'':continuation);
- const update=()=>{
-  const b=meta.querySelector('[aria-controls=reason]');
-  if(b){
-   b.setAttribute('aria-expanded',String(!prose.hidden));
-   b.setAttribute('aria-label',prose.hidden?'展开详情':'收起详情')
-  }
- };
- if(controls===meta.dataset.key&&tip.textContent===text){update();return}
+ const canExpand=details&&!hostComposing()&&!paused&&!has('talking')&&!has('quiet');
+ if(canExpand){
+  headLine.setAttribute('aria-controls','reason');
+  headLine.setAttribute('aria-expanded',String(!prose.hidden))
+ }else{
+  headLine.removeAttribute('aria-controls');headLine.removeAttribute('aria-expanded')
+ }
+ if(canExpand||tap?.ai&&holdingTap()){
+  headLine.tabIndex=0;headLine.setAttribute('role','button')
+ }else{headLine.removeAttribute('tabindex');headLine.removeAttribute('role')}
+ if(controls===meta.dataset.key&&tip.textContent===text)return;
  meta.dataset.key=controls;meta.replaceChildren();
- if(tip.textContent!==text)tip.textContent=text;
- if(N.pending?.action==='adopt')meta.append('正在追加…');
- if(allowed){
-  const button=liveAction('追加到草稿',()=>liveAdopt(t));
-  button.dataset.append=''
- }
- if(details){
-  const b=liveAction('详情',toggleEvidence);
-  b.setAttribute('aria-controls','reason');
-  b.disabled=hostComposing()||paused
- }
- update();
- if(dismiss)liveAction('忽略',()=>{if(N.item?.opinion_id===dismiss)sendLive({type:'control',dismiss_opinion_id:dismiss})});
+ renderPhrase(text,allowed?t:null);
+ const sending=N.pending?.action==='adopt'&&N.pending.id===t?.id&&N.pending.revision===t?.revision;
+ if(sending)tip.setAttribute('aria-busy','true');
+ else tip.removeAttribute('aria-busy');
  report()
 }
 // Model text stays inert. Support the reading formats we use, without HTML or remote assets.
@@ -2689,7 +2964,7 @@ function liveRender(){
  const anchor=item?.quotes?.find(x=>typeof x==='string'&&x.trim())?.trim();
  const keepFocus=item&&lastStatus&&N.shown===item.opinion_id&&
   (holdingTap()||has('expanded')||item.origin==='draft'&&lightStreams.size);
- const focus=tap?.ai?tap.focus:tap?.passing?tapLabels[tap.row.phase]:keepFocus?lastStatus:
+ const focus=item?.archived?'回看 · '+item.historyLabel:tap?.ai?tap.focus:tap?.passing?tapLabels[tap.row.phase]:keepFocus?lastStatus:
   !item&&!N.thinking&&N.records.some(tapEntry)?'在你身边':
   N.thinking&&st.focus_label?st.focus_label:anchor?'核对「'+anchor+'」':st.focus_label||'在你身边';
  const label=!N.connected?'正在连接':paused?'已暂停':st.quiet?'已静默':!N.bound?'等待绑定会话':has('talking')?'独立讨论':s.folded?'已收起':focus;
@@ -2700,7 +2975,7 @@ function liveRender(){
  }
  observe(item,label,N.thinking,hidden,N.bound);
  if(has('talking'))renderConsult();
- liveMeta();layoutReading();paintTap();report()
+ liveMeta();layoutReading();paintTap();syncResting();report()
 }
 // Compare material judgments, ignoring a revision refresh with the same substance.
 const visits=new Map();
@@ -2724,16 +2999,20 @@ function liveState(msg){
  const changed=N.key!==key;
  N.restoring=changed;
  if(changed){
-  if(!asleep)rememberVisible();liveReset(!!msg.status?.ime_composing);N.key=key;bindTapBook(key);hostTone='';
-  const saved=hostDrafts.get(key);overrideTone=saved?.tone||'';paintTone();question.value=s.q=saved?.text||'';$('#angle').selectedIndex=s.angle=saved?.angle||0;N.thread=saved?.thread||''
+  if(!asleep)rememberVisible();liveReset(!!msg.status?.ime_composing,key);N.key=key;bindTapBook(key);hostTone='';
+  const saved=hostDrafts.get(key);paintTone();question.value=s.q=saved?.text||'';$('#angle').selectedIndex=s.angle=saved?.angle||0;N.thread=saved?.thread||''
  }
  N.bound=!!key;N.status=msg.status||{};readEnvironment(N.status);readEnvironment(msg);paused=!!N.status.paused;N.thinking=!!N.status.thinking;
  ime.snapshot=!!N.status.ime_composing;syncIme();
- syncTools(N.status,session);
  N.records=N.bound?msg.opinions||[]:[];N.discussions=N.bound?msg.discussions||[]:[];
  if(submittedQuestion&&currentDiscussion().slice(submittedQuestion.after).some(
     m=>m.role==='user'&&m.content===submittedQuestion.text))submittedQuestion=null;
  const event=msg.last_event,eventKey=JSON.stringify(event||null);
+ const last=sequence.saved?.last;
+ const withdrawn=eventKey!==N.lastEvent&&['dismissed','retracted'].includes(event?.kind);
+ if(withdrawn)for(const row of tapBook?.values()||[])if(row.opinion_id===event.opinion_id)row.noRecall=true;
+ if(last&&((withdrawn&&event.opinion_id===last.opinion_id)||
+    N.records.some(o=>o.opinion_id===last.opinion_id&&versionKey(o)!==versionKey(last))))sequence.saved.last=null;
  const fresh=!changed&&eventKey!==N.lastEvent&&event?.kind==='opinion';
  const streamed=fresh&&(N.thoughts.has(event.opinion_id)||lightStreams.has(event.opinion_id));
  const lightEvent=fresh&&N.records.some(o=>o.opinion_id===event.opinion_id&&isLight(o));
@@ -2747,7 +3026,9 @@ function liveState(msg){
  for(const [id,r] of N.thoughts)if(r.done||!N.thinking)N.thoughts.delete(id);
  for(const [id,r] of N.active)if(r.done||!N.thinking)N.active.delete(id);
  readTaps(changed);
- if(paused||N.status.quiet||asleep){
+ const available=new Set(ranked().map(versionKey));
+ if(!available.has(sequence.pin)||event?.priority==='risk')sequence.pin='';
+ if(paused||N.status.quiet){
   cancelTap();if(!tapLog.hidden)openTapLog(false)
  }
  selectLiveItem();
@@ -2790,14 +3071,33 @@ function liveDelta(msg){
  if(!r.summary)return;
  if(tap?.ai&&lightBlocked(tap.item))cancelTap();
  if(tap)return;
+ if(keepReadingDuringStream(r))return;
  if(N.item&&N.item.opinion_id!==id&&r.priority!=='risk'&&(N.item.priority==='risk'||has('expanded')))return;
  if(first&&!has('talking')){touch();discovery()}
  N.item=r;liveRender()
 }
+// Keep the silk, header and caret anchored. Animate only the changing content.
+let viewMotion=[];
+function changeView(talking){
+ for(const a of viewMotion)a.cancel();
+ viewMotion=[];stopInk();cancelPhrase();cancelRecall();
+ c('talking',talking);$('#turnHome').setAttribute('aria-expanded',String(talking));
+ $('#turnHome').setAttribute('aria-label',talking?'返回实时观察':'和另想讨论');
+ if(reduced.matches||asleep||ime.away)return;
+ const ease='cubic-bezier(.23,.78,.24,1)';
+ const enter=(el,offset,duration,delay=0)=>{
+  viewMotion.push(el.animate([{opacity:.08,transform:'translateY('+offset+'px)'},{opacity:1,transform:'none'}],
+    {duration,delay,easing:ease,fill:'backwards'}))
+ };
+ enter(focusLine,3,210);
+ enter(passage,talking?9:-7,300,36);
+ if(talking)enter($('#askBox'),0,230);
+ else enter($('#insight'),-5,255);
+ wake(480)
+}
 function liveConsult(){
  if(hostComposing()||ime.local)return;
  if(ime.away)resetIme();
- closeModels();
  if(!N.bound||paused){notice(paused?'另想已暂停':'请先绑定会话');api?.focus(false);return}
  if(!tapLog.hidden)openTapLog(false);
  nextLight=null;
@@ -2807,7 +3107,7 @@ function liveConsult(){
  cardPosition=reading.classList.contains('card')&&!isLight(N.item)&&N.item?.revision?readingPosition():null;
  setDetail(false);s.folded=false;stopReading();manualReading=false;
  N.thread=N.thread||N.discussions.at(-1)?.thread_id||crypto.randomUUID();
- c('talking',true);api?.focus(true);passage.tabIndex=0;
+ changeView(true);api?.focus(true);passage.tabIndex=0;
  grow(question);liveRender();
  if(consultPosition?.tag===lastReadout){
   passage.scrollTop=consultPosition.top;manualReading=consultPosition.manual
@@ -2817,7 +3117,7 @@ function liveConsult(){
 function liveClose(){
  if(has('talking'))consultPosition={top:passage.scrollTop,tag:lastReadout,manual:manualReading};
  stopReading();manualReading=false;latestReply.hidden=true;passage.removeAttribute('tabindex');
- c('talking',false);N.selected=null;api?.focus(false);reading.scrollTop=passage.scrollTop=0;liveRender();
+ if(has('talking'))changeView(false);N.selected=null;api?.focus(false);reading.scrollTop=passage.scrollTop=0;liveRender();
  // Only restore a surviving revision. Never override a newer decision or request a new highlight.
  if(cardPosition&&cardPosition.key===readingKey&&reading.classList.contains('card')&&!isLight(N.item)){
   if(cardPosition.expanded&&continuation){setEvidence(true,false);liveMeta();layoutReading()}
@@ -2855,9 +3155,9 @@ function receiveWrite(packet){
   if(pending.action==='undo'&&pending.rid!==rid)return
  }
  if(packet.action==='adopt'&&rid&&N.received.has(rid))return;
- if(!completion)N.pending=null;
+ if(!completion){N.pending=null;if(!packet.ok)stopInk()}
  if(packet.ok){
-  clearTimeout(noticeTimer);$('#notice').textContent='';
+  clearNotice();
   if(packet.action==='adopt'){
    if(rid)N.received.add(rid);
    if(N.received.size>128)N.received.delete(N.received.values().next().value);
@@ -2882,7 +3182,7 @@ function receiveWrite(packet){
  liveMeta();paintTap();report()
 }
 function connectHost(){
- bindTools();bindIme();
+ bindTools();bindIme();bindRecall();
  byline.append(latestReply,$('#exit'));
  $('#answerSend').setAttribute('aria-label','发送问题');
  $('#answerSend').title='发送（Enter），换行（Shift + Enter）';
@@ -2897,9 +3197,9 @@ function connectHost(){
  const args=new URLSearchParams(location.search),port=Number(args.get('port')),token=args.get('token');
  // A delayed animation frame must not leave the native crop at the old composer position.
  const regions=new ResizeObserver(()=>has('talking')?reportBounds():report());
- // Native cropping follows the outer edge, including padding-only changes on a tone switch.
- for(const node of [reading,draftResult,silkZone,$('#askBox'),$('#notice'),tone,$('#life'),tapTrace,reviewDraft,modelToggle,modelPanel])regions.observe(node,{box:'border-box'});
- const layout=new ResizeObserver(()=>{layoutReading();if(holdingTap())paintTap()});
+ // Native cropping follows the outer edge of each visible surface.
+ for(const node of [reading,draftResult,silkZone,$('#askBox'),$('#notice')])regions.observe(node,{box:'border-box'});
+ const layout=new ResizeObserver(()=>{layoutReading();paintTap()});
  for(const node of [reading,overview,passage,focusLine,headLine,lead,tip,meta,other,$('#messages')])layout.observe(node);
  new ResizeObserver(arrangeFocus).observe(byline);
  reading.addEventListener('scroll',softenEdges,{passive:true,capture:true});
@@ -2911,31 +3211,45 @@ function connectHost(){
   stopReading();queueReading()
  },{passive:true});
  const checkTap=()=>{
-  if(!holdingTap()||!tapLog.hidden)return;
+  if(!tapLog.hidden)return;
   paintTap()
  };
+ // A press can outlive hover (touch, capture or a drag outside the panel).
+ reading.addEventListener('pointerdown',e=>{readingPress=e.pointerId;checkTap()},true);
+ const release=e=>{
+  if(e.pointerId!=null&&e.pointerId!==readingPress)return;
+  readingPress=null;checkTap()
+ };
+ for(const type of ['pointerup','pointercancel','blur'])window.addEventListener(type,release);
  reading.addEventListener('pointerenter',checkTap);
  reading.addEventListener('pointerleave',()=>{queueReading();checkTap()});
  reading.addEventListener('scroll',checkTap,{passive:true,capture:true});
  reading.addEventListener('focusin',checkTap);
  reading.addEventListener('focusout',()=>requestAnimationFrame(checkTap));
- document.addEventListener('selectionchange',()=>{checkTap();queueReading()});
+ document.addEventListener('selectionchange',()=>{
+  if(selectingText())cancelPhrase();
+  checkTap();queueReading()
+ });
+ for(const event of ['pointerdown','pointercancel','keydown','wheel','visibilitychange','compositionstart'])
+  document.addEventListener(event,cancelPhrase,{capture:true,passive:true});
+ window.addEventListener('blur',cancelPhrase);
  reading.addEventListener('focusout',()=>requestAnimationFrame(()=>queueReading()));
  reduced.addEventListener('change',()=>{stopReading();queueReading()});
  document.addEventListener('visibilitychange',checkTap);
  headLine.onclick=e=>{
   if(e.altKey||getSelection().toString())return;
   if(tap?.ai&&holdingTap())openTapLog(true,tap.row);
-  else if(continuation)toggleEvidence()
+  else if(headLine.hasAttribute('aria-controls'))toggleEvidence()
  };
  $('#threadText').addEventListener('keydown',e=>{
-  if(tap?.ai&&holdingTap()&&['Enter',' '].includes(e.key)){e.preventDefault();openTapLog(true,tap.row)}
+  if(!e.repeat&&['Enter',' '].includes(e.key)){e.preventDefault();headLine.click()}
  });
- $('#life').onpointerdown=e=>{e.stopPropagation();if(!e.altKey)api?.startDrag()};
- $('#life').ondblclick=()=>api?.resetPosition();
- $('#threadText').tabIndex=0;
+ $('#threadText').tabIndex=-1;
  $('#threadText').addEventListener('pointerenter',requestQuote);
- passage.addEventListener('pointerenter',requestQuote);
+ passage.addEventListener('pointerenter',e=>{
+  if(!tip.contains(document.elementFromPoint(e.clientX,e.clientY)))requestQuote()
+ });
+ tip.addEventListener('pointerenter',()=>clearTimeout(pendingQuote));
  reading.addEventListener('pointerleave',clearQuote);
  window.SecondLook={setPresence,setBackdrop:readEnvironment,setVisible,setQuotePresence,openConsult:liveConsult,collapse:()=>{s.folded=true;liveClose()},setPlacement:mode=>{document.body.dataset.placement=mode;regionsKey='';report()}};
  liveRender();report();
@@ -2947,23 +3261,18 @@ function connectHost(){
  ws.onmessage=e=>{let msg;try{msg=JSON.parse(e.data)}catch{return}receive(msg)};
  ws.onclose=()=>{
   if(ws!==N.socket)return;
-  clearModelUpdates();liveReset();N.key='';bindTapBook('');N.bound=N.connected=false;paused=false;liveRender();statusText('连接已断开');report()
+  liveReset();N.key='';bindTapBook('');N.bound=N.connected=false;paused=false;liveRender();statusText('连接已断开');report()
  }
 }
 
 let quoteKey='',pendingQuote=0;
-const preferDark=matchMedia('(prefers-color-scheme: dark)'),tone=$('#tone');
-let hostTone='',overrideTone='',ambientRisk=false,sampleTone='',darkSurface=false;
+const preferDark=matchMedia('(prefers-color-scheme: dark)');
+let hostTone='',ambientRisk=false,sampleTone='',darkSurface=false;
 function paintTone(){
  if(!live)return;
- const backdrop=sampleTone||hostTone||(preferDark.matches?'dark':'light');
- const mode=overrideTone||backdrop;
- if(body.hasAttribute('data-contrast')!==(mode!==backdrop)){
-  body.toggleAttribute('data-contrast',mode!==backdrop);report()
- }
+ const mode=sampleTone||hostTone||(preferDark.matches?'dark':'light');
  if(body.dataset.tone!==mode){body.dataset.tone=mode;darkSurface=mode==='dark';wake(900);lastW=0;if(reduced.matches)snap(motion,'dark',darkSurface?1:0)}
- tone.textContent=mode==='dark'?'☾':'☼';
- tone.setAttribute('aria-label',overrideTone?'明暗已手动指定，双击恢复跟随':'切换明暗，双击恢复跟随')
+
 }
 function readEnvironment(p){
  if(!p)return;
@@ -2983,9 +3292,6 @@ function readEnvironment(p){
  }
  if(typeof p.background_risk==='boolean')ambientRisk=p.background_risk
 }
-tone.onclick=()=>{overrideTone=body.dataset.tone==='dark'?'light':'dark';paintTone()};
-tone.ondblclick=()=>{overrideTone='';paintTone()};
-tone.onpointerdown=e=>e.stopPropagation();
 preferDark.addEventListener('change',paintTone);
 function tuneMist(){
  if(!live)return;
@@ -3008,6 +3314,12 @@ function setPresence(p){
  const nr=x=>Math.max(-1,Math.min(1,Number(x)||0));
  if('dir_x' in p)motion.dx=nr(p.dir_x);if('dir_y' in p)motion.dy=nr(p.dir_y);
  if(!('pointer_near' in p))return;
+ const wasFar=toolsFar;
+ toolsFar=p.pointer_near===false;
+ // Native hit testing may release the pointer before WebView sees pointerleave.
+ if(toolsFar)cancelRecall();
+ if(wasFar!==toolsFar&&N.item&&(N.item.archived||sequence.done.has(versionKey(N.item))))paceJudgments();
+ settleTools();
  motion.pxAim=nr(2*p?.pointer_x/Math.max(1,innerWidth)-1);
  motion.pyAim=nr(2*p?.pointer_y/Math.max(1,innerHeight)-1);
  motion.until=p?.pointer_near?Infinity:0;motion.falloff=Math.max(0,1-(Number(p?.pointer_dist)||0)/140)
@@ -3041,7 +3353,8 @@ function requestQuote(auto=false){
  if(!original)return;
  const key=JSON.stringify([N.key,N.item.opinion_id,N.item.revision,original]);
  pendingQuote=setTimeout(()=>{
-  if(!N.connected||has('talking')||!N.item||hostComposing()||N.status.quiet||paused||s.folded||auto===true&&N.status.editor_has_text)return;
+  if(!N.connected||has('talking')||!N.item||hostComposing()||N.status.quiet||paused||s.folded||
+     tip.matches(':hover')||auto===true&&N.status.editor_has_text)return;
   if(key!==JSON.stringify([N.key,N.item.opinion_id,N.item.revision,original]))return;
   if(quoteKey===key)return;
   quoteKey=key;shine();api?.highlightQuote?.(original)
@@ -3256,7 +3569,7 @@ function drawSilk(ms){
 }
 const spring={x:0,y:0,vx:0,vy:0,tx:0,ty:0,twirl:0,spin:0};
 function play(e){
- if(reduced.matches||paused)return;
+ if(reduced.matches||paused||e.target.closest('button'))return;
  const r=silkZone.getBoundingClientRect();
  spring.tx=(e.clientX-r.left)/r.width*2-1;
  spring.ty=(e.clientY-r.top)/r.height*2-1;
@@ -3265,7 +3578,7 @@ function play(e){
 }
 silkZone.addEventListener('pointermove',play);
 silkZone.addEventListener('pointerdown',e=>{
- if(paused||reduced.matches)return;
+ if(e.button!==0||paused||reduced.matches||e.target.closest('button'))return;
  silkZone.setPointerCapture(e.pointerId);play(e);spring.spin=Math.min(3.2,spring.spin+1.9)
 });
 for(const type of ['pointerleave','pointercancel','pointerup'])silkZone.addEventListener(type,()=>{spring.tx=spring.ty=0});
@@ -3363,12 +3676,16 @@ function syncVisible(){
  if(asleep===next)return;
  asleep=next;
  if(next){
+  stopInk();holdReviewNotice();cancelRecall();
   rememberVisible();
   stopMotionClock();cancelAnimationFrame(reportId);reportId=0;
   clearTimeout(idleTimer);cancelDwell();clearQuote();
   if(live){
-   closeModels();if(!tapLog.hidden)openTapLog(false);
-   if(tap){cancelTap();selectLiveItem();liveRender()}
+   if(!tapLog.hidden)openTapLog(false);
+   readingPress=null;
+   if(tap?.ai)pauseLight();
+   else if(tap){cancelTap();selectLiveItem();liveRender()}
+   pauseSequence()
    stopReading();liveMeta()
   }
   else clearGhost();
@@ -3376,8 +3693,11 @@ function syncVisible(){
   snap(motion,'light',0);snap(motion,'dissolve',0);
   ringStart=-Infinity;spring.tx=spring.ty=0
  }else{
-  prior=frameDue=0;lastW=0;touch();report();
-  if(live){liveMeta();paintTap();checkReturn();queueReading()}
+  prior=frameDue=0;lastW=0;touch();showReviewNotice();report();
+  if(live){
+   if(tap?.ai&&lightBlocked(tap.item)){cancelTap();selectLiveItem();liveRender()}
+   liveMeta();paintTap();checkReturn();queueReading()
+  }
  }
 }
 function setVisible(value){
@@ -3426,10 +3746,10 @@ reduced.addEventListener('change',()=>{
  lastW=0;wake()
 });
 function start(){
- $('#speak').setAttribute('aria-label','和另想讨论');
+ $('#turnHome').setAttribute('aria-label','和另想讨论');
  if(!live){draft.placeholder='继续对话…';}
- $('#turnHome').onclick=()=>{if(has('talking'))closeAsk();else if(s.folded){s.folded=false;updateStatus()}else ask()};
- $('#speak').onclick=()=>has('talking')?closeAsk():ask();
+ $('#turnHome').onclick=()=>{if(live&&ime.away)return;if(has('talking'))closeAsk();else ask()};
+
  $('#exit').onclick=closeAsk;$('#answerSend').onclick=respond;
  if(live){paintTone();connectHost()}else{
   hookEditor();loadScene(0);paintSky();new ResizeObserver(checkOrigin).observe($('#thread'))

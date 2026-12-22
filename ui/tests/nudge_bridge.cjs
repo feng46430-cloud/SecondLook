@@ -1,4 +1,4 @@
-// Run with node ui/tests/panel.cjs --nudge-bridge. No live sessions or host.
+// Run with ai-node ui/tests/panel.cjs --nudge-bridge. No live sessions or host.
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const path = require('node:path');
@@ -38,7 +38,7 @@ module.exports = async function checkBridge(page, packet) {
     await page.waitForFunction(()=>!document.querySelector('#headline').getBoundingClientRect().height,null,{timeout:7000});
     assert.equal(await signal.isVisible(),false);
     assert.equal(await headline.isVisible(),false);
-    await page.locator('#tapTrace').click();
+    await page.locator('#tapHistory[role=button]').click();
     assert.equal(await page.locator('#tapRows small').textContent(),sentLabel);
     assert.equal(await page.locator('#tapRows p').textContent(),item.body);
     await page.locator('#tapBack').click();

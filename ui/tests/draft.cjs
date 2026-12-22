@@ -1,4 +1,4 @@
-// node ui/tests/panel.cjs --draft. Simulate the host, never an actual draft or clipboard.
+// ai-node ui/tests/panel.cjs --draft. Simulate the host, never an actual draft or clipboard.
 const assert = require('node:assert/strict');
 
 module.exports = async function checkDraft(page,packet) {
@@ -31,12 +31,12 @@ module.exports = async function checkDraft(page,packet) {
   assert.equal(await page.locator('#notice').textContent(),'补写已过期');
   assert.equal(await result.textContent(),'');
   assert.deepEqual(await sent(),[]);
-  await append.click();
+  await require('./clickPhrase.cjs')(page);
   assert.deepEqual(await sent(),[adopted]);
   // A Tab receipt can arrive while an unrelated opinion append is still pending.
   await receipt();
   assert.ok(await undoCompletion.isDisabled());
-  assert.match(await page.locator('#meta').textContent(),/正在追加/);
+  assert.equal(await tip.getAttribute('aria-busy'),'true');
   await receipt({source:'opinion',opinion_id:'a',receipt_id:'o1'});
   await receipt(); // a replay must not replace the newer undo target
   await state([{...opinion,revision:'v2',draft_phrasing:'我想先看到账记录。'}]);
@@ -72,7 +72,7 @@ module.exports = async function checkDraft(page,packet) {
   await state([opinion,consult],{},'B',threads);
   await page.evaluate(()=>window.SecondLook.openConsult());
   assert.equal(await tip.textContent(),consult.draft_phrasing);
-  await append.click();
+  await require('./clickPhrase.cjs')(page);
   assert.deepEqual((await sent()).at(-1),{...adopted,opinion_id:'ask',expected_text:consult.draft_phrasing});
   await receipt({source:'opinion',session_id:undefined,opinion_id:'ask',receipt_id:'',ok:false,can_undo:false,
     reason:'stale_opinion',message:'请核对最新内容'});

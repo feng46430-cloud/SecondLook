@@ -1,4 +1,4 @@
-// node ui/tests/panel.cjs --audience. Only the isolated browser receives these packets.
+// ai-node ui/tests/panel.cjs --audience. Only the isolated browser receives these packets.
 const assert=require('node:assert/strict');
 module.exports=async function checkAudience(page,packet){
  const ai={track:'observe',origin:'main',audience:'ai',opinion_id:'ping',turn_id:'t2',revision:'a',
@@ -20,7 +20,7 @@ module.exports=async function checkAudience(page,packet){
  const neutral=async()=>{assert.equal(await signal.textContent(),'');assert.doesNotMatch(await el('#reading').innerText(),/已发出|已向主 AI|已收到|正在核查/)};
  const light=async()=>{
   for(const sel of ['#actions','#meta','#other','#lead','#reason','#tip','[data-append]'])assert.ok(!await el(sel).isVisible(),sel);
-  assert.ok(await el('#tapTrace').isVisible());
+  assert.ok(await el('#tapHistory[role=button]').isVisible());
  };
  const coords=()=>page.evaluate(()=>['#flow','#headline'].map(s=>{const r=document.querySelector(s).getBoundingClientRect();return [r.x,r.y,r.width,r.height]}));
  await page.mouse.move(0,0);
@@ -31,7 +31,7 @@ module.exports=async function checkAudience(page,packet){
  await wait(2220);await state([old,ack('sent','wrong')]);await neutral();await wait(1970);await line(ai.summary);
  await waitForLine(old.summary,1600);
  const ms=Date.now()-start;assert.ok(ms>=4350&&ms<5800,'neutral dwell '+ms);
- await el('#tapTrace').click();
+ await el('#tapHistory[role=button]').click();
  assert.equal(await el('#tapRows small').innerText(),'面向主 AI');
  await state([old,ack('sent')]);
  assert.equal(await el('#tapRows small').innerText(),'已向主 AI 发出轻拍');
@@ -41,7 +41,7 @@ module.exports=async function checkAudience(page,packet){
  await state([old,ack('sent')]);await line(old.summary);
  await state([upgrade]);await line(upgrade.summary);
  assert.equal(await el('#tip').innerText(),upgrade.draft_phrasing);
- await el('[data-append]').click();
+ await require('./clickPhrase.cjs')(page);
  assert.deepEqual(await page.evaluate(()=>window.sent),[{type:'adopt',mode:'append',opinion_id:'ping',expected_revision:'u',expected_text:upgrade.draft_phrasing}]);
  console.log('PASS neutral '+ms+'ms, late receipt, no replay, same-ID user upgrade and append');
  // A stream can open directly into history, and the same row must survive finalization.
@@ -69,8 +69,8 @@ module.exports=async function checkAudience(page,packet){
   const list=id==='drawer'?[base,{...ai,opinion_id:'other',turn_id:'t1'}]:[base];
   await state(list,id,{thinking:true});
   if(id==='detail')await el('[aria-controls=reason]').click();
-  if(id==='talk')await el('#speak').click();
-  if(id==='drawer')await el('#tapTrace').click();
+  if(id==='talk')await el('#turnHome').click();
+  if(id==='drawer')await el('#tapHistory[role=button]').click();
   await delta(ai.summary+'\n'+ai.body);
   if(id!=='talk')await line(base.summary);
   await delta('',true);await state([...list,ai],id);
@@ -78,14 +78,14 @@ module.exports=async function checkAudience(page,packet){
   if(id==='drawer'){assert.equal(await el('#tapRows details').count(),2);await el('#tapBack').click()}
   if(id==='detail'){assert.ok(await el('#reason').isVisible());await el('[aria-controls=reason]').click()}
   await state([...list,ack('sent')],id);await line(base.summary);
-  await el('#tapTrace').click();assert.match(await el('#tapRows').innerText(),/核对第二笔退款/);
+  await el('#tapHistory[role=button]').click();assert.match(await el('#tapRows').innerText(),/核对第二笔退款/);
   await el('#tapBack').click()
  }
  await state([{...old,priority:'risk'},ai],'past');await line(ai.summary);
  await packet({type:'receipt',session_id:'past',source:'completion',action:'adopt',ok:true,can_undo:true,receipt_id:'c1',opinion_id:''});
  await light();assert.ok(await el('#draftResult button').isVisible());
  await state([upgrade],'past');await line(upgrade.summary);
- await state([], 'switch');assert.ok(!await el('#tapTrace').isVisible());
+ await state([], 'switch');assert.ok(!await el('#tapHistory[role=button]').isVisible());
  await state([ai],'past');await line('');
  console.log('PASS protected interactions, previous turn, independent undo, isolation');
  await page.mouse.move(0,0);await page.emulateMedia({reducedMotion:'no-preference'});

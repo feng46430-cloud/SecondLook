@@ -5,11 +5,20 @@
   "scripts": {
     "test:ui": "node ui/tests/panel.cjs",
     "test:ui:ime": "node ui/tests/panel.cjs --ime",
+    "test:ui:quiet": "node ui/tests/panel.cjs --quiet",
+    "test:ui:phrase": "node ui/tests/panel.cjs --phrase",
+    "test:ui:rest": "node ui/tests/panel.cjs --rest",
+    "test:ui:handover": "node ui/tests/panel.cjs --handover",
+    "test:ui:glance": "node ui/tests/panel.cjs --glance",
     "test:ui:draft": "node ui/tests/panel.cjs --draft",
     "test:ui:model": "node ui/tests/panel.cjs --model-review",
-    "test:ui:nudge": "node ui/tests/panel.cjs --nudge-bridge",
+    "test:ui:silk": "node ui/tests/panel.cjs --silk",
+    "test:ui:consult": "node ui/tests/panel.cjs --consult",
+    "test:ui:tone": "node ui/tests/panel.cjs --tone",
     "test:ui:audience": "node ui/tests/panel.cjs --audience",
-    "test:ui:consult": "node ui/tests/panel.cjs --consult"
+    "test:ui:reading": "node ui/tests/panel.cjs --reading",
+    "test:ui:nudge": "node ui/tests/panel.cjs --nudge-bridge",
+    "test:ui:nudge-legacy": "node ui/tests/panel.cjs --nudge"
   },
   "devDependencies": {
     "playwright": "^1.50.0"

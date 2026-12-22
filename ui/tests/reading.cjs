@@ -1,4 +1,4 @@
-// node ui/tests/panel.cjs --reading. Only toggle evidence, never drive scrolling.
+// ai-node ui/tests/panel.cjs --reading. Only toggle evidence, never drive scrolling.
 const assert = require('node:assert/strict');
 const sample={track:'observe',origin:'main',opinion_id:'route-test',turn_id:'trip',revision:'a',priority:'risk',
  summary:'两座码头的末班船相差四十分钟，先确认出发地点和最后一班接驳车的时间，再订今晚从岛上回旅馆的返程票。',
@@ -59,12 +59,12 @@ module.exports=async function checkReading(page,packet){
       const box=document.querySelector('#passage');
       const hit=(x,y)=>window.hitBoxes.some(r=>x>=r.x&&x<r.x+r.w&&y>=r.y&&y<r.y+r.h);
       if(hit(30,40)||hit(370,40)||hit(200,679)||!hit(200,90))throw Error('Incorrect native region');
-      const pinned=['#flow','#headline','#life','#tone','#speak','[aria-controls=reason]','[data-append]','[data-secondary]','#other'].map(sel=>{
+      const pinned=['#flow','#headline','#historyMark','#turnHome','#other'].map(sel=>{
         const el=document.querySelector(sel),r=el.getBoundingClientRect();
         return {sel,el,top:r.top};
       });
       const content={'#flow':label,'#headline':sample.summary,'#lead':sample.lead,
-        '#tip':sample.draft_phrasing,'[data-append]':'追加到草稿'};
+        '#tip .phrase':sample.draft_phrasing};
       if(id==='reason')content['#reason']=sample.body.slice(sample.lead.length).trimStart();
       const rows=[];
       for(const [selector,text] of Object.entries(content)){
@@ -150,7 +150,7 @@ module.exports=async function checkReading(page,packet){
   await page.waitForTimeout(3500);
   assert.ok(await box.evaluate(el=>el.scrollHeight<=el.clientHeight+1&&el.scrollTop===0));
   await still();
-  await page.locator('[data-append]').click();
+  await require('./clickPhrase.cjs')(page);
   assert.deepEqual(await page.evaluate(()=>window.sent),[{type:'adopt',mode:'append',opinion_id:short.opinion_id,expected_revision:'c',expected_text:short.draft_phrasing}]);
   console.log('PASS: narrow window, repeated updates, short message stays still');
 };

@@ -1,4 +1,4 @@
-// node ui/tests/panel.cjs --ime. Browser-native composition in an isolated renderer.
+// ai-node ui/tests/panel.cjs --ime. Browser-native composition in an isolated renderer.
 // No desktop keyboard, clipboard, foreground app or user draft is involved.
 const assert=require('node:assert/strict');
 module.exports=async function inputMethod(page,packet){
@@ -42,9 +42,12 @@ module.exports=async function inputMethod(page,packet){
  await checkSilent();
  const stopped=await page.evaluate(()=>window.silkPaints);
  await compose('pinyin');await state(true);
+ const blocked='正在输入拼音/选字，请确认上屏后再审阅草稿';
+ await packet({type:'receipt',action:'review_draft',ok:false,session_id:'A',reason:'ime_composing',message:blocked});
+ await page.waitForTimeout(2750);await checkSilent();
+ assert.equal(await page.locator('#notice').textContent(),'');
  await page.evaluate(()=>{
-  document.querySelector('#reviewDraft').click();
-  document.querySelector('#speak').click();
+  document.querySelector('#turnHome').click();
   window.SecondLook.setPresence({pointer_near:true});
   window.SecondLook.openConsult()
  });
@@ -60,6 +63,12 @@ module.exports=async function inputMethod(page,packet){
  await commit('选');await state(false);
  await page.waitForFunction(()=>window.hitBoxes.length>0);
  await page.waitForFunction(count=>window.silkPaints>count+1,stopped);
+ assert.equal(await page.locator('#notice').textContent(),blocked);
+ assert.ok(await page.locator('#notice').evaluate(n=>{
+  const r=n.getBoundingClientRect();
+  return r.height>0&&r.top>=0&&r.bottom<=innerHeight&&getComputedStyle(n).opacity==='1'&&
+   window.hitBoxes.some(h=>h.x<=r.left&&h.x+h.w>=r.right&&h.y<=r.top&&h.y+h.h>=r.bottom)
+ }));
  const final=await read();assert.equal(final.id,'external');assert.equal(final.value,'先查拼音选再说');
  assert.equal(final.caret,5);assert.equal(final.end,5);
  assert.deepEqual(await page.evaluate(()=>window.focusCalls),[]);
@@ -73,7 +82,8 @@ module.exports=async function inputMethod(page,packet){
  await presence(false);
  await state(false);await state(false,'B');
  await page.waitForFunction(()=>window.hitBoxes.length>0);
- await page.click('#speak');
+ assert.equal(await page.locator('#notice').textContent(),'','do not replay a receipt from session A');
+ await page.click('#turnHome');
  await page.fill('#question','先查再说');await page.locator('#question').evaluate(q=>q.setSelectionRange(2,2));
  const original=await read();
  assert.equal(original.caret,2);

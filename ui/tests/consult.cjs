@@ -1,4 +1,4 @@
-// node ui/tests/panel.cjs --consult. No live sockets, desktop input or clipboard.
+// ai-node ui/tests/panel.cjs --consult. No live sockets, desktop input or clipboard.
 const assert=require('node:assert/strict');
 module.exports=async function checkConsult(page,packet){
  const el=q=>page.locator(q), open=()=>page.evaluate(()=>window.SecondLook.openConsult());
@@ -14,7 +14,7 @@ module.exports=async function checkConsult(page,packet){
   const result=await page.evaluate(()=>{
    const get=q=>document.querySelector(q),rect=q=>get(q).getBoundingClientRect();
    const p=rect('#passage'),r=rect('#reading'),a=rect('#askBox'),u=rect('#draftResult');
-   const visible=['#exit','#answerSend','#angle','#question','#draftResult button','[data-append]'].filter(get);
+   const visible=['#exit','#answerSend','#angle','#question','#draftResult button'].filter(get);
    return {layout:r.bottom<=a.top+1&&a.bottom<=innerHeight+1&&p.height>30&&rect('#exit').bottom<=p.top+1&&
      p.bottom<=r.bottom+1&&(!u.height||u.top>=r.bottom-1&&u.bottom<=a.top+1)&&get('#passage').scrollWidth<=p.width+1,
     misses:visible.filter(q=>{
@@ -25,7 +25,7 @@ module.exports=async function checkConsult(page,packet){
   });
   assert.deepEqual(result,{layout:true,misses:[]});
  }
- await state();await el('#speak').click();
+ await state();await el('#turnHome').click();
  assert.ok(await page.evaluate(()=>{
   const box=document.querySelector('#askBox').getBoundingClientRect();
   return window.hitBoxes.some(r=>r.y===Math.floor(box.top)&&r.y+r.h>=box.bottom)
@@ -69,8 +69,9 @@ module.exports=async function checkConsult(page,packet){
  await fit();
  await page.setViewportSize({width:320,height:334});
  await input.fill('自己的草稿\n仍然保留\n还有一行');await fit();
- await el('#tone').click();await fit();
+ await page.evaluate(()=>window.SecondLook.setBackdrop({bg_luma:.06}));await fit();
  await el('#latestReply').click();
+ assert.ok(await el('#tip [data-append]').evaluate(el=>{const r=el.getBoundingClientRect();return document.elementFromPoint(r.x+30,r.y+r.height/2)===el}));
  assert.ok(await el('#passage').evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop<2));
  await el('#exit').click();await open();
  assert.equal(await input.inputValue(),'自己的草稿\n仍然保留\n还有一行');
@@ -98,6 +99,9 @@ module.exports=async function checkConsult(page,packet){
  assert.equal(await el('#consultStream pre').textContent(),command);
  await chunk(fence.slice(2)+tail);await checkCommand();await chunk('',true);
  const showAnswer=content=>state([user,{role:'assistant',content}],false,'commands');
+ await showAnswer('你本来是为了**省时间测游戏**，现在却被主 AI 推到了一个新位置。');
+ assert.equal(await el('#messages .answer strong').textContent(),'省时间测游戏');
+ assert.doesNotMatch(await el('#messages .answer').textContent(),/\*\*/);
  await showAnswer(fence+command+fence+tail);await checkCommand();
  await showAnswer(fence+'whoami'+fence+'，再看 '+fence+'pwd'+fence+'。\n\n**完成**');
  assert.deepEqual(await el('#messages code').allTextContents(),['whoami','pwd']);
@@ -118,7 +122,7 @@ module.exports=async function checkConsult(page,packet){
  },y);
  await withCard(card);await el('[aria-controls=reason]').click();
  assert.equal(await seek(187),187);
- await el('#speak').click();await withCard(card);
+ await el('#turnHome').click();await withCard(card);
  await input.fill('我还要核对返程。');await el('#exit').click();
  assert.ok(await el('#reason').isVisible());assert.equal(await top(),187);
  await page.waitForTimeout(3400);
