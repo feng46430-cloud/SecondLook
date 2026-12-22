@@ -2765,6 +2765,102 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(seen_calls), 1)
             eng._spawn_observe = orig_spawn
 
+    async def test_idle_session_retires_after_one_hour_without_heartbeat(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            nudge_dir = td_p / 'nudge'
+            fg_log = td_p / 'fg.jsonl'
+            bg_log = td_p / 'bg.jsonl'
+            renew_log = td_p / 'renew.jsonl'
+            busy_log = td_p / 'busy.jsonl'
+            for p, txt in (
+                (fg_log, '前台会话'),
+                (bg_log, '后台闲置会话'),
+                (renew_log, '后台续命会话'),
+                (busy_log, '后台忙碌会话'),
+            ):
+                p.write_text(
+                    json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': f'<USER_REQUEST>{txt}</USER_REQUEST>'}, ensure_ascii=False) + '\n',
+                    encoding='utf-8',
+                )
+
+            emitted: list[dict] = []
+            eng = companion.CompanionEngine(emitted.append, nudge_dir=nudge_dir)
+            base_t = 1000.0
+            fg = companion.SessionSlot(session_id='fg-1', platform='AGY', title='FG', model='m', record_path=str(fg_log), last_activity_at=base_t)
+            bg = companion.SessionSlot(session_id='bg-idle', platform='AGY', title='BG-Idle', model='m', record_path=str(bg_log), last_activity_at=base_t, auto_discovered=True)
+            rn = companion.SessionSlot(session_id='bg-renew', platform='AGY', title='BG-Renew', model='m', record_path=str(renew_log), last_activity_at=base_t)
+            bz = companion.SessionSlot(session_id='bg-busy', platform='AGY', title='BG-Busy', model='m', record_path=str(busy_log), last_activity_at=base_t, active_ops=1)
+            for s in (fg, bg, rn, bz):
+                companion.collector.tail_session('AGY', s.record_path, s.tail)
+                s.last_stat = (Path(s.record_path).stat().st_size, Path(s.record_path).stat().st_mtime_ns)
+                s.handin_done_sig = (s.tail.turn_id, len(s.tail.assistant_finals), s.tail.last_edit_idx)
+                eng.slots[s.session_id] = s
+            eng.session = {'id': 'fg-1', 'platform': 'AGY', 'title': 'FG', 'bound': True}
+            eng._spawn_observe = lambda *a, **kw: None
+
+            # Seed risk opinion, rejected direction, done_key, discussion, seen_risk, cooldown, and nudge file on bg-idle
+            rec = eng.store.apply('bg-idle', 'agy-1', 'observe', companion.ParseResult('opinion', 'r1', 'risk', '后台高危提醒', '详情', nudge=True), oid='r1')
+            eng.store.rejected['bg-idle'] = ['已忽略方向']
+            eng.store.mark_done('bg-idle', 'agy-1', 'pkt-1')
+            eng.discussions['bg-idle'] = {'t1': [{'role': 'user', 'content': 'hi'}]}
+            bg.sent_disc_total = 1
+            bg.seen_disc_total = 1
+            eng._seen_risks.add(('bg-idle', 'r0', 'oldrev'))
+            eng._nudge_cooldown[('bg-idle', 'agy-1', 'r1')] = (base_t, 'soft')
+            nudge_hook.write_nudge('bg-idle', 'agy-1', 'r1', '测试轻拍', '依据', nudge_dir=nudge_dir, revision=rec['revision'], platform='AGY')
+            eng.emit(eng.snapshot_state())
+            self.assertEqual(len(emitted[-1]['status']['background_risks']), 1)
+
+            # 1) At 3000s, bg-renew gets new log activity (heartbeat) -> extends lifetime
+            with renew_log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'read_file', 'args': {'Path': 'x.py'}}]}) + '\n')
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 3000.0):
+                await eng.poll_tick()
+            self.assertEqual(rn.last_activity_at, base_t + 3000.0)
+            # Clear pending obs_dirty on bg-renew so its subsequent idle period can actually retire
+            rn.obs_dirty = False
+            rn.main_dirty = False
+
+            # 2) At 3599s (< 3600s), bg-idle is still alive
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + companion.SESSION_IDLE_RETIRE_S - 1.0):
+                await eng.poll_tick()
+            self.assertIn('bg-idle', eng.slots)
+
+            # 3) At 3601s (>= 3600s), bg-idle retires completely; fg-1, bg-renew, bg-busy stay alive
+            emitted.clear()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + companion.SESSION_IDLE_RETIRE_S + 1.0):
+                await eng.poll_tick()
+            self.assertNotIn('bg-idle', eng.slots)
+            self.assertIn('fg-1', eng.slots)
+            self.assertIn('bg-renew', eng.slots)
+            self.assertIn('bg-busy', eng.slots)
+            self.assertNotIn('bg-idle', eng.store._items)
+            self.assertEqual(eng.store.rejected.get('bg-idle'), ['已忽略方向'])
+            self.assertTrue(any(k[0] == 'bg-idle' for k in eng.store.done_keys))
+            self.assertNotIn('bg-idle', eng.discussions)
+            self.assertFalse(any(k[0] == 'bg-idle' for k in eng._seen_risks))
+            self.assertFalse(any(k[0] == 'bg-idle' for k in eng._nudge_cooldown))
+            self.assertEqual(nudge_hook._peek_queue_count('bg-idle', nudge_dir=nudge_dir, platform='AGY'), (False, 0))
+            self.assertTrue(emitted and emitted[-1]['status']['background_risks'] == [])
+
+            # 4) bg-renew stays alive at 6000s (3000s since heartbeat), retires at 6601s (3601s since heartbeat)
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 6000.0):
+                await eng.poll_tick()
+            self.assertIn('bg-renew', eng.slots)
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 6601.0):
+                await eng.poll_tick()
+            self.assertNotIn('bg-renew', eng.slots)
+            self.assertIn('fg-1', eng.slots)
+            self.assertIn('bg-busy', eng.slots)
+
+            # 5) Switching back to retired session via bind_snapshot rebuilds slot cleanly
+            fake_match = {'id': 'bg-idle', 'title': 'BG-Idle', 'model': 'm', 'cwd': str(td_p), 'profile': None, 'path': str(bg_log)}
+            with mock.patch.object(companion.locator, 'match_live_thread', return_value=fake_match):
+                await eng.bind_snapshot({'platform': 'AGY', 'title': 'BG-Idle', 'text': ''})
+            self.assertIn('bg-idle', eng.slots)
+            self.assertEqual(eng.session['id'], 'bg-idle')
+
 
 if __name__ == '__main__':
     unittest.main()

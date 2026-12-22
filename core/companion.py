@@ -22,6 +22,7 @@ HANDIN_DEBOUNCE_S = MERGE_WINDOW_S
 READONLY_MERGE_WINDOW_S = 8.0
 REALTIME_MIN_INTERVAL_S = 12.0
 NUDGE_COOLDOWN_S = 35.0
+SESSION_IDLE_RETIRE_S = 3600.0
 _MENTION_SEPS = '，,：:、'
 
 _HIGH_RISK_TOOL_NAME_RE = collector._HIGH_RISK_TOOL_NAME_RE
@@ -511,6 +512,10 @@ class OpinionStore:
     def mark_done(self, conv_id: str, turn_id: str, packet: str) -> None:
         self.done_keys.add((conv_id, turn_id, hashlib.sha256(packet.encode('utf-8')).hexdigest()))
 
+    def purge_conversation(self, conv_id: str) -> None:
+        """Drop live opinion cards while preserving lightweight rejected directions and done_keys."""
+        self._items.pop(conv_id, None)
+
 
 @dataclass(frozen=True)
 class RouteSpec:
@@ -573,6 +578,7 @@ class SessionSlot:
     active_ops: int = 0
     consult_threads: dict[str, str] = field(default_factory=dict)
     sent_disc_total: int = 0
+    seen_disc_total: int = 0
     session_gen: int = 0
     last_event: dict | None = None
     mention_active: bool = False
@@ -584,6 +590,7 @@ class SessionSlot:
     dirty_urgent: bool = False
     last_realtime_done_at: float = 0.0
     last_tool_update_seq: int = 0
+    last_activity_at: float = field(default_factory=time.monotonic)
 
 
 class CompanionEngine:
@@ -1027,6 +1034,9 @@ class CompanionEngine:
         expected_text = msg.get('expected_text')
         expected_rev = msg.get('expected_revision')
         cid = self._conv_id()
+        slot = self._slot()
+        if cid and cid in self.slots:
+            slot.last_activity_at = time.monotonic()
         trace_log.log_event(
             'core', 'adopt', 'adopt_received',
             session_id=cid, opinion_id=oid,
@@ -1101,6 +1111,7 @@ class CompanionEngine:
                 'reason': 'empty_draft', 'message': '当前输入框为空，暂无草稿可审阅',
             })
             return
+        slot.last_activity_at = time.monotonic()
         trace_log.log_event(
             'core', 'observe', 'review_draft_triggered',
             session_id=cid, turn_id=slot.tail.turn_id,
@@ -1227,8 +1238,10 @@ class CompanionEngine:
                     session_id=cid, turn_id=tid, opinion_id=oid,
                     data={'revision': rev, 'phase': phase, 'platform': item_plat},
                 )
-        if changed and self._is_fg(cid):
-            self.emit(self.snapshot_state())
+        if changed:
+            slot.last_activity_at = time.monotonic()
+            if self._is_fg(cid):
+                self.emit(self.snapshot_state())
         return changed
 
     def _mark_dirty(self, slot: SessionSlot | None = None) -> None:
@@ -1310,6 +1323,9 @@ class CompanionEngine:
         candidates = list(self.slots.values()) if self.slots else ([fg] if self.session.get('bound') and fg.record_path else [])
         for slot in candidates:
             self._poll_nudge_receipts(slot)
+            cid_cur = slot.session_id or self._conv_id()
+            if (self.session.get('bound') and self._is_fg(cid_cur)) or slot.obs_running or slot.active_ops > 0:
+                slot.last_activity_at = now
             platform = slot.platform or self.session.get('platform', '')
             if not slot.record_path or platform not in ('Codex', 'AGY'):
                 continue
@@ -1361,6 +1377,7 @@ class CompanionEngine:
                     nudge_hook.clear_session_nudges(cid_slot, nudge_dir=self.nudge_dir, platform=platform)
                     trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid_slot, turn_id=slot.tail.turn_id, data={'reason': 'new_turn', 'prev_turn_id': prev_tid, 'platform': platform})
                 if after != before or prev_in_progress != slot.tail.in_progress:
+                    slot.last_activity_at = now
                     new_tools = slot.tail.tool_events[prev_tool_len:]
                     new_fail_idxs = list(slot.tail._dirty_fail_tool_idxs)
                     slot.tail._dirty_fail_tool_idxs.clear()
@@ -1408,7 +1425,11 @@ class CompanionEngine:
                     )
                     slot.main_dirty = True
                     self._mark_dirty(slot)
-            if len(self._flat_discussions(slot.session_id or self._conv_id())) > slot.sent_disc_total:
+            cur_disc_total = len(self._flat_discussions(slot.session_id or self._conv_id()))
+            if cur_disc_total > slot.sent_disc_total:
+                if cur_disc_total > slot.seen_disc_total:
+                    slot.seen_disc_total = cur_disc_total
+                    slot.last_activity_at = now
                 slot.main_dirty = True
                 slot.dirty_high_signal = True
                 slot.dirty_urgent = True
@@ -1456,6 +1477,41 @@ class CompanionEngine:
                     slot.dirty_since = 0.0
                     slot.dirty_urgent = False
                     self._spawn_observe(None, slot=slot, origin='main', urgent=urgent_flag, since_last_realtime_s=since_last)
+        self._retire_idle_sessions(now)
+
+    def _retire_idle_sessions(self, now: float | None = None) -> list[str]:
+        """Evict background session slots idle past SESSION_IDLE_RETIRE_S while keeping shared channels alive."""
+        cur = time.monotonic() if now is None else now
+        retired: list[str] = []
+        for sid, slot in list(self.slots.items()):
+            if self.session.get('bound') and self._is_fg(sid):
+                continue
+            if slot.obs_running or slot.active_ops > 0 or slot.obs_dirty or slot.handin_pending:
+                continue
+            idle_s = cur - slot.last_activity_at
+            if idle_s < SESSION_IDLE_RETIRE_S:
+                continue
+            slot.session_gen += 1
+            self.slots.pop(sid, None)
+            self.store.purge_conversation(sid)
+            self.discussions.pop(sid, None)
+            self._seen_risks = {k for k in self._seen_risks if k[0] != sid}
+            for ck in [k for k in self._nudge_cooldown if k[0] == sid]:
+                self._nudge_cooldown.pop(ck, None)
+            nudge_hook.clear_session_nudges(sid, nudge_dir=self.nudge_dir, platform=slot.platform)
+            trace_log.log_event(
+                'core', 'binding', 'session_retired',
+                session_id=sid, turn_id=slot.tail.turn_id,
+                data={
+                    'platform': slot.platform,
+                    'idle_s': round(idle_s, 1),
+                    'auto_discovered': slot.auto_discovered,
+                },
+            )
+            retired.append(sid)
+        if retired and self._background_risk_sig(self._conv_id()) != self._last_emitted_bg_sig:
+            self.emit(self.snapshot_state())
+        return retired
 
     def discover_background_sessions(self, *, max_age_s: float = 1800.0, limit: int = 8) -> list[str]:
         """Attach recent interactive AGY/Codex sessions into self.slots without claiming foreground or spamming LLM calls."""
@@ -1476,6 +1532,13 @@ class CompanionEngine:
                 auto_discovered=True,
             )
             self._check_file_stat(slot)
+            now_mono = time.monotonic()
+            if slot.record_path:
+                try:
+                    age_s = max(0.0, time.time() - Path(slot.record_path).stat().st_mtime)
+                    slot.last_activity_at = now_mono - age_s
+                except OSError:
+                    slot.last_activity_at = now_mono
             if slot.record_path and slot.platform in ('Codex', 'AGY'):
                 try:
                     collector.tail_session(slot.platform, slot.record_path, slot.tail)
@@ -1567,6 +1630,8 @@ class CompanionEngine:
         if not self.session['bound'] or self.paused:
             return
         slot = self._slot()
+        if self.session.get('id') in self.slots:
+            slot.last_activity_at = time.monotonic()
         if not slot.record_path:
             return
         if mention := self.extract_mention(text):
