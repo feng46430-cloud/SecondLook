@@ -1,0 +1,22 @@
+# Build & caches
+bin/
+obj/
+__pycache__/
+.pytest_cache/
+node_modules/
+*.pdb
+*.tmp
+*.log
+*.user
+*.suo
+
+# Local test & sync artifacts
+.local-webview-test/
+*.conflict-*
+*.mp4
+*.gif
+
+# Secrets & local configs
+.env
+options*.json
+agy_models_cache.json

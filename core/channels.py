@@ -1,0 +1,587 @@
+"""Isolated read-only Codex and AGY persistent companion channels."""
+import asyncio
+import base64
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import time
+import tomllib
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import locator
+
+CODEX_OFF = (
+    'hooks', 'plugins', 'apps', 'memories', 'browser_use', 'code_mode_host',
+    'shell_tool', 'unified_exec', 'shell_snapshot', 'multi_agent', 'multi_agent_v2',
+    'code_mode', 'sleep_tool', 'image_generation', 'browser_use_external',
+    'browser_use_full_cdp_access', 'browser_annotation_api', 'computer_use',
+    'in_app_browser', 'in_app_chat', 'in_app_dictation', 'in_app_local_automation',
+    'in_app_voice', 'in_app_updates', 'code_mode_host_grpc',
+    'code_mode_host_output_truncation', 'code_mode_interrupt', 'goals',
+    'guardian_approval', 'guardian_include_additional_context',
+    'guardian_reuse_parent_compaction', 'skill_search', 'skill_mcp_dependency_install',
+    'tool_suggest', 'view_image', 'remote_plugin', 'plugin_sharing',
+    'deferred_tool_world_state', 'workspace_dependencies', 'write_stdin_approval',
+    'unified_exec_tty', 'compaction_image_budget', 'unified_image_budget',
+    'content_item_kinds', 'daemon_auto_start', 'cli_daybreak', 'incremental_tools',
+    'mentions_v2', 'untrusted_as_tool_output', 'auth_elicitation',
+    'tool_call_mcp_elicitation', 'prediction_preserve_parent_tools',
+    'retain_client_tool_outputs',
+)
+_AGY_DENY = {'permissions': {'deny': ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'mcp(*)']}}
+_AGY_TRANSIENT = ('plan model not specified', 'failed to construct executor')
+
+
+def _image_to_data_url(item: dict, max_bytes: int = 2 * 1024 * 1024) -> tuple[str, str, str] | None:
+    """Encode an image item to (mime, base64_data, data_url) within max_bytes."""
+    kind = item.get('kind')
+    ref = str(item.get('ref') or '').strip()
+    mime = str(item.get('mime') or 'image/png')
+    if not ref:
+        return None
+    if kind == 'data_url' and ref.startswith('data:image/') and ',' in ref:
+        head, b64 = ref.split(',', 1)
+        mime = head[5:].split(';', 1)[0] or mime
+        if len(b64) * 3 // 4 > max_bytes:
+            return None
+        return (mime, b64, ref)
+    if kind == 'local_file':
+        try:
+            p = Path(ref)
+            if not p.is_file() or p.stat().st_size > max_bytes:
+                return None
+            raw = p.read_bytes()
+        except OSError:
+            return None
+        ext = p.suffix.lower().lstrip('.')
+        mime = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'webp': 'image/webp', 'gif': 'image/gif', 'png': 'image/png'}.get(ext, mime)
+        b64 = base64.b64encode(raw).decode('ascii')
+        return (mime, b64, f'data:{mime};base64,{b64}')
+    return None
+
+
+class CodexChannel:
+    """Isolated read-only codex app-server persistent companion channel."""
+
+    def __init__(self, codex_profile: str | None = None) -> None:
+        self.profile = codex_profile
+        self.work_dir = tempfile.TemporaryDirectory(prefix='slv3-codex-')
+        self.proc = self.rtask = None
+        self._nid = 1
+        self._pending: dict[int, asyncio.Future] = {}
+        self._events: dict[str, asyncio.Queue] = {}
+        self._start_lock: asyncio.Lock | None = None
+        self._start_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._initialized = False
+
+    def _get_start_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._start_lock is None or self._start_lock_loop is not loop:
+            self._start_lock = asyncio.Lock()
+            self._start_lock_loop = loop
+        return self._start_lock
+
+    async def start(self) -> None:
+        async with self._get_start_lock():
+            if self.proc and self.proc.returncode is None and self._initialized:
+                return
+            if self.rtask:
+                self.rtask.cancel()
+                self.rtask = None
+            if self.proc and self.proc.returncode is None:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+            self._initialized = False
+            self._fail_pending('channel_restarting')
+            home = locator.codex_home(self.profile)
+            cmd = [locator.codex_cli_path(), 'app-server', '--listen', 'stdio://', '--enable', 'omit_skill_descriptions',
+                   '-c', 'web_search="disabled"', '-c', 'notify=[]', '-c', 'analytics.enabled=false',
+                   '-c', 'features.skip_host_skill_discovery=true', '-c', 'project_doc_max_bytes=0']
+            for feat in CODEX_OFF:
+                cmd += ['--disable', feat]
+            cfg = home / 'config.toml'
+            if cfg.is_file():
+                with cfg.open('rb') as fp:
+                    for name in tomllib.load(fp).get('mcp_servers', {}):
+                        if re.fullmatch(r'[a-zA-Z0-9_-]+', name):
+                            cmd += ['-c', f'mcp_servers.{name}.enabled=false']
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
+                cwd=self.work_dir.name, env={**locator.clean_child_env(home), 'SECONDLOOK_COMPANION': '1'},
+            )
+            self.proc = proc
+            rtask = asyncio.create_task(self._read(proc))
+            self.rtask = rtask
+            try:
+                await self._call('initialize', clientInfo={'name': 'secondlook-v3', 'title': 'SecondLook', 'version': '3.1'}, capabilities={'experimentalApi': True})
+                self._send({'method': 'initialized', 'params': {}})
+                self._initialized = True
+            except BaseException:
+                self._initialized = False
+                rtask.cancel()
+                if self.rtask is rtask:
+                    self.rtask = None
+                if proc.returncode is None:
+                    try:
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), 2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                if self.proc is proc:
+                    self.proc = None
+                    self._fail_pending('channel_init_failed')
+                raise
+
+    @staticmethod
+    def _send_to(target, msg: dict) -> None:
+        if target is None or getattr(target, 'stdin', None) is None:
+            return
+        try:
+            target.stdin.write((json.dumps({'jsonrpc': '2.0', **msg}, ensure_ascii=False) + '\n').encode('utf-8'))
+        except Exception:
+            pass
+
+    def _send(self, msg: dict) -> None:
+        self._send_to(self.proc, msg)
+
+    def _fail_pending(self, reason: str = 'channel_closed') -> None:
+        err = RuntimeError(reason)
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(err)
+        for q in list(self._events.values()):
+            try:
+                q.put_nowait(('__channel_closed__', {'reason': reason}))
+            except Exception:
+                pass
+
+    async def _call(self, method: str, timeout: float = 30.0, **params) -> dict:
+        rid = self._nid; self._nid += 1
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[rid] = fut
+        self._send({'id': rid, 'method': method, 'params': params})
+        return await asyncio.wait_for(fut, timeout)
+
+    async def _read(self, proc=None) -> None:
+        target = proc or self.proc
+        if target is None or target.stdout is None:
+            return
+        try:
+            while line := await target.stdout.readline():
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if 'id' in msg:
+                    if 'method' in msg:
+                        self._send_to(target, {'id': msg['id'], 'error': {'code': -32601, 'message': 'read-only'}})
+                    elif (fut := self._pending.pop(msg['id'], None)) and not fut.done():
+                        fut.set_result(msg['result']) if 'result' in msg else fut.set_exception(RuntimeError(str(msg.get('error'))))
+                elif (tid := (msg.get('params') or {}).get('threadId')) in self._events:
+                    self._events[tid].put_nowait((msg.get('method'), msg.get('params') or {}))
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self.proc is target:
+                self._initialized = False
+                self._fail_pending('channel_closed')
+
+    async def open_thread(self, model: str, contract: str) -> str:
+        await self.start()
+        res = await self._call('thread/start', ephemeral=True, model=model, modelProvider='openai',
+                               approvalPolicy='never', sandbox='read-only', cwd=self.work_dir.name,
+                               environments=[], baseInstructions=contract)
+        if res.get('approvalPolicy') != 'never' or (res.get('sandbox') or {}).get('type') != 'readOnly':
+            raise ValueError('Codex 只读沙箱核验未通过。')
+        return res['thread']['id']
+
+    async def run_turn(self, tid: str, model: str, text: str, on_delta, *, low_effort: bool = False, effort: str | None = None, images: list[dict] | None = None) -> dict:
+        q: asyncio.Queue = asyncio.Queue()
+        self._events[tid] = q
+        text_only_input = [{'type': 'text', 'text': text}]
+        full_input = list(text_only_input)
+        encoded_count = 0
+        for it in (images or [])[-2:]:
+            if enc := _image_to_data_url(it):
+                full_input.append({'type': 'image', 'url': enc[2]})
+                encoded_count += 1
+        kw = dict(threadId=tid, input=full_input)
+        eff = str(effort).strip().lower() if effort else ('low' if (low_effort and locator.supports_low_effort(model)) else '')
+        if eff:
+            kw['effort'] = eff
+        usage, ttft, t0 = {}, None, time.perf_counter()
+        attempt_chunks: list[str] = []
+        sent_images = encoded_count
+        image_fallback = False
+        try:
+            try:
+                await self._call('turn/start', **kw)
+            except RuntimeError:
+                if encoded_count == 0:
+                    raise
+                image_fallback = True
+                sent_images = 0
+                kw['input'] = text_only_input
+                await self._call('turn/start', **kw)
+            while True:
+                method, params = await asyncio.wait_for(q.get(), 90)
+                if method == '__channel_closed__':
+                    raise RuntimeError(str(params.get('reason') or 'channel_closed'))
+                if method == 'item/agentMessage/delta' and (d := params.get('delta')):
+                    if ttft is None:
+                        ttft = time.perf_counter() - t0
+                    attempt_chunks.append(d)
+                    on_delta(d)
+                elif method == 'thread/tokenUsage/updated':
+                    usage = ((params.get('tokenUsage') or {}).get('last') or {})
+                elif method == 'turn/completed':
+                    if (params.get('turn') or {}).get('status') == 'failed':
+                        raise RuntimeError(str((params.get('turn') or {}).get('error')))
+                    break
+        finally:
+            self._events.pop(tid, None)
+        return {
+            'ttft': ttft, 'total': time.perf_counter() - t0, 'usage': usage,
+            'text': ''.join(attempt_chunks),
+            'image_count': sent_images, 'image_fallback': image_fallback, 'transient_retry': False,
+        }
+
+    async def close(self) -> None:
+        async with self._get_start_lock():
+            self._initialized = False
+            rtask, proc = self.rtask, self.proc
+            self.rtask = None
+            self.proc = None
+            if rtask:
+                rtask.cancel()
+                await asyncio.gather(rtask, return_exceptions=True)
+            if proc and proc.returncode is None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), 5)
+                except Exception:
+                    proc.kill()
+            self._fail_pending('channel_closed')
+            shutil.rmtree(self.work_dir.name, ignore_errors=True)
+
+
+class AgyChannel:
+    """Isolated read-only agy acp --stdio persistent companion channel."""
+
+    def __init__(self) -> None:
+        self.work_dir = tempfile.TemporaryDirectory(prefix='slv3-agy-w-')
+        self.gem_dir = tempfile.TemporaryDirectory(prefix='slv3-agy-g-')
+        self.proc = self.rtask = None
+        self._nid = 1
+        self._pending: dict[int, asyncio.Future] = {}
+        self._chunks: dict[str, object] = {}
+        self.permission_requests = 0
+        self.discovered_models: list[dict] | None = None
+        self._start_lock: asyncio.Lock | None = None
+        self._start_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._initialized = False
+
+    def _get_start_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._start_lock is None or self._start_lock_loop is not loop:
+            self._start_lock = asyncio.Lock()
+            self._start_lock_loop = loop
+        return self._start_lock
+
+    async def start(self) -> None:
+        async with self._get_start_lock():
+            if self.proc and self.proc.returncode is None and self._initialized:
+                return
+            if self.rtask:
+                self.rtask.cancel()
+                self.rtask = None
+            if self.proc and self.proc.returncode is None:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+            self._initialized = False
+            self._fail_pending('channel_restarting')
+            groot = Path(self.gem_dir.name)
+            (groot / 'config').mkdir(parents=True, exist_ok=True)
+            (groot / 'antigravity-cli').mkdir(parents=True, exist_ok=True)
+            (groot / 'config' / 'mcp_config.json').write_text('{"mcpServers":{}}', encoding='utf-8')
+            (groot / 'config' / 'config.json').write_text('{"plugins":{}}', encoding='utf-8')
+            (groot / 'antigravity-cli' / 'settings.json').write_text(json.dumps(_AGY_DENY), encoding='utf-8')
+            cmd = [locator.agy_cli_path(), 'acp', '--stdio', '--disable-telemetry',
+                   '--include-default-customizations=false', '--gemini-dir', str(groot), '--app-data-dir', 'antigravity-cli']
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
+                cwd=self.work_dir.name, env={**locator.clean_child_env(), 'SECONDLOOK_COMPANION': '1'},
+            )
+            self.proc = proc
+            rtask = asyncio.create_task(self._read(proc))
+            self.rtask = rtask
+            try:
+                await self._call('initialize', {'protocolVersion': 1, 'clientCapabilities': {}, 'clientInfo': {'name': 'SecondLook-v3', 'version': '3.1'}}, 30)
+                self._initialized = True
+            except BaseException:
+                self._initialized = False
+                rtask.cancel()
+                if self.rtask is rtask:
+                    self.rtask = None
+                if proc.returncode is None:
+                    try:
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), 2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                if self.proc is proc:
+                    self.proc = None
+                    self._fail_pending('channel_init_failed')
+                raise
+
+    @staticmethod
+    def _send_to(target, obj: dict) -> None:
+        if target is None or getattr(target, 'stdin', None) is None:
+            return
+        try:
+            target.stdin.write((json.dumps({'jsonrpc': '2.0', **obj}, ensure_ascii=False) + '\n').encode('utf-8'))
+        except Exception:
+            pass
+
+    def _send(self, obj: dict) -> None:
+        self._send_to(self.proc, obj)
+
+    def _fail_pending(self, reason: str = 'channel_closed') -> None:
+        err = RuntimeError(reason)
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(err)
+
+    async def _call(self, method: str, params: dict, timeout: float = 90.0) -> dict:
+        rid = self._nid; self._nid += 1
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[rid] = fut
+        self._send({'id': rid, 'method': method, 'params': params})
+        res = await asyncio.wait_for(fut, timeout)
+        if 'error' in res:
+            raise RuntimeError(str(res['error']))
+        return res
+
+    async def _read(self, proc=None) -> None:
+        target = proc or self.proc
+        if target is None or target.stdout is None:
+            return
+        try:
+            while line := await target.stdout.readline():
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if 'id' in ev and 'method' in ev:
+                    self.permission_requests += 1
+                    self._send_to(target, {'id': ev['id'], 'result': {'outcome': {'outcome': 'cancelled'}}})
+                elif 'id' in ev and (fut := self._pending.pop(ev['id'], None)) and not fut.done():
+                    fut.set_result(ev)
+                elif ev.get('method') == 'session/update':
+                    p = ev.get('params') or {}; upd = p.get('update') or {}
+                    if upd.get('sessionUpdate') == 'agent_message_chunk' and (cb := self._chunks.get(p.get('sessionId'))):
+                        if c := (upd.get('content') or {}).get('text', ''):
+                            cb(c)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self.proc is target:
+                self._initialized = False
+                self._fail_pending('channel_closed')
+
+    @staticmethod
+    def _parse_catalog(res: dict) -> list[dict] | None:
+        if not isinstance(res, dict):
+            return None
+        cfg_opts = res.get('configOptions') if isinstance(res.get('configOptions'), list) else []
+        model_opts: list[dict] = []
+        thought_effs: list[str] = []
+        for opt in cfg_opts:
+            if not isinstance(opt, dict):
+                continue
+            oid = opt.get('id')
+            if oid == 'model' and isinstance(opt.get('options'), list):
+                model_opts = [x for x in opt['options'] if isinstance(x, dict) and x.get('value')]
+            elif oid == 'thought_level' and isinstance(opt.get('options'), list):
+                thought_effs = [str(x['value']).strip().lower() for x in opt['options'] if isinstance(x, dict) and x.get('value')]
+        avail = ((res.get('models') or {}).get('availableModels') if isinstance(res.get('models'), dict) else None) or []
+        eff_by_family: dict[str, list[str]] = {}
+        for m in avail:
+            if not isinstance(m, dict) or not m.get('modelId'):
+                continue
+            mid = str(m['modelId']).strip()
+            split = locator.split_agy_model(mid, force_low=False)
+            if split:
+                fam, eff, _ = split
+                lst = eff_by_family.setdefault(fam, [])
+                if eff in locator.VALID_EFFORTS and eff not in lst:
+                    lst.append(eff)
+            else:
+                eff_by_family.setdefault(mid, [])
+        if not model_opts and not eff_by_family:
+            return None
+        out: list[dict] = []
+        seen: set[str] = set()
+        if model_opts:
+            for opt in model_opts:
+                fam = str(opt['value']).strip()
+                if not fam or fam in seen:
+                    continue
+                seen.add(fam)
+                name = str(opt.get('name') or fam).strip() or fam
+                effs = eff_by_family.get(fam)
+                if effs is None:
+                    effs = [e for e in thought_effs if e in locator.VALID_EFFORTS]
+                effs = sorted(effs, key=lambda e: locator.VALID_EFFORTS.index(e))
+                out.append({'id': fam, 'name': name, 'efforts': effs})
+        else:
+            for fam, effs in eff_by_family.items():
+                effs_sorted = sorted(effs, key=lambda e: locator.VALID_EFFORTS.index(e))
+                out.append({'id': fam, 'name': fam, 'efforts': effs_sorted})
+        return out or None
+
+    async def discover_models(self) -> list[dict] | None:
+        """Dynamically query available AGY models/efforts via session/new and persist local cache."""
+        try:
+            await self.start()
+            ev = await self._call('session/new', {'cwd': self.work_dir.name, 'mcpServers': []}, 30)
+            res = ev.get('result') or {}
+            cat = self._parse_catalog(res)
+            if cat:
+                self.discovered_models = cat
+                locator.save_agy_models_cache(cat)
+            return cat
+        except Exception:
+            return None
+
+    async def open_session(self, model: str, *, force_low: bool = False, effort: str | None = None) -> str:
+        await self.start()
+        ev = await self._call('session/new', {'cwd': self.work_dir.name, 'mcpServers': []}, 30)
+        res = ev.get('result') or {}
+        if cat := self._parse_catalog(res):
+            self.discovered_models = cat
+            locator.save_agy_models_cache(cat)
+        sid = res.get('sessionId')
+        split = locator.split_agy_model(model, force_low=force_low)
+        eff_req = str(effort).strip().lower() if effort else ''
+        if split:
+            family, orig_eff, _ = split
+            use_eff = eff_req if eff_req in locator.VALID_EFFORTS else orig_eff
+            for cid, val in (('mode', 'plan'), ('model', family), ('thought_level', use_eff)):
+                await self._call('session/set_config_option', {'sessionId': sid, 'configId': cid, 'value': val}, 15)
+        elif eff_req in locator.VALID_EFFORTS:
+            family = locator.canonical_model('AGY', model) or model
+            for cid, val in (('mode', 'plan'), ('model', family), ('thought_level', eff_req)):
+                await self._call('session/set_config_option', {'sessionId': sid, 'configId': cid, 'value': val}, 15)
+        else:
+            await self._call('session/set_mode', {'sessionId': sid, 'modeId': 'plan'}, 15)
+            await self._call('session/set_model', {'sessionId': sid, 'modelId': locator.canonical_model('AGY', model) or model}, 15)
+        return sid
+
+    async def run_turn(self, sid: str, model: str, text: str, on_delta, *, force_low: bool = False, effort: str | None = None, images: list[dict] | None = None, on_reset=None) -> dict:
+        ttft, t0 = None, time.perf_counter()
+        attempt_chunks: list[str] = []
+        cur_sid = sid
+        tracked_sids = {sid}
+
+        def _make_cb(chunks_buf: list[str]):
+            def _cb(chunk: str) -> None:
+                nonlocal ttft
+                if ttft is None:
+                    ttft = time.perf_counter() - t0
+                chunks_buf.append(chunk)
+                if on_delta is not None:
+                    on_delta(chunk)
+            return _cb
+
+        text_only_prompt = [{'type': 'text', 'text': text}]
+        full_prompt = list(text_only_prompt)
+        encoded_count = 0
+        for it in (images or [])[-2:]:
+            if enc := _image_to_data_url(it):
+                full_prompt.append({'type': 'image', 'data': enc[1], 'mimeType': enc[0]})
+                encoded_count += 1
+        self._chunks[cur_sid] = _make_cb(attempt_chunks)
+        sent_images = encoded_count
+        image_fallback = False
+        transient_retry = False
+        try:
+            try:
+                res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, 90)
+            except RuntimeError as e:
+                if any(k in str(e).lower() for k in _AGY_TRANSIENT):
+                    self._chunks.pop(cur_sid, None)
+                    attempt_chunks = []
+                    if on_reset is not None:
+                        on_reset()
+                    transient_retry = True
+                    cur_sid = await self.open_session(model, force_low=force_low, effort=effort)
+                    tracked_sids.add(cur_sid)
+                    self._chunks[cur_sid] = _make_cb(attempt_chunks)
+                    res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, 90)
+                elif encoded_count > 0:
+                    self._chunks.pop(cur_sid, None)
+                    attempt_chunks = []
+                    if on_reset is not None:
+                        on_reset()
+                    image_fallback = True
+                    sent_images = 0
+                    self._chunks[cur_sid] = _make_cb(attempt_chunks)
+                    res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': text_only_prompt}, 90)
+                else:
+                    raise
+        finally:
+            for s in tracked_sids:
+                self._chunks.pop(s, None)
+        return {
+            'sid': cur_sid, 'ttft': ttft, 'total': time.perf_counter() - t0,
+            'usage': (res.get('result') or {}).get('usage') or {},
+            'text': ''.join(attempt_chunks),
+            'image_count': sent_images, 'image_fallback': image_fallback, 'transient_retry': transient_retry,
+        }
+
+    async def close(self) -> None:
+        async with self._get_start_lock():
+            self._initialized = False
+            rtask, proc = self.rtask, self.proc
+            self.rtask = None
+            self.proc = None
+            if rtask:
+                rtask.cancel()
+                await asyncio.gather(rtask, return_exceptions=True)
+            if proc and proc.returncode is None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), 5)
+                except Exception:
+                    proc.kill()
+            self._fail_pending('channel_closed')
+            shutil.rmtree(self.work_dir.name, ignore_errors=True)
+            shutil.rmtree(self.gem_dir.name, ignore_errors=True)

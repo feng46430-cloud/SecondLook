@@ -1,0 +1,2145 @@
+"""Dual-track persistent read-only companion engine, zero-flicker parser, and stdio NDJSON bridge."""
+import asyncio
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import time
+import uuid
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from channels import AgyChannel, CODEX_OFF, CodexChannel
+import collector, locator, nudge_hook, trace_log
+
+MAX_DELTA_TURNS = 16
+MAX_THREAD_BYTES = 180 * 1024
+MERGE_WINDOW_S = 1.5
+READONLY_MERGE_WINDOW_S = 8.0
+NUDGE_COOLDOWN_S = 35.0
+_MENTION_SEPS = '，,：:、'
+
+
+def _parse_mention_prefix(text: str) -> str | None:
+    """Parse strict leading mention prefix: optional single @/＠ + '另想' + explicit separator + non-empty body."""
+    s = (text or '').lstrip()
+    if not s:
+        return None
+    if s[0] in ('@', '＠'):
+        s = s[1:]
+    if not s.startswith('另想'):
+        return None
+    rest = s[2:]
+    if not rest:
+        return None
+    if not (rest[0].isspace() or rest[0] in _MENTION_SEPS):
+        return None
+    i = 1
+    while i < len(rest) and (rest[i].isspace() or rest[i] in _MENTION_SEPS):
+        i += 1
+    body = rest[i:].strip()
+    return body or None
+_SHORT_CMD_RE = re.compile(
+    r'^(?:继续|好的|好|行|可以|确认|没问题|谢谢|收到|跑下测试|运行测试|再试试|重试|改吧|可以的|ok|yes|go|run|next|continue)[。！!.,，\s]*$',
+    re.I,
+)
+_REJECT_OR_DEFER_RE = re.compile(
+    r'^(?:先看|先看看|先看一下|先不用|暂不|不用改|别改|先不管|算了|没事|稍等)',
+    re.I,
+)
+_WRAP_STRIP = ' \t\r\n*_`~。.'
+
+
+def _clean_plain_line(text: str) -> str:
+    s = re.sub(r'^[#>*\-+\s]+', '', (text or '')).strip()
+    s = s.replace('`', '').replace('**', '').replace('__', '')
+    return re.sub(r'\s{2,}', ' ', s).strip()
+
+
+def _split_lead_and_body(body: str) -> tuple[str, str]:
+    """Split body into concise overview lead (up to 3 lines) and expandable detail, preserving all text with zero duplication."""
+    raw = (body or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+    if not raw:
+        return '', ''
+    blocks = [b.strip() for b in re.split(r'\n\s*\n', raw) if b.strip()]
+    overflow_lines: list[str] = []
+    valid_lines: list[str] = []
+    tail_blocks: list[str] = []
+    for idx, blk in enumerate(blocks):
+        blk_valid: list[str] = []
+        blk_heads: list[str] = []
+        for ln in blk.splitlines():
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            if stripped.startswith('#'):
+                blk_heads.append(stripped)
+                continue
+            cleaned = _clean_plain_line(stripped)
+            if cleaned:
+                blk_valid.append(cleaned)
+        # Skip pure heading block or single short unpunctuated sub-label when later blocks remain, keeping them in detail.
+        is_short_label = (
+            idx + 1 < len(blocks)
+            and len(blk_valid) == 1
+            and not re.search(r'[。！？!?]', blk_valid[0])
+            and len(blk_valid[0]) < 24
+        )
+        if not blk_valid or is_short_label:
+            overflow_lines.extend(blk_heads)
+            overflow_lines.extend(blk_valid)
+            continue
+        overflow_lines.extend(blk_heads)
+        valid_lines = blk_valid
+        tail_blocks = blocks[idx + 1:]
+        break
+    if not valid_lines:
+        return '', raw
+    lead_lines: list[str] = []
+    if len(tail_blocks) == 0 and len(valid_lines) == 1:
+        line = valid_lines[0]
+        if re.search(r'[。！？!?]', line):
+            first, rest = re.split(r'(?<=[。！？!?])', line, maxsplit=1)
+            lead_lines.append(first.strip())
+            if rest.strip():
+                overflow_lines.append(rest.strip())
+        else:
+            lead_lines.append(line)
+    else:
+        for cleaned in valid_lines:
+            if len(lead_lines) == 0 and len(cleaned) > 60 and re.search(r'[。！？!?]', cleaned):
+                first, rest = re.split(r'(?<=[。！？!?])', cleaned, maxsplit=1)
+                lead_lines.append(first.strip())
+                if rest.strip():
+                    overflow_lines.append(rest.strip())
+                continue
+            if len(lead_lines) < 3:
+                lead_lines.append(cleaned)
+            else:
+                overflow_lines.append(cleaned)
+    lead = '\n'.join(lead_lines)
+    detail_parts = []
+    if overflow_lines:
+        detail_parts.append('\n'.join(overflow_lines))
+    detail_parts.extend(tail_blocks)
+    detail = '\n\n'.join(p for p in detail_parts if p).strip()
+    norm_body = f'{lead}\n\n{detail}' if detail else lead
+    return lead, norm_body
+
+
+def _extract_lead(body: str) -> str:
+    """Extract concise overview lead (1 sentence fallback or up to 3 short bullets), skipping headings."""
+    return _split_lead_and_body(body)[0]
+
+
+def _is_ghost_eligible(text: str, ime_composing: bool, suggested_append: str = '') -> bool:
+    """Return True only when user has typed a substantive half-sentence outside IME composition."""
+    if ime_composing:
+        return False
+    clean = (text or '').strip()
+    if len(clean) < 4 or clean.startswith(('/', '@', '＠', '#', '`', '另想')):
+        return False
+    if _SHORT_CMD_RE.match(clean) or _REJECT_OR_DEFER_RE.match(clean):
+        return False
+    if suggested_append:
+        sug_clean = suggested_append.replace('\r\n', '\n').strip()
+        if not sug_clean or sug_clean in clean.replace('\r\n', '\n'):
+            return False
+    return True
+
+OBSERVE_CONTRACT = (
+    '你是独立于主 AI 的第二思考者。对照目标、真实执行证据与现场改动独立判断；以完整命题、假设条件与后文更正为准，如实区分尚未展示与事实缺失，保留关键否定词、数字与限定条件。\n'
+    '已出现在 rejected_directions 中的方向保持安静。\n'
+    '输出分层：\n'
+    '0. 首行：FOCUS: <一句短人话，点明当前在核查什么>\n'
+    '1. 若全无隐患与实质增量，第二行仅输出：SILENT；若主 AI 已自行更正某条旧提醒，仅输出：RETRACT <opinion_id>\n'
+    '2. 否则按三层输出：\n'
+    '   - 结论行：一句干净核心结论（约 12~26 字人话，不堆代码符号）。即时操作风险加 RISK:，反例/替代路径加 DIVERGE:，执行中需轻拍核查加 NUDGE:，同议题或根因优先用 UPDATE <opinion_id>: 更新旧卡而非叠新卡。\n'
+    '   - 空一行后给要点（默认可见）：1~3 行极短动作或判断，每行一句，只写先做什么和核心影响，不放文件路径、哈希、时间戳、进程号或日志原话。\n'
+    '   - 再空一行后给详情（展开区）：集中写一手依据（路径、行号、哈希、退出码、原话）与因果分析。\n'
+    '3. 文末可选：---QUOTE--- 后原样摘录 1 句待核对短句（约 12~40 字，不改写不省略）；---PHRASING--- 仅在面向用户需转达或补入草稿时输出（以用户第一人称给一句简洁可直发的自然措辞，直击重点、不复述长背景；本次去向标为执行中轻拍时不输出）。'
+)
+CONSULT_CONTRACT = (
+    '你是独立于主 AI 的第二思考者，正在与用户直接对话。所有内容原样直读，'
+    '围绕用户当前提问与指定视角（angle）直接给出坦诚、有依据、可操作的独立判断；涉及事实与结论时区分一手证据与推测。'
+    '若建议适合用户转达或补充给主 AI，可在文末单独输出一行 ---PHRASING--- 后，以用户第一人称视角附一段可直接换行补充给主 AI 的自然措辞（不加固定前缀标签）。'
+)
+POLL_INTERVAL_S = 0.4
+MENTION_DEBOUNCE_S = 1.2
+_PHRASING_MARKER = '\n---PHRASING---'
+_APPEND_MARKER = '\n---APPEND---'
+
+
+def _safe_marker_hold(buf: str, markers: tuple[str, ...]) -> int:
+    """Return length of the longest trailing non-empty prefix that could start any marker."""
+    if not buf:
+        return 0
+    best = 0
+    buf_len = len(buf)
+    for mk in markers:
+        max_k = min(buf_len, len(mk) - 1)
+        for k in range(max_k, best, -1):
+            if buf.endswith(mk[:k]):
+                best = k
+                break
+    return best
+
+
+@dataclass
+class ParseResult:
+    action: str = 'opinion'  # 'silent' | 'retract' | 'opinion'
+    target_id: str | None = None
+    priority: str = 'normal'
+    summary: str = ''
+    body: str = ''
+    quotes: list[str] = field(default_factory=list)
+    suggested_append: str = ''
+    nudge: bool = False
+    stance: str = 'aligned'  # 'aligned' | 'diverge'
+    focus: str = ''
+    draft_phrasing: str = ''
+
+
+class StreamParser:
+    """Zero-flicker parser buffering only potential control/marker prefixes for instant short-text emission."""
+    _MARKERS = ('\n---QUOTE---', '\n---PHRASING---', '\n---APPEND---')
+    _HEAD_PREFIXES = ('SILENT', 'RETRACT', 'RISK:', 'NUDGE:', 'UPDATE ', 'DIVERGE:')
+    _FOCUS_LINE_RE = re.compile(r'^FOCUS\s*[:：]\s*(.+)$', re.I)
+    _FOCUS_START_RE = re.compile(r'^FOCUS\s*[:：]', re.I)
+
+    def __init__(self) -> None:
+        self._raw = ''
+        self._focus_done = False
+        self._focus = ''
+        self._head_done = False
+        self._action = 'opinion'
+        self._target_id: str | None = None
+        self._priority = 'normal'
+        self._stance = 'aligned'
+        self._nudge = False
+        self._section = 'body'
+        self._pending_body = ''
+        self._emitted = ''
+
+    @property
+    def focus(self) -> str:
+        return self._focus
+
+    @property
+    def target_id(self) -> str | None:
+        return self._target_id
+
+    @property
+    def priority(self) -> str:
+        return self._priority
+
+    @property
+    def stance(self) -> str:
+        return self._stance
+
+    def _resolve_head(self, first: str) -> str:
+        clean = first.strip(_WRAP_STRIP)
+        if clean == 'SILENT':
+            self._action = 'silent'; return ''
+        if m := re.fullmatch(r'RETRACT\s+([A-Za-z0-9_-]+)', clean):
+            self._action = 'retract'; self._target_id = m.group(1); return ''
+        line = first.strip()
+        while True:
+            if m := re.match(r'^UPDATE\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$', line):
+                self._target_id = m.group(1); line = m.group(2).strip(); continue
+            if line.startswith('RISK:'):
+                self._priority = 'risk'; self._nudge = True; line = line[5:].strip(); continue
+            if line.startswith('DIVERGE:'):
+                self._stance = 'diverge'; line = line[8:].strip(); continue
+            if line.startswith('NUDGE:'):
+                self._nudge = True; line = line[6:].strip(); continue
+            break
+        return line
+
+    def _consume_focus(self, final: bool) -> bool:
+        """Consume optional leading FOCUS: line. Returns True if caller should keep waiting."""
+        if self._focus_done:
+            return False
+        if '\n' in self._raw:
+            first, rest = self._raw.split('\n', 1)
+            if m := self._FOCUS_LINE_RE.match(first.strip(_WRAP_STRIP)):
+                self._focus = m.group(1).strip()
+                self._raw = rest.lstrip('\r\n')
+            self._focus_done = True
+            return False
+        stripped = self._raw.lstrip(_WRAP_STRIP)
+        if final:
+            if m := self._FOCUS_LINE_RE.match(stripped):
+                self._focus = m.group(1).strip()
+                self._raw = ''
+            self._focus_done = True
+            return False
+        if stripped and not 'FOCUS:'.startswith(stripped.upper()) and not self._FOCUS_START_RE.match(stripped):
+            self._focus_done = True
+            return False
+        return True
+
+    def feed(self, delta: str) -> str:
+        self._raw += delta
+        if self._consume_focus(final=False):
+            return ''
+        if not self._head_done:
+            stripped = self._raw.lstrip(_WRAP_STRIP)
+            if not stripped:
+                return ''
+            if '\n' in self._raw:
+                head, rest = self._raw.split('\n', 1)
+                resolved = self._resolve_head(head)
+                self._head_done = True
+                if self._action != 'opinion':
+                    return ''
+                self._pending_body = resolved + '\n' + rest
+            elif not any(p.startswith(stripped) or stripped.startswith(p) for p in self._HEAD_PREFIXES):
+                self._head_done = True
+                self._pending_body = self._raw
+            else:
+                return ''
+        else:
+            if self._action != 'opinion':
+                return ''
+            self._pending_body += delta
+        return self._flush(final=False)
+
+    def _flush(self, final: bool) -> str:
+        if self._section != 'body':
+            return ''
+        cut = min((i for mk in self._MARKERS if (i := self._pending_body.find(mk)) >= 0), default=-1)
+        if cut >= 0:
+            emit, self._pending_body, self._section = self._pending_body[:cut], self._pending_body[cut:], 'meta'
+        elif final:
+            emit, self._pending_body = self._pending_body, ''
+        else:
+            hold = _safe_marker_hold(self._pending_body, self._MARKERS)
+            if hold == 0:
+                emit, self._pending_body = self._pending_body, ''
+            elif len(self._pending_body) > hold:
+                emit, self._pending_body = self._pending_body[:-hold], self._pending_body[-hold:]
+            else:
+                return ''
+        self._emitted += emit
+        return emit
+
+    def finish(self) -> tuple[str, ParseResult]:
+        self._consume_focus(final=True)
+        if not self._head_done:
+            resolved = self._resolve_head(self._raw)
+            self._head_done = True
+            self._pending_body = resolved if self._action == 'opinion' else ''
+        tail = self._flush(final=True)
+        if self._action != 'opinion':
+            return tail, ParseResult(action=self._action, target_id=self._target_id, focus=self._focus)
+        full = self._emitted + self._pending_body
+        parts = re.split(r'\n---(QUOTE|PHRASING|APPEND)---\s*\n?', full)
+        main = parts[0].strip()
+        quotes, phrasing, append = [], '', ''
+        for i in range(1, len(parts) - 1, 2):
+            if parts[i] == 'QUOTE':
+                quotes.extend(ln.strip() for ln in parts[i + 1].splitlines() if ln.strip())
+            elif parts[i] == 'PHRASING':
+                phrasing = parts[i + 1].strip()
+            elif parts[i] == 'APPEND':
+                append = parts[i + 1].strip()
+        eff_phrasing = phrasing or append
+        lines = main.split('\n', 1)
+        summary = lines[0].strip()
+        body = lines[1].strip() if len(lines) > 1 else ''
+        return tail, ParseResult('opinion', self._target_id, self._priority, summary, body, quotes, eff_phrasing, self._nudge, self._stance, self._focus, eff_phrasing)
+
+
+class OpinionStore:
+    """Per-conversation store supporting in-place UPDATE, RETRACT, RISK sorting, and rejected_directions."""
+    _NUDGE_PHASE_ORDER = {'sent': 1, 'received': 2, 'checking': 3}
+
+    def __init__(self) -> None:
+        self._items: dict[str, dict[str, dict]] = {}
+        self.rejected: dict[str, list[str]] = {}
+        self.done_keys: set[tuple[str, str, str]] = set()
+
+    def apply(self, conv_id: str, turn_id: str, track: str, res: ParseResult, oid: str | None = None, origin: str | None = None, audience: str = 'user') -> dict | None:
+        bucket = self._items.setdefault(conv_id, {})
+        if res.action == 'silent':
+            return None
+        if res.action == 'retract' and res.target_id:
+            bucket.pop(res.target_id, None)
+            return None
+        key = res.target_id or oid or uuid.uuid4().hex[:10]
+        eff_origin = origin or ('consult' if track == 'consult' else 'main')
+        eff_audience = 'ai' if audience == 'ai' else 'user'
+        clean_summary = _clean_plain_line(res.summary)
+        lead, norm_body = _split_lead_and_body(res.body)
+        # Hard backend switch: AI-directed mid-execution nudges never carry adoptable phrasing.
+        eff_phrasing = '' if eff_audience == 'ai' else (res.draft_phrasing or res.suggested_append or '').strip()
+        existing = bucket.get(key)
+        if existing is not None and existing.get('origin') != eff_origin:
+            # Never allow one origin (e.g. draft review) to overwrite another origin's slot (e.g. main observation).
+            key = uuid.uuid4().hex[:10]
+            existing = None
+        if (
+            existing is not None
+            and existing.get('track') == track
+            and existing.get('origin') == eff_origin
+            and existing.get('audience', 'user') == eff_audience
+            and existing.get('turn_id') == turn_id
+            and existing.get('priority') == res.priority
+            and existing.get('stance') == res.stance
+            and existing.get('summary') == clean_summary
+            and existing.get('body') == norm_body
+            and existing.get('quotes') == res.quotes
+            and (existing.get('draft_phrasing') or existing.get('suggested_append') or '') == eff_phrasing
+        ):
+            # Same turn, ID, origin, audience, and content: keep revision and any existing nudge_status intact.
+            return existing
+        rec = {
+            'opinion_id': key, 'track': track, 'origin': eff_origin, 'audience': eff_audience,
+            'turn_id': turn_id, 'priority': res.priority,
+            'stance': res.stance, 'revision': uuid.uuid4().hex[:8],
+            'summary': clean_summary, 'lead': lead, 'body': norm_body,
+            'quotes': res.quotes, 'anchor_rect': None,
+            'draft_phrasing': eff_phrasing,
+            'suggested_append': eff_phrasing, 'can_adopt': bool(eff_phrasing),
+            'updated_at': time.time(),
+        }
+        bucket[key] = rec
+        return rec
+
+    def apply_nudge_status(
+        self,
+        conv_id: str,
+        opinion_id: str,
+        revision: str,
+        phase: str,
+        *,
+        turn_id: str = '',
+    ) -> bool:
+        if not conv_id or not opinion_id or not revision or phase not in self._NUDGE_PHASE_ORDER:
+            return False
+        rec = self._items.get(conv_id, {}).get(opinion_id)
+        if not rec:
+            return False
+        if rec.get('track') != 'observe' or rec.get('origin') != 'main':
+            return False
+        if turn_id and rec.get('turn_id') and rec.get('turn_id') != turn_id:
+            return False
+        if rec.get('revision') != revision:
+            return False
+        cur = rec.get('nudge_status')
+        if (isinstance(cur, dict)
+                and cur.get('revision') == revision
+                and self._NUDGE_PHASE_ORDER.get(str(cur.get('phase') or ''), 0) >= self._NUDGE_PHASE_ORDER[phase]):
+            return False
+        rec['nudge_status'] = {'revision': revision, 'phase': phase}
+        return True
+
+    def retract(self, conv_id: str, opinion_id: str | None) -> bool:
+        if not opinion_id:
+            return False
+        return self._items.get(conv_id, {}).pop(opinion_id, None) is not None
+
+    def demote_stale_risks(self, conv_id: str, current_turn_id: str) -> bool:
+        """Demote prior-turn observe RISK items to normal without breaking matching sent receipts."""
+        if not current_turn_id:
+            return False
+        changed = False
+        for rec in self._items.get(conv_id, {}).values():
+            if rec.get('track') != 'consult' and rec.get('turn_id') != current_turn_id and rec.get('priority') == 'risk':
+                rec['priority'] = 'normal'
+                # Preserve revision on demotion-only change so retired sent items stay matched and do not replay.
+                changed = True
+        return changed
+
+    def prune_stale_observe(self, conv_id: str, current_turn_id: str) -> list[str]:
+        """Remove prior-turn observe opinions after a successful new turn, keeping consult items intact."""
+        if not current_turn_id:
+            return []
+        bucket = self._items.get(conv_id, {})
+        stale_ids = [
+            oid for oid, rec in bucket.items()
+            if rec.get('track') != 'consult' and rec.get('turn_id') != current_turn_id
+        ]
+        for oid in stale_ids:
+            bucket.pop(oid, None)
+        return stale_ids
+
+    def dismiss(self, conv_id: str, opinion_id: str) -> bool:
+        if rec := self._items.get(conv_id, {}).pop(opinion_id, None):
+            lst = self.rejected.setdefault(conv_id, [])
+            if rec['summary'] and rec['summary'] not in lst:
+                lst.append(rec['summary'])
+                del lst[:-10]
+            return True
+        return False
+
+    def list_sorted(self, conv_id: str) -> list[dict]:
+        vals = list(self._items.get(conv_id, {}).values())
+        return sorted(vals, key=lambda x: (0 if x['priority'] == 'risk' else 1, -x['updated_at']))
+
+    def has_done(self, conv_id: str, turn_id: str, packet: str) -> bool:
+        return (conv_id, turn_id, hashlib.sha256(packet.encode('utf-8')).hexdigest()) in self.done_keys
+
+    def mark_done(self, conv_id: str, turn_id: str, packet: str) -> None:
+        self.done_keys.add((conv_id, turn_id, hashlib.sha256(packet.encode('utf-8')).hexdigest()))
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    mode: str        # 'realtime' | 'handin' | 'draft' | 'consult'
+    origin: str      # 'main' | 'draft' | 'consult'
+    audience: str    # 'ai' | 'user'
+    allow_nudge: bool
+    allow_phrasing: bool
+    bypass_dedup: bool
+    force_emit: bool
+
+
+ROUTE_TABLE: dict[str, RouteSpec] = {
+    'realtime': RouteSpec('realtime', 'main', 'ai', True, False, False, False),
+    'handin': RouteSpec('handin', 'main', 'user', False, True, True, True),
+    'draft': RouteSpec('draft', 'draft', 'user', False, True, False, False),
+    'consult': RouteSpec('consult', 'consult', 'user', False, True, True, True),
+}
+
+
+def resolve_route(origin: str, *, in_progress: bool, mention_active: bool = False) -> RouteSpec:
+    if origin == 'consult':
+        return ROUTE_TABLE['consult']
+    if origin == 'draft':
+        return ROUTE_TABLE['draft']
+    if in_progress and not mention_active:
+        return ROUTE_TABLE['realtime']
+    return ROUTE_TABLE['handin']
+
+
+@dataclass
+class SessionSlot:
+    """Per-session live observation and consult runtime state (no eviction cap)."""
+    session_id: str
+    platform: str = ''
+    title: str = ''
+    model: str | None = None
+    cwd: str | None = None
+    profile: str | None = None
+    record_path: str | None = None
+    tail: collector.TailState = field(default_factory=collector.TailState)
+    active_tid: str | None = None
+    active_turn_id: str | None = None
+    turn_turns: int = 0
+    turn_bytes: int = 0
+    draft_tid: str | None = None
+    draft_turn_id: str | None = None
+    draft_turns: int = 0
+    draft_bytes: int = 0
+    draft_seq: int = 0
+    obs_task: asyncio.Task | None = None
+    obs_running: bool = False
+    obs_dirty: bool = False
+    dirty_since: float = 0.0
+    last_editor_text: str = ''
+    main_dirty: bool = False
+    editor_dirty: bool = False
+    last_stat: tuple[int, int] | None = None
+    focus_label: str = ''
+    active_ops: int = 0
+    consult_threads: dict[str, str] = field(default_factory=dict)
+    sent_disc_total: int = 0
+    session_gen: int = 0
+    last_event: dict | None = None
+    mention_active: bool = False
+    handin_pending: bool = False
+    handin_done_sig: tuple[str, int, int] = ('', -1, -1)
+    auto_discovered: bool = False
+    dirty_high_signal: bool = False
+
+
+class CompanionEngine:
+    """Routes editor/session events across an uncapped pool of live sessions and independent consult tracks."""
+
+    def __init__(self, emit_fn, nudge_dir: Path | None = None) -> None:
+        self.emit = emit_fn
+        self.nudge_dir = nudge_dir
+        self.store = OpinionStore()
+        self.paused = False
+        self.quiet = False
+        self.session: dict = {'id': '', 'title': '', 'platform': '', 'bound': False}
+        self._default_slot = SessionSlot(session_id='')
+        self.slots: dict[str, SessionSlot] = {}
+        self.discussions: dict[str, dict[str, list[dict]]] = {}
+        self.receipts: dict[str, str] = {}
+        self._ime_composing = False
+        self._last_emitted_bg_risk = False
+        self._last_emitted_bg_sig: tuple = ()
+        self._seen_risks: set[tuple[str, str, str]] = set()
+        self._pending_mention: str | None = None
+        self._mention_since = 0.0
+        self._last_sent_mention = ''
+        self.codex_channels: dict[str | None, CodexChannel] = {}
+        self.agy: AgyChannel | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._recent_risk_history: list[dict] = []
+        self._nudge_cooldown: dict[tuple[str, str, str], tuple[float, str, str]] = {}
+        self.agy_model: str = 'follow'
+        self.agy_effort: str = 'follow'
+        self.codex_model: str = 'follow'
+        self.codex_effort: str = 'follow'
+        self._agy_catalog_probed: bool = False
+        if self.nudge_dir is None:
+            self._load_recent_risk_history()
+
+    def _load_recent_risk_history(self) -> None:
+        try:
+            log_dir = trace_log.get_log_dir()
+            core_log = log_dir / f"{time.strftime('%Y%m%d')}-core.jsonl"
+            if not core_log.is_file():
+                return
+            size = core_log.stat().st_size
+            read_from = max(0, size - 256 * 1024)
+            with core_log.open('rb') as f:
+                if read_from > 0:
+                    f.seek(read_from)
+                    f.readline()
+                raw = f.read().decode('utf-8', errors='replace')
+            items: list[dict] = []
+            for ln in raw.splitlines():
+                if '"observe_done"' not in ln or '"risk"' not in ln:
+                    continue
+                try:
+                    ev = json.loads(ln)
+                except ValueError:
+                    continue
+                data = ev.get('data') or {}
+                if ev.get('event') != 'observe_done' or data.get('priority') != 'risk':
+                    continue
+                ts_ms = ev.get('ts_ms')
+                ts = float(ts_ms) / 1000.0 if isinstance(ts_ms, (int, float)) else time.time()
+                summary = str(data.get('summary') or '').strip()
+                if not summary:
+                    continue
+                items.append({'ts': ts, 'cwd': str(data.get('cwd') or ''), 'files': list(data.get('files') or ()), 'summary': summary})
+            self._recent_risk_history = items[-64:]
+        except Exception:
+            pass
+
+    def _record_recent_risk(self, cwd: str, files: set[str], summary: str) -> None:
+        if not summary:
+            return
+        self._recent_risk_history.append({'ts': time.time(), 'cwd': cwd or '', 'files': sorted(files), 'summary': summary})
+        if len(self._recent_risk_history) > 64:
+            self._recent_risk_history = self._recent_risk_history[-64:]
+
+    def _slot(self) -> SessionSlot:
+        cid = self.session.get('id', '')
+        return self.slots[cid] if cid and cid in self.slots else self._default_slot
+
+    def _is_fg(self, cid: str) -> bool:
+        return cid == self._conv_id()
+
+    def _conv_id(self) -> str:
+        return self.session.get('id', '') or 'unbound'
+
+    # Compatibility properties forwarding to the active foreground slot
+    @property
+    def tail(self) -> collector.TailState: return self._slot().tail
+    @tail.setter
+    def tail(self, v: collector.TailState) -> None: self._slot().tail = v
+
+    @property
+    def focus_label(self) -> str: return self._slot().focus_label
+    @focus_label.setter
+    def focus_label(self, v: str) -> None: self._slot().focus_label = v
+
+    @property
+    def thinking(self) -> bool: return self._slot().active_ops > 0
+    @thinking.setter
+    def thinking(self, v: bool) -> None:
+        s = self._slot()
+        if v and s.active_ops == 0:
+            s.active_ops = 1
+        elif not v:
+            s.active_ops = 0
+
+    @property
+    def _active_ops(self) -> int: return self._slot().active_ops
+    @_active_ops.setter
+    def _active_ops(self, v: int) -> None: self._slot().active_ops = max(0, v)
+
+    @property
+    def turn_turns(self) -> int: return self._slot().turn_turns
+    @turn_turns.setter
+    def turn_turns(self, v: int) -> None: self._slot().turn_turns = v
+
+    @property
+    def turn_bytes(self) -> int: return self._slot().turn_bytes
+    @turn_bytes.setter
+    def turn_bytes(self, v: int) -> None: self._slot().turn_bytes = v
+
+    @property
+    def active_tid(self) -> str | None: return self._slot().active_tid
+    @active_tid.setter
+    def active_tid(self, v: str | None) -> None: self._slot().active_tid = v
+
+    @property
+    def active_turn_id(self) -> str | None: return self._slot().active_turn_id
+    @active_turn_id.setter
+    def active_turn_id(self, v: str | None) -> None: self._slot().active_turn_id = v
+
+    @property
+    def active_model(self) -> str | None: return self._slot().model
+    @active_model.setter
+    def active_model(self, v: str | None) -> None: self._slot().model = v
+
+    @property
+    def active_cwd(self) -> str | None: return self._slot().cwd
+    @active_cwd.setter
+    def active_cwd(self, v: str | None) -> None: self._slot().cwd = v
+
+    @property
+    def active_profile(self) -> str | None: return self._slot().profile
+    @active_profile.setter
+    def active_profile(self, v: str | None) -> None: self._slot().profile = v
+
+    @property
+    def active_record_path(self) -> str | None: return self._slot().record_path
+    @active_record_path.setter
+    def active_record_path(self, v: str | None) -> None: self._slot().record_path = v
+
+    @property
+    def session_gen(self) -> int: return self._slot().session_gen
+    @session_gen.setter
+    def session_gen(self, v: int) -> None: self._slot().session_gen = v
+
+    @property
+    def obs_task(self) -> asyncio.Task | None: return self._slot().obs_task
+    @obs_task.setter
+    def obs_task(self, v: asyncio.Task | None) -> None: self._slot().obs_task = v
+
+    @property
+    def _obs_running(self) -> bool: return self._slot().obs_running
+    @_obs_running.setter
+    def _obs_running(self, v: bool) -> None: self._slot().obs_running = v
+
+    @property
+    def _obs_dirty(self) -> bool: return self._slot().obs_dirty
+    @_obs_dirty.setter
+    def _obs_dirty(self, v: bool) -> None: self._slot().obs_dirty = v
+
+    @property
+    def _dirty_since(self) -> float: return self._slot().dirty_since
+    @_dirty_since.setter
+    def _dirty_since(self, v: float) -> None: self._slot().dirty_since = v
+
+    @property
+    def _last_editor_text(self) -> str: return self._slot().last_editor_text
+    @_last_editor_text.setter
+    def _last_editor_text(self, v: str) -> None: self._slot().last_editor_text = v
+
+    @property
+    def _editor_dirty(self) -> bool: return self._slot().editor_dirty
+    @_editor_dirty.setter
+    def _editor_dirty(self, v: bool) -> None: self._slot().editor_dirty = v
+
+    @property
+    def consult_threads(self) -> dict[str, str]: return self._slot().consult_threads
+
+    @property
+    def codex(self) -> CodexChannel | None:
+        return self.codex_channels.get(self._slot().profile)
+
+    @codex.setter
+    def codex(self, ch: CodexChannel | None) -> None:
+        prof = self._slot().profile
+        if ch is None:
+            self.codex_channels.pop(prof, None)
+        else:
+            self.codex_channels[prof] = ch
+
+    def _begin_op(self, slot: SessionSlot | None = None) -> None:
+        s = slot or self._slot()
+        s.active_ops += 1
+
+    def _end_op(self, slot: SessionSlot | None = None) -> None:
+        s = slot or self._slot()
+        if s.active_ops > 0:
+            s.active_ops -= 1
+
+    def _flat_discussions(self, cid: str) -> list[dict]:
+        msgs: list[dict] = []
+        for thread_msgs in self.discussions.get(cid, {}).values():
+            msgs.extend(thread_msgs)
+        return msgs
+
+    @staticmethod
+    def extract_mention(text: str) -> str | None:
+        return _parse_mention_prefix(text)
+
+    def _mark_fg_risks_seen(self, cid: str) -> None:
+        if not cid or cid == 'unbound':
+            return
+        for o in self.store.list_sorted(cid):
+            if o.get('priority') == 'risk':
+                self._seen_risks.add((cid, o['opinion_id'], o.get('revision', '')))
+
+    def _collect_background_risks(self, fg_cid: str) -> list[dict]:
+        items: list[tuple[float, dict]] = []
+        for other_cid, other_slot in self.slots.items():
+            if other_cid == fg_cid:
+                continue
+            for o in self.store.list_sorted(other_cid):
+                if o.get('priority') == 'risk' and (other_cid, o['opinion_id'], o.get('revision', '')) not in self._seen_risks:
+                    items.append((
+                        float(o.get('updated_at') or 0.0),
+                        {
+                            'session_id': other_cid,
+                            'title': other_slot.title,
+                            'opinion_id': o['opinion_id'],
+                            'summary': o['summary'],
+                        },
+                    ))
+        items.sort(key=lambda pair: -pair[0])
+        return [rec for _, rec in items[:5]]
+
+    def _background_risk_sig(self, fg_cid: str) -> tuple:
+        sig = []
+        for other_cid in self.slots.keys():
+            if other_cid == fg_cid:
+                continue
+            for o in self.store.list_sorted(other_cid):
+                if o.get('priority') == 'risk' and (other_cid, o['opinion_id'], o.get('revision', '')) not in self._seen_risks:
+                    sig.append((other_cid, o['opinion_id'], o.get('revision', '')))
+        sig.sort()
+        return tuple(sig)
+
+    def _has_background_risk(self, fg_cid: str) -> bool:
+        return bool(self._collect_background_risks(fg_cid))
+
+    def _agy_catalog(self) -> list[dict]:
+        if self.agy is not None and getattr(self.agy, 'discovered_models', None):
+            return list(self.agy.discovered_models)
+        return locator.list_agy_models()
+
+    def _schedule_agy_catalog_probe(self) -> None:
+        if self._agy_catalog_probed or self._agy_catalog():
+            return
+        self._agy_catalog_probed = True
+
+        async def _probe() -> None:
+            try:
+                ch = await self._ensure_agy()
+                if isinstance(ch, AgyChannel):
+                    cat = await ch.discover_models()
+                    if cat:
+                        self.emit(self.snapshot_state())
+            except Exception:
+                pass
+
+        try:
+            task = asyncio.get_running_loop().create_task(_probe())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except RuntimeError:
+            self._agy_catalog_probed = False
+
+    def _codex_catalog(self, profile: str | None = None) -> list[dict]:
+        return locator.list_codex_models(profile)
+
+    def _effective_model_effort(self, slot: SessionSlot | None = None) -> tuple[str | None, str | None]:
+        s = slot or self._slot()
+        platform = s.platform or self.session.get('platform', '')
+        if platform == 'AGY':
+            fam, eff, label = locator.resolve_agy_model_effort(
+                s.model, self.agy_model, self.agy_effort, self._agy_catalog(),
+            )
+            return (label or fam or s.model), eff
+        if platform == 'Codex':
+            return locator.resolve_codex_model_effort(
+                s.model, self.codex_model, self.codex_effort, self._codex_catalog(s.profile),
+            )
+        return s.model, None
+
+    def _invalidate_platform_threads(self, platform: str) -> None:
+        plat = platform.lower()
+        for s in self.slots.values():
+            if (s.platform or '').lower() == plat:
+                s.active_tid = None
+                s.active_turn_id = None
+                s.turn_turns = 0
+                s.turn_bytes = 0
+                s.draft_tid = None
+                s.draft_turn_id = None
+                s.draft_turns = 0
+                s.draft_bytes = 0
+                s.consult_threads.clear()
+
+    def snapshot_state(self) -> dict:
+        cid = self._conv_id()
+        disc = self.discussions.get(cid, {})
+        slot = self._slot()
+        if self.session.get('bound') and cid != 'unbound':
+            self._mark_fg_risks_seen(cid)
+        opinions = self.store.list_sorted(cid)
+        primary_sug = next((o.get('suggested_append', '') for o in opinions if o.get('can_adopt') and o.get('suggested_append')), '')
+        bg_risks = self._collect_background_risks(cid)
+        bg_risk = bool(bg_risks)
+        self._last_emitted_bg_risk = bg_risk
+        self._last_emitted_bg_sig = self._background_risk_sig(cid)
+        eff_model, eff_effort = self._effective_model_effort(slot)
+        return {
+            'type': 'state',
+            'session': self.session,
+            'status': {
+                'paused': self.paused,
+                'quiet': self.quiet,
+                'focus_label': slot.focus_label,
+                'thinking': slot.active_ops > 0,
+                'editor_has_text': bool(slot.last_editor_text.strip()),
+                'ghost_eligible': bool(primary_sug) and _is_ghost_eligible(slot.last_editor_text, self._ime_composing, primary_sug),
+                'background_risk': bg_risk,
+                'background_risks': bg_risks,
+                'ime_composing': self._ime_composing,
+                'mention_active': slot.mention_active,
+                'current_turn_id': slot.tail.turn_id if self.session.get('bound') else '',
+                'model_config': {
+                    'agy_model': self.agy_model,
+                    'agy_effort': self.agy_effort,
+                    'codex_model': self.codex_model,
+                    'codex_effort': self.codex_effort,
+                    'effective_model': eff_model or '',
+                    'effective_effort': eff_effort or 'follow',
+                },
+                'model_catalog': {
+                    'AGY': self._agy_catalog(),
+                    'Codex': self._codex_catalog(slot.profile),
+                },
+            },
+            'last_event': slot.last_event,
+            'opinions': opinions,
+            'discussions': [{'thread_id': k, 'messages': v} for k, v in disc.items()],
+        }
+
+    def should_rotate_thread(self, turn_id: str, slot: SessionSlot | None = None) -> bool:
+        s = slot or self._slot()
+        return s.active_tid is None or s.turn_turns >= MAX_DELTA_TURNS or s.turn_bytes >= MAX_THREAD_BYTES
+
+    def handle_control(self, msg: dict) -> None:
+        cid = self._conv_id()
+        slot = self._slot()
+        plat = slot.platform or str(self.session.get('platform') or '')
+        if 'paused' in msg:
+            self.paused = bool(msg['paused'])
+        if 'quiet' in msg:
+            prev_quiet = self.quiet
+            self.quiet = bool(msg['quiet'])
+            if self.quiet and not prev_quiet:
+                nudge_hook.clear_session_nudges(cid, nudge_dir=self.nudge_dir, platform=plat)
+                trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid, data={'reason': 'quiet', 'platform': plat})
+        agy_changed = False
+        codex_changed = False
+        if 'agy_model' in msg:
+            nv = locator._normalize_override(msg.get('agy_model'))
+            if nv != self.agy_model:
+                self.agy_model = nv
+                agy_changed = True
+        if 'agy_effort' in msg:
+            nv = locator._normalize_override(msg.get('agy_effort')).lower()
+            if nv != 'follow' and nv not in locator.VALID_EFFORTS:
+                nv = 'follow'
+            if nv != self.agy_effort:
+                self.agy_effort = nv
+                agy_changed = True
+        if 'codex_model' in msg:
+            nv = locator._normalize_override(msg.get('codex_model'))
+            if nv != self.codex_model:
+                self.codex_model = nv
+                codex_changed = True
+        if 'codex_effort' in msg:
+            nv = locator._normalize_override(msg.get('codex_effort')).lower()
+            if nv != 'follow' and nv not in locator.VALID_EFFORTS:
+                nv = 'follow'
+            if nv != self.codex_effort:
+                self.codex_effort = nv
+                codex_changed = True
+        if agy_changed:
+            self._invalidate_platform_threads('AGY')
+        if codex_changed:
+            self._invalidate_platform_threads('Codex')
+        dismiss_oid = msg.get('dismiss_opinion_id')
+        if dismiss_oid:
+            if self.store.dismiss(cid, dismiss_oid):
+                for ck in [k for k in self._nudge_cooldown if k[0] == cid and k[2] == dismiss_oid]:
+                    self._nudge_cooldown.pop(ck, None)
+                removed = nudge_hook.remove_nudge(cid, dismiss_oid, nudge_dir=self.nudge_dir, platform=plat)
+                trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid, opinion_id=str(dismiss_oid), data={'reason': 'dismiss', 'removed_from_queue': removed, 'platform': plat})
+                slot.last_event = {
+                    'kind': 'dismissed', 'opinion_id': dismiss_oid, 'reason': 'user_dismissed', 'ts': time.time(),
+                }
+        trace_log.log_event(
+            'core', 'lifecycle', 'control_changed',
+            session_id=cid,
+            data={
+                'paused': self.paused, 'quiet': self.quiet,
+                'dismiss_opinion_id': str(dismiss_oid or ''),
+                'agy_model': self.agy_model, 'agy_effort': self.agy_effort,
+                'codex_model': self.codex_model, 'codex_effort': self.codex_effort,
+                'agy_threads_reset': agy_changed, 'codex_threads_reset': codex_changed,
+            },
+        )
+        self.emit(self.snapshot_state())
+
+    def handle_adopt(self, msg: dict) -> None:
+        oid = str(msg.get('opinion_id') or '')
+        raw_mode = str(msg.get('mode') or 'append')
+        # Opinions never mutate or replace the user's original input; always force newline-separated append.
+        mode = 'append'
+        expected_text = msg.get('expected_text')
+        expected_rev = msg.get('expected_revision')
+        cid = self._conv_id()
+        trace_log.log_event(
+            'core', 'adopt', 'adopt_received',
+            session_id=cid, opinion_id=oid,
+            data={'mode': mode, 'raw_mode': raw_mode, 'has_expected_text': expected_text is not None, 'has_expected_revision': expected_rev is not None},
+        )
+        rec = next((x for x in self.store.list_sorted(cid) if x['opinion_id'] == oid), None)
+        phrasing = str((rec or {}).get('draft_phrasing') or (rec or {}).get('suggested_append') or '')
+        if not rec or not phrasing:
+            trace_log.log_event('core', 'adopt', 'adopt_rejected', session_id=cid, opinion_id=oid, data={'reason': 'missing_or_empty', 'mode': mode})
+            self.emit({
+                'type': 'receipt', 'receipt_id': '', 'opinion_id': oid,
+                'action': 'adopt', 'ok': False, 'can_undo': False, 'source': 'opinion',
+                'message': '该建议已更新或已失效，请重新查看',
+            })
+            return
+        if (expected_rev is not None and str(expected_rev) != '' and rec.get('revision') != str(expected_rev)) or (
+            expected_text is not None and str(expected_text) != ''
+            and phrasing.replace('\r\n', '\n').strip() != str(expected_text).replace('\r\n', '\n').strip()
+        ):
+            trace_log.log_event('core', 'adopt', 'adopt_rejected', session_id=cid, opinion_id=oid, data={'reason': 'stale_opinion', 'mode': mode})
+            self.emit({
+                'type': 'receipt', 'receipt_id': '', 'opinion_id': oid,
+                'action': 'adopt', 'ok': False, 'can_undo': False, 'source': 'opinion',
+                'reason': 'stale_opinion',
+                'message': '该建议刚刚更新，请核对最新内容后再采纳',
+            })
+            self.emit(self.snapshot_state())
+            return
+        rid = uuid.uuid4().hex[:12]
+        self.receipts[rid] = oid
+        trace_log.log_event('core', 'adopt', 'adopt_dispatched', session_id=cid, opinion_id=oid, data={'receipt_id': rid, 'mode': mode, 'source': 'opinion', 'text_len': len(phrasing)})
+        self.emit({'type': 'exec_adopt', 'receipt_id': rid, 'opinion_id': oid, 'text': phrasing, 'mode': mode, 'source': 'opinion'})
+
+    def handle_complete_accept(self, msg: dict) -> None:
+        cid = self._conv_id()
+        trace_log.log_event('core', 'completion', 'complete_accept_removed', session_id=cid)
+        self.emit({
+            'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+            'action': 'adopt', 'ok': False, 'can_undo': False, 'source': 'completion',
+            'reason': 'completion_removed', 'message': '自动补写已下线',
+        })
+
+    def handle_review_draft(self, msg: dict) -> None:
+        cid = self._conv_id()
+        slot = self._slot()
+        if not self.session.get('bound') or cid == 'unbound':
+            self.emit({
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+                'action': 'review_draft', 'ok': False, 'can_undo': False,
+                'reason': 'unbound', 'message': '请先切到 Codex 或 AGY 对话后再审阅草稿',
+            })
+            return
+        if self.paused:
+            self.emit({
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+                'action': 'review_draft', 'ok': False, 'can_undo': False,
+                'reason': 'paused', 'message': '另想当前已暂停，恢复后再审阅草稿',
+            })
+            return
+        if slot.mention_active:
+            self.emit({
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+                'action': 'review_draft', 'ok': False, 'can_undo': False,
+                'reason': 'mention_active', 'message': '当前正在直接向另想提问，无需再审草稿',
+            })
+            return
+        draft = slot.last_editor_text
+        if not draft.strip():
+            self.emit({
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+                'action': 'review_draft', 'ok': False, 'can_undo': False,
+                'reason': 'empty_draft', 'message': '当前输入框为空，暂无草稿可审阅',
+            })
+            return
+        trace_log.log_event(
+            'core', 'observe', 'review_draft_triggered',
+            session_id=cid, turn_id=slot.tail.turn_id,
+            data={'draft_len': len(draft), 'queued': slot.obs_running},
+        )
+        if slot.obs_running:
+            slot.editor_dirty = True
+            slot.obs_dirty = True
+            slot.dirty_since = 0.0
+            self.emit({
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+                'action': 'review_draft', 'ok': True, 'can_undo': False,
+                'reason': 'queued', 'message': '已排队，当前核对完成后立刻审阅草稿',
+            })
+            return
+        slot.editor_dirty = False
+        slot.obs_dirty = False
+        slot.dirty_since = 0.0
+        self._spawn_observe(draft, slot=slot, origin='draft')
+        self.emit({
+            'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+            'action': 'review_draft', 'ok': True, 'can_undo': False,
+            'reason': 'started', 'message': '正在审阅当前草稿',
+        })
+
+    def handle_undo(self, msg: dict) -> None:
+        rid = str(msg.get('receipt_id') or '')
+        fallback_oid = str(msg.get('opinion_id') or '')
+        cid = self._conv_id()
+        trace_log.log_event('core', 'adopt', 'undo_received', session_id=cid, opinion_id=fallback_oid, data={'receipt_id': rid})
+        if not rid:
+            trace_log.log_event('core', 'adopt', 'undo_rejected', session_id=cid, opinion_id=fallback_oid, data={'reason': 'missing_receipt_id'})
+            self.emit({
+                'type': 'receipt', 'receipt_id': '', 'opinion_id': fallback_oid,
+                'action': 'undo', 'ok': False, 'can_undo': False,
+                'message': '缺少撤回标识',
+            })
+            return
+        oid = self.receipts.get(rid) or fallback_oid
+        trace_log.log_event('core', 'adopt', 'undo_dispatched', session_id=cid, opinion_id=oid, data={'receipt_id': rid})
+        self.emit({'type': 'exec_undo', 'receipt_id': rid, 'opinion_id': oid})
+
+    def maybe_nudge(self, conv_id: str, turn_id: str, rec: dict, should_nudge: bool, main_active: bool,
+                    *, skip_reason: str = '', trace_id: str = '', origin: str = 'main', platform: str = '') -> bool:
+        oid = str((rec or {}).get('opinion_id') or '')
+        rev = str((rec or {}).get('revision') or '')
+        level = 'hard' if ((rec or {}).get('priority') == 'risk' or should_nudge) else 'soft'
+        summary = str((rec or {}).get('summary') or '')
+        evidence = str((rec or {}).get('body') or '')[:600]
+        if self.quiet:
+            trace_log.log_event(
+                'core', 'nudge', 'nudge_decision',
+                session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
+                data={'result': 'skipped_quiet', 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence, 'evicted': []},
+            )
+            return False
+        if not main_active or not rec:
+            trace_log.log_event(
+                'core', 'nudge', 'nudge_decision',
+                session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
+                data={'result': skip_reason or 'skipped_not_in_progress', 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence, 'evicted': []},
+            )
+            return False
+        cur_fp = nudge_hook._item_fp(oid, level, summary, evidence)
+        cd_key = (conv_id, turn_id, oid)
+        prev_cd = self._nudge_cooldown.get(cd_key)
+        now_cd = time.monotonic()
+        if (
+            prev_cd is not None
+            and prev_cd[2] != cur_fp
+            and (now_cd - prev_cd[0]) < NUDGE_COOLDOWN_S
+            and not (prev_cd[1] == 'soft' and level == 'hard')
+        ):
+            trace_log.log_event(
+                'core', 'nudge', 'nudge_decision',
+                session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
+                data={
+                    'result': 'skipped_cooldown', 'origin': origin, 'level': level,
+                    'summary': summary, 'evidence': evidence, 'evicted': [],
+                    'cooldown_elapsed_s': round(now_cd - prev_cd[0], 2),
+                },
+            )
+            return False
+        res = nudge_hook.write_nudge_detailed(
+            conv_id, turn_id, oid, summary, evidence,
+            nudge_dir=self.nudge_dir, level=level,
+            revision=rev, platform=platform,
+        )
+        if res['ok'] and res['result'] in ('enqueued', 'updated_in_queue'):
+            self._nudge_cooldown[cd_key] = (now_cd, level, res['fp'])
+            if len(self._nudge_cooldown) > 256:
+                oldest_key = min(self._nudge_cooldown, key=lambda k: self._nudge_cooldown[k][0])
+                self._nudge_cooldown.pop(oldest_key, None)
+        trace_log.log_event(
+            'core', 'nudge', 'nudge_decision',
+            session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
+            data={
+                'result': res['result'], 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence,
+                'evicted': res['evicted'], 'queue_size': res['queue_size'], 'fp': res['fp'],
+            },
+        )
+        return bool(res['ok'])
+
+    def _poll_nudge_receipts(self, slot: SessionSlot) -> bool:
+        cid = slot.session_id
+        if not cid:
+            return False
+        receipts = nudge_hook.drain_nudge_receipts(cid, nudge_dir=self.nudge_dir, platform=slot.platform)
+        if not receipts:
+            return False
+        changed = False
+        for it in receipts:
+            item_plat = str(it.get('platform') or '')
+            if slot.platform and item_plat and item_plat.lower() != slot.platform.lower():
+                continue
+            oid = str(it.get('opinion_id') or '')
+            rev = str(it.get('revision') or '')
+            phase = str(it.get('phase') or '')
+            tid = str(it.get('turn_id') or '')
+            if self.store.apply_nudge_status(cid, oid, rev, phase, turn_id=tid):
+                changed = True
+                trace_log.log_event(
+                    'core', 'nudge', 'nudge_status_updated',
+                    session_id=cid, turn_id=tid, opinion_id=oid,
+                    data={'revision': rev, 'phase': phase, 'platform': item_plat},
+                )
+        if changed and self._is_fg(cid):
+            self.emit(self.snapshot_state())
+        return changed
+
+    def _mark_dirty(self, slot: SessionSlot | None = None) -> None:
+        s = slot or self._slot()
+        if not s.obs_dirty:
+            s.obs_dirty = True
+            s.dirty_since = time.monotonic()
+
+    @staticmethod
+    def _tail_sig_for(t: collector.TailState) -> tuple[int, int, int, int, int, int, int]:
+        return (t.offset, len(t.user_messages), len(t.assistant_finals), len(t.assistant_stream_paras), len(t.tool_events), len(t.error_lines), len(t.image_items))
+
+    def _tail_sig(self) -> tuple[int, int, int, int, int, int, int]:
+        return self._tail_sig_for(self._slot().tail)
+
+    def _spawn_observe(self, editor_text: str | None, slot: SessionSlot | None = None, origin: str | None = None) -> None:
+        s = slot or self._slot()
+        cid = s.session_id or self._conv_id()
+        platform = s.platform or self.session.get('platform', '')
+        model = s.model or self.active_model
+        if s.obs_running:
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'obs_running'})
+            return
+        if self.paused:
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'paused'})
+            return
+        if not platform or not model:
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'unbound'})
+            return
+        s.obs_running = True
+        s.obs_task = asyncio.create_task(self._run_observe(s.session_gen, editor_text, slot=s, origin=origin))
+
+    def _check_file_stat(self, slot: SessionSlot) -> bool:
+        if not slot.record_path:
+            return False
+        try:
+            st = Path(slot.record_path).stat()
+            cur = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return False
+        if cur != slot.last_stat:
+            slot.last_stat = cur
+            return True
+        return False
+
+    async def poll_tick(self) -> None:
+        if self.paused:
+            return
+        now = time.monotonic()
+        fg = self._slot()
+        if (self.session.get('bound')
+                and self._pending_mention
+                and self._pending_mention != self._last_sent_mention
+                and not self._ime_composing
+                and now - self._mention_since >= MENTION_DEBOUNCE_S):
+            mention = self._pending_mention
+            self._last_sent_mention = mention
+            self._pending_mention = None
+            trace_log.log_event(
+                'core', 'binding', 'mention_trigger',
+                session_id=self._conv_id(), turn_id=fg.tail.turn_id,
+                data={'prompt_len': len(mention), 'debounce_s': round(now - self._mention_since, 3)},
+            )
+            task = asyncio.create_task(self.handle_ask({'prompt': mention, 'angle': 'free', 'thread_id': None, 'source': 'mention'}))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+        candidates = list(self.slots.values()) if self.slots else ([fg] if self.session.get('bound') and fg.record_path else [])
+        for slot in candidates:
+            self._poll_nudge_receipts(slot)
+            platform = slot.platform or self.session.get('platform', '')
+            if not slot.record_path or platform not in ('Codex', 'AGY'):
+                continue
+            if self._check_file_stat(slot):
+                before = self._tail_sig_for(slot.tail)
+                prev_tid = slot.tail.turn_id
+                prev_err_cnt = len(slot.tail.error_lines)
+                prev_in_progress = slot.tail.in_progress
+                prev_edit_idx = slot.tail.last_edit_idx
+                prev_tool_len = len(slot.tail.tool_events)
+                collector.tail_session(platform, slot.record_path, slot.tail)
+                after = self._tail_sig_for(slot.tail)
+                cid_slot = slot.session_id or self._conv_id()
+                cur_handin_sig = (slot.tail.turn_id, len(slot.tail.assistant_finals), slot.tail.last_edit_idx)
+                if slot.tail.in_progress:
+                    slot.handin_pending = False
+                else:
+                    if slot.tail.turn_id != prev_tid:
+                        slot.handin_pending = False
+                    stopped_now = (
+                        (prev_in_progress and not slot.tail.in_progress)
+                        or (after[2] > before[2])
+                        or (after[4] > before[4])
+                    )
+                    if stopped_now and cur_handin_sig != slot.handin_done_sig:
+                        slot.handin_pending = True
+                if slot.tail.turn_id != prev_tid:
+                    if slot.tail.turn_id and self.store.demote_stale_risks(cid_slot, slot.tail.turn_id):
+                        trace_log.log_event(
+                            'core', 'observe', 'stale_risks_demoted',
+                            session_id=cid_slot, turn_id=slot.tail.turn_id,
+                            data={'prev_turn_id': prev_tid},
+                        )
+                    if self._is_fg(cid_slot):
+                        self.emit(self.snapshot_state())
+                if (slot.active_turn_id is not None
+                        and slot.tail.turn_id != prev_tid
+                        and slot.tail.turn_id != slot.active_turn_id
+                        and slot.tail.in_progress):
+                    for ck in [k for k in self._nudge_cooldown if k[0] == cid_slot and k[1] != slot.tail.turn_id]:
+                        self._nudge_cooldown.pop(ck, None)
+                    nudge_hook.clear_session_nudges(cid_slot, nudge_dir=self.nudge_dir, platform=platform)
+                    trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid_slot, turn_id=slot.tail.turn_id, data={'reason': 'new_turn', 'prev_turn_id': prev_tid, 'platform': platform})
+                if after != before or prev_in_progress != slot.tail.in_progress:
+                    new_tools = slot.tail.tool_events[prev_tool_len:]
+                    is_high_signal = (
+                        after[1] > before[1]
+                        or after[2] > before[2]
+                        or after[3] > before[3]
+                        or after[5] > before[5]
+                        or after[6] > before[6]
+                        or slot.tail.last_edit_idx > prev_edit_idx
+                        or not slot.tail.in_progress
+                        or any(
+                            str(ev.get('name') or '').strip().lower() not in collector._NON_EXEC_TOOL_NAMES
+                            or (isinstance(ev.get('exit'), int) and ev.get('exit') != 0)
+                            for ev in new_tools
+                        )
+                    )
+                    if is_high_signal:
+                        slot.dirty_high_signal = True
+                    trace_log.log_event(
+                        'core', 'collector', 'tail_delta',
+                        session_id=slot.session_id or self._conv_id(), turn_id=slot.tail.turn_id,
+                        data={
+                            'platform': platform,
+                            'delta_user': after[1] - before[1],
+                            'delta_final': after[2] - before[2],
+                            'delta_para': after[3] - before[3],
+                            'delta_tool': after[4] - before[4],
+                            'delta_err': after[5] - before[5],
+                            'delta_img': after[6] - before[6],
+                            'prev_turn_id': prev_tid,
+                            'turn_id': slot.tail.turn_id,
+                            'turn_changed': slot.tail.turn_id != prev_tid,
+                            'errors_cleared': len(slot.tail.error_lines) < prev_err_cnt,
+                            'in_progress': slot.tail.in_progress,
+                            'image_count': len(slot.tail.image_items),
+                        },
+                    )
+                    slot.main_dirty = True
+                    self._mark_dirty(slot)
+            if len(self._flat_discussions(slot.session_id or self._conv_id())) > slot.sent_disc_total:
+                slot.main_dirty = True
+                slot.dirty_high_signal = True
+                self._mark_dirty(slot)
+            merge_win = MERGE_WINDOW_S if (slot.dirty_high_signal or not slot.tail.in_progress or not slot.main_dirty) else READONLY_MERGE_WINDOW_S
+            if (slot.obs_dirty and not slot.obs_running and (
+                    slot.handin_pending
+                    or slot.editor_dirty
+                    or slot.active_tid is None
+                    or slot.active_turn_id != slot.tail.turn_id
+                    or now - slot.dirty_since >= merge_win)):
+                if slot.main_dirty:
+                    slot.main_dirty = False
+                    slot.dirty_high_signal = False
+                    if slot.editor_dirty and slot.last_editor_text.strip():
+                        slot.obs_dirty = True
+                        slot.dirty_since = now
+                    else:
+                        slot.editor_dirty = False
+                        slot.obs_dirty = False
+                        slot.dirty_since = 0.0
+                    self._spawn_observe(None, slot=slot, origin='main')
+                elif slot.editor_dirty and slot.last_editor_text.strip():
+                    slot.editor_dirty = False
+                    slot.obs_dirty = False
+                    slot.dirty_since = 0.0
+                    self._spawn_observe(slot.last_editor_text, slot=slot, origin='draft')
+                else:
+                    slot.editor_dirty = False
+                    slot.obs_dirty = False
+                    slot.dirty_since = 0.0
+                    self._spawn_observe(None, slot=slot, origin='main')
+
+    def discover_background_sessions(self, *, max_age_s: float = 1800.0, limit: int = 8) -> list[str]:
+        """Attach recent interactive AGY/Codex sessions into self.slots without claiming foreground or spamming LLM calls."""
+        added: list[str] = []
+        for found in locator.discover_recent_sessions(max_age_s=max_age_s, limit=limit):
+            sid = str(found.get('id') or '')
+            if not sid or sid in self.slots:
+                continue
+            slot = SessionSlot(
+                session_id=sid,
+                platform=str(found.get('provider') or ''),
+                title=str(found.get('title') or ''),
+                model=found.get('model'),
+                cwd=found.get('cwd'),
+                profile=found.get('profile'),
+                record_path=found.get('path'),
+                focus_label='',
+                auto_discovered=True,
+            )
+            self._check_file_stat(slot)
+            if slot.record_path and slot.platform in ('Codex', 'AGY'):
+                try:
+                    collector.tail_session(slot.platform, slot.record_path, slot.tail)
+                except OSError:
+                    continue
+            if not slot.tail.in_progress:
+                slot.handin_done_sig = (slot.tail.turn_id, len(slot.tail.assistant_finals), slot.tail.last_edit_idx)
+            self.slots[sid] = slot
+            added.append(sid)
+        if added:
+            trace_log.log_event(
+                'core', 'binding', 'background_sessions_discovered',
+                data={'count': len(added), 'session_ids': added, 'max_age_s': max_age_s},
+            )
+        return added
+
+    async def bind_snapshot(self, msg: dict) -> None:
+        platform = str(msg.get('platform') or '')
+        title = str(msg.get('title') or '')
+        profile = msg.get('codex_profile')
+        text = str(msg.get('text') or '')
+        prev_ime = self._ime_composing
+        prev_slot = self._slot()
+        prev_has = bool(prev_slot.last_editor_text.strip())
+        prev_ghost = _is_ghost_eligible(prev_slot.last_editor_text, prev_ime)
+        prev_mention_active = prev_slot.mention_active
+        self._ime_composing = bool(msg.get('ime_composing', False))
+        if platform in ('Codex', 'AGY') and title:
+            found = locator.match_live_thread(platform, title, profile)
+        else:
+            found = None
+        new_id = found['id'] if found else ''
+        newly_created = False
+        prev_id = self.session.get('id', '')
+        switched = new_id != prev_id
+        promoted_from_bg = False
+        if switched:
+            # Switch foreground view without canceling or evicting background sessions.
+            prev_slot.mention_active = False
+            prev_slot.draft_seq += 1
+            self._pending_mention = None
+            self._last_sent_mention = ''
+            if found:
+                slot = self.slots.get(new_id)
+                if slot is None:
+                    slot = SessionSlot(
+                        session_id=new_id,
+                        platform=platform,
+                        title=found['title'],
+                        model=found['model'],
+                        cwd=found['cwd'],
+                        profile=found['profile'],
+                        record_path=found['path'],
+                        focus_label='',
+                    )
+                    self.slots[new_id] = slot
+                    newly_created = True
+                else:
+                    slot.title = found['title']
+                    slot.model = found['model']
+                    slot.cwd = found['cwd']
+                    slot.profile = found['profile']
+                    slot.record_path = found['path']
+                    if slot.auto_discovered:
+                        slot.auto_discovered = False
+                        promoted_from_bg = slot.active_tid is None
+                self.session = {'id': new_id, 'title': found['title'], 'platform': platform, 'bound': True}
+                if platform == 'AGY':
+                    self._schedule_agy_catalog_probe()
+                ev_name = 'session_bound' if not prev_id else 'session_switched'
+                trace_log.log_event(
+                    'core', 'binding', ev_name,
+                    session_id=new_id,
+                    data={
+                        'platform': platform, 'title': found['title'], 'bound': True,
+                        'model': found['model'], 'cwd': found['cwd'], 'profile': found['profile'],
+                        'prev_session_id': prev_id, 'newly_created': newly_created,
+                    },
+                )
+            else:
+                self._default_slot.focus_label = ''
+                self.session = {'id': '', 'title': title, 'platform': platform, 'bound': False}
+                trace_log.log_event(
+                    'core', 'binding', 'session_unbound',
+                    session_id='',
+                    data={'platform': platform, 'title': title, 'bound': False, 'prev_session_id': prev_id},
+                )
+            self.emit(self.snapshot_state())
+        if not self.session['bound'] or self.paused:
+            return
+        slot = self._slot()
+        if not slot.record_path:
+            return
+        if mention := self.extract_mention(text):
+            was_mention = slot.mention_active
+            slot.mention_active = True
+            slot.draft_seq += 1
+            if mention != self._pending_mention:
+                self._pending_mention = mention
+                self._mention_since = time.monotonic()
+            if not was_mention:
+                trace_log.log_event('core', 'binding', 'mention_enter', session_id=slot.session_id, turn_id=slot.tail.turn_id, data={'mention_len': len(mention)})
+            if not switched and not was_mention:
+                self.emit(self.snapshot_state())
+            return
+        slot.mention_active = False
+        if not switched and prev_mention_active:
+            trace_log.log_event('core', 'binding', 'mention_exit', session_id=slot.session_id, turn_id=slot.tail.turn_id, data={'cleared': not text})
+        self._pending_mention = None
+        if not text:
+            self._last_sent_mention = ''
+        if text != slot.last_editor_text:
+            slot.last_editor_text = text
+            slot.draft_seq += 1
+            # Auto completion and auto draft observation are disabled; keep explicit draft route for manual review.
+            slot.editor_dirty = False
+            trace_log.log_event(
+                'core', 'binding', 'draft_changed',
+                session_id=slot.session_id, turn_id=slot.tail.turn_id,
+                data={
+                    'draft_text': text, 'draft_len': len(text),
+                    'ime_composing': self._ime_composing,
+                    'ghost_eligible': _is_ghost_eligible(text, self._ime_composing),
+                },
+            )
+        if not switched:
+            cur_has = bool(slot.last_editor_text.strip())
+            cur_ghost = _is_ghost_eligible(slot.last_editor_text, self._ime_composing)
+            if (cur_has, cur_ghost, self._ime_composing, slot.mention_active) != (prev_has, prev_ghost, prev_ime, prev_mention_active):
+                self.emit(self.snapshot_state())
+        if newly_created or promoted_from_bg:
+            self._check_file_stat(slot)
+            collector.tail_session(slot.platform, slot.record_path, slot.tail)
+            slot.main_dirty = True
+            if not slot.obs_running:
+                slot.main_dirty = False
+                if slot.editor_dirty and slot.last_editor_text.strip():
+                    slot.obs_dirty = True
+                    slot.dirty_since = time.monotonic()
+                else:
+                    slot.obs_dirty = False
+                    slot.dirty_since = 0.0
+                self._spawn_observe(None, slot=slot, origin='main')
+
+    async def _ensure_codex(self, profile: str | None = None) -> CodexChannel:
+        ch = self.codex_channels.get(profile)
+        if ch is None:
+            ch = CodexChannel(profile)
+            self.codex_channels[profile] = ch
+        return ch
+
+    async def _ensure_agy(self) -> AgyChannel:
+        if self.agy is None:
+            self.agy = AgyChannel()
+        return self.agy
+
+    async def _run_observe(self, gen: int, editor_text: str | None, slot: SessionSlot | None = None, origin: str | None = None) -> None:
+        s = slot or self._slot()
+        cid = s.session_id or self._conv_id()
+        platform = s.platform or self.session.get('platform', '')
+        model, effort = self._effective_model_effort(s)
+        raw_origin = origin if origin in ('main', 'draft') else ('draft' if (editor_text or '').strip() else 'main')
+        route = resolve_route(raw_origin, in_progress=s.tail.in_progress, mention_active=s.mention_active)
+        eff_origin = route.origin
+        eff_audience = route.audience
+        handin_forced = bool(route.mode == 'handin' and (s.handin_pending or route.force_emit))
+        pkt_editor = (editor_text or '') if eff_origin == 'draft' else ''
+        delta_editor = editor_text if eff_origin == 'draft' else None
+        if not cid or cid == 'unbound' or not model or platform not in ('Codex', 'AGY'):
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'unbound', 'mode': route.mode, 'handin_forced': handin_forced})
+            s.obs_running = False
+            return
+        facts = collector.collect_facts(s.cwd, s.tail)
+        turn_id = s.tail.turn_id
+        handin_sig = (turn_id, len(s.tail.assistant_finals), s.tail.last_edit_idx)
+        if turn_id and self.store.demote_stale_risks(cid, turn_id):
+            trace_log.log_event(
+                'core', 'observe', 'stale_risks_demoted',
+                session_id=cid, turn_id=turn_id,
+                data={'stage': 'observe_start'},
+            )
+            if self._is_fg(cid):
+                self.emit(self.snapshot_state())
+        if facts.get('claim_checks'):
+            trace_log.log_event('core', 'collector', 'claim_checks', session_id=cid, turn_id=turn_id, data={'claim_checks': facts['claim_checks']})
+        is_draft = route.mode == 'draft'
+        if is_draft:
+            rotate = s.draft_tid is None or s.draft_turns >= MAX_DELTA_TURNS or s.draft_bytes >= MAX_THREAD_BYTES
+        else:
+            rotate = self.should_rotate_thread(turn_id, slot=s)
+        active_ops = [o for o in self.store.list_sorted(cid) if o.get('track') != 'consult' and o.get('origin') == eff_origin]
+        all_disc = self._flat_discussions(cid)
+        new_disc = all_disc[s.sent_disc_total:]
+        new_images = list(s.tail.image_items[-2:]) if rotate else list(s.tail.image_items[s.tail._sent_image_count:])
+        peer_edits = [
+            (other_slot.title, set(collector._extract_turn_edited_files(other_slot.tail)))
+            for other_cid, other_slot in self.slots.items()
+            if other_cid != cid
+        ]
+        global_probes = collector.collect_global_probes(
+            s.tail, cwd=s.cwd or '', peer_edits=peer_edits, recent_risks=self._recent_risk_history,
+        )
+        pending_ai_ids = [
+            str(o.get('opinion_id') or '')
+            for o in active_ops
+            if o.get('audience') == 'ai' and o.get('opinion_id')
+        ] if route.mode == 'handin' else []
+        if route.mode == 'realtime':
+            runtime_tail = '【本次去向】主AI执行中轻拍（不输出 ---PHRASING---）'
+        elif route.mode == 'handin':
+            tail_notes: list[str] = []
+            if pending_ai_ids:
+                tail_notes.append(
+                    f"存在未解决的执行期轻拍：{', '.join(pending_ai_ids[:5])}；"
+                    "若主AI仍未修妥请用 UPDATE <opinion_id>: 升级为面向用户并按需附 ---PHRASING---，"
+                    "若已修妥请 RETRACT <opinion_id>"
+                )
+            if facts.get('has_turn_edit') and facts.get('claimed_pass'):
+                tail_notes.append('本轮改码并宣称通过，请重点核对测试/实检证据与改码后是否重跑')
+            runtime_tail = (
+                f"【本次去向】面向用户（{'；'.join(tail_notes)}）"
+                if tail_notes else '【本次去向】面向用户'
+            )
+        else:
+            runtime_tail = '【本次去向】面向用户'
+        force_delta = bool(pending_ai_ids) or (route.mode == 'handin' and route.bypass_dedup)
+        prev_turn_id = s.draft_turn_id if is_draft else s.active_turn_id
+        turn_boundary = (
+            f'【已进入新轮次 {turn_id}（上一轮 {prev_turn_id} 已结束，以下仅围绕本轮新进展核查，勿翻旧账）】'
+            if (not rotate and prev_turn_id and prev_turn_id != turn_id) else ''
+        )
+        pkt = (
+            collector.build_initial_packet(
+                s.tail, facts, self.store.rejected.get(cid), pkt_editor,
+                active_opinions=active_ops, recent_discussions=all_disc,
+                global_probes=global_probes, runtime_tail=runtime_tail,
+            )
+            if rotate else
+            collector.build_delta_packet(
+                s.tail, facts, self.store.rejected.get(cid), delta_editor,
+                active_opinions=active_ops, new_discussions=new_disc,
+                global_probes=global_probes, runtime_tail=runtime_tail,
+                force_emit=force_delta,
+                turn_boundary=turn_boundary,
+            )
+        )
+        if not pkt.strip():
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'empty_packet', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced})
+            s.sent_disc_total = len(all_disc)
+            s.obs_running = False
+            return
+        if not route.bypass_dedup and self.store.has_done(cid, turn_id, pkt):
+            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'dedup_has_done', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced})
+            s.sent_disc_total = len(all_disc)
+            s.obs_running = False
+            return
+        trace_id = uuid.uuid4().hex[:12]
+        stream_meta = {'audience': eff_audience, 'turn_id': turn_id, 'origin': eff_origin}
+        trace_log.log_event(
+            'core', 'observe', 'observe_start',
+            session_id=cid, turn_id=turn_id, trace_id=trace_id,
+            data={
+                'platform': platform, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'origin': eff_origin, 'audience': eff_audience,
+                'mode': route.mode, 'handin_forced': handin_forced, 'turn_boundary': bool(turn_boundary),
+                'packet_len': len(pkt), 'packet': pkt,
+                'global_probes_len': len(global_probes),
+                'image_count': len(new_images),
+                'active_opinion_count': len(active_ops),
+                'new_disc_count': len(new_disc),
+            },
+        )
+        self._begin_op(s)
+        if self._is_fg(cid):
+            self.emit(self.snapshot_state())
+        oid = uuid.uuid4().hex[:10]
+        parser = StreamParser()
+        pushed_focus = ''
+        raw_chunks: list[str] = []
+        obs_t0 = time.perf_counter()
+
+        def _stream_oid() -> str:
+            return parser.target_id or oid
+
+        try:
+            if platform == 'Codex':
+                cch = await self._ensure_codex(s.profile)
+                if gen != s.session_gen:
+                    return
+                if rotate:
+                    new_tid = await cch.open_thread(model, OBSERVE_CONTRACT)
+                    if is_draft:
+                        s.draft_tid = new_tid; s.draft_turn_id = turn_id; s.draft_turns = 0; s.draft_bytes = 0
+                    else:
+                        s.active_tid = new_tid; s.active_turn_id = turn_id; s.turn_turns = 0; s.turn_bytes = 0
+            else:
+                ach = await self._ensure_agy()
+                if gen != s.session_gen:
+                    return
+                if rotate:
+                    open_kw = {'effort': effort} if effort is not None else {}
+                    new_tid = await ach.open_session(model, force_low=False, **open_kw)
+                    if is_draft:
+                        s.draft_tid = new_tid; s.draft_turn_id = turn_id; s.draft_turns = 0; s.draft_bytes = 0
+                    else:
+                        s.active_tid = new_tid; s.active_turn_id = turn_id; s.turn_turns = 0; s.turn_bytes = 0
+            text_in = pkt if (platform == 'Codex' or not rotate) else (OBSERVE_CONTRACT + '\n\n' + pkt)
+            use_tid = s.draft_tid if is_draft else s.active_tid
+            def _on_delta(chunk: str) -> None:
+                nonlocal pushed_focus
+                if gen != s.session_gen:
+                    return
+                raw_chunks.append(chunk)
+                out = parser.feed(chunk)
+                if parser.focus and parser.focus != pushed_focus:
+                    pushed_focus = parser.focus
+                    s.focus_label = parser.focus
+                    if self._is_fg(cid):
+                        self.emit(self.snapshot_state())
+                if out and self._is_fg(cid):
+                    self.emit({
+                        'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None,
+                        'delta': out, 'done': False, 'priority': parser.priority, 'stance': parser.stance,
+                        **stream_meta,
+                    })
+            turn_eff_kw = {'effort': effort} if effort is not None else {}
+            if platform == 'Codex':
+                turn_res = await cch.run_turn(use_tid, model, text_in, _on_delta, low_effort=False, images=new_images, **turn_eff_kw)
+            else:
+                turn_res = await ach.run_turn(use_tid, model, text_in, _on_delta, force_low=False, images=new_images, **turn_eff_kw)
+                if isinstance(turn_res, dict) and turn_res.get('sid'):
+                    if is_draft:
+                        s.draft_tid = turn_res['sid']
+                    else:
+                        s.active_tid = turn_res['sid']
+            if gen != s.session_gen:
+                return
+            tr = turn_res if isinstance(turn_res, dict) else {}
+            tail, parsed = parser.finish()
+            if tail and self._is_fg(cid):
+                self.emit({
+                    'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None,
+                    'delta': tail, 'done': False, 'priority': parsed.priority, 'stance': parsed.stance,
+                    **stream_meta,
+                })
+            retracted_ok = False
+            if parsed.action == 'retract' and parsed.target_id:
+                retracted_ok = self.store.retract(cid, parsed.target_id)
+                rec = None
+            else:
+                rec = self.store.apply(cid, turn_id, 'observe', parsed, oid=oid, origin=eff_origin, audience=eff_audience)
+            if rec and eff_audience == 'user':
+                nudge_hook.remove_nudge(cid, rec['opinion_id'], nudge_dir=self.nudge_dir, platform=platform)
+            if rec and rec.get('priority') == 'risk':
+                self._record_recent_risk(s.cwd or '', set(collector._extract_turn_edited_files(s.tail)), str(rec.get('summary') or ''))
+            pruned = self.store.prune_stale_observe(cid, turn_id) if turn_id else []
+            for poid in pruned:
+                nudge_hook.remove_nudge(cid, poid, nudge_dir=self.nudge_dir, platform=platform)
+            if pruned:
+                trace_log.log_event(
+                    'core', 'observe', 'stale_opinions_pruned',
+                    session_id=cid, turn_id=turn_id, trace_id=trace_id,
+                    data={'opinion_ids': pruned},
+                )
+            self.store.mark_done(cid, turn_id, pkt)
+            if route.mode == 'handin':
+                s.handin_pending = False
+                s.handin_done_sig = handin_sig
+            s.sent_disc_total = len(all_disc)
+            sent_bytes = len(text_in.encode('utf-8'))
+            if is_draft:
+                s.draft_turns += 1
+                s.draft_bytes += sent_bytes
+                s.draft_turn_id = turn_id
+            else:
+                s.turn_turns += 1
+                s.turn_bytes += sent_bytes
+                s.active_turn_id = turn_id
+            ttft_ms = round(float(tr['ttft']) * 1000, 1) if isinstance(tr.get('ttft'), (int, float)) else None
+            total_ms = round((float(tr['total']) if isinstance(tr.get('total'), (int, float)) else (time.perf_counter() - obs_t0)) * 1000, 1)
+            trace_log.log_event(
+                'core', 'observe', 'observe_done',
+                session_id=cid, turn_id=turn_id,
+                opinion_id=str(rec['opinion_id'] if rec else (parsed.target_id or oid)),
+                trace_id=trace_id,
+                data={
+                    'model': model, 'effort': effort or 'follow', 'platform': platform, 'origin': eff_origin, 'audience': eff_audience,
+                    'mode': route.mode, 'handin_forced': handin_forced,
+                    'cwd': s.cwd or '',
+                    'files': sorted(set(collector._extract_turn_edited_files(s.tail))),
+                    'global_probes_len': len(global_probes),
+                    'ttft_ms': ttft_ms, 'total_ms': total_ms,
+                    'usage': tr.get('usage') or {},
+                    'image_count': int(tr.get('image_count', len(new_images))),
+                    'image_fallback': bool(tr.get('image_fallback', False)),
+                    'transient_retry': bool(tr.get('transient_retry', False)),
+                    'raw_output': ''.join(raw_chunks),
+                    'action': parsed.action, 'focus': parsed.focus,
+                    'priority': parsed.priority, 'stance': parsed.stance,
+                    'nudge': parsed.nudge, 'target_id': parsed.target_id,
+                    'quotes': parsed.quotes,
+                    'draft_phrasing': rec['draft_phrasing'] if rec else ('' if not route.allow_phrasing else parsed.draft_phrasing),
+                    'suggested_append': rec['suggested_append'] if rec else ('' if not route.allow_phrasing else parsed.suggested_append),
+                    'opinion_id': rec['opinion_id'] if rec else '',
+                    'revision': rec['revision'] if rec else '',
+                    'summary': rec['summary'] if rec else '',
+                    'body': rec['body'] if rec else '',
+                },
+            )
+            if retracted_ok:
+                for ck in [k for k in self._nudge_cooldown if k[0] == cid and k[2] == str(parsed.target_id)]:
+                    self._nudge_cooldown.pop(ck, None)
+                removed = nudge_hook.remove_nudge(cid, parsed.target_id, nudge_dir=self.nudge_dir, platform=platform)
+                trace_log.log_event('core', 'observe', 'opinion_retracted', session_id=cid, turn_id=turn_id, opinion_id=str(parsed.target_id), trace_id=trace_id, data={'reason': 'self_corrected'})
+                trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid, turn_id=turn_id, opinion_id=str(parsed.target_id), trace_id=trace_id, data={'reason': 'retract', 'removed_from_queue': removed})
+                s.last_event = {
+                    'kind': 'retracted', 'opinion_id': parsed.target_id, 'reason': 'self_corrected', 'ts': time.time(),
+                }
+            elif rec:
+                s.last_event = {
+                    'kind': 'opinion', 'opinion_id': rec['opinion_id'], 'stance': rec['stance'],
+                    'priority': rec['priority'], 'audience': rec.get('audience', 'user'), 'ts': time.time(),
+                }
+                if self.quiet:
+                    skip_reason, main_active = 'skipped_quiet', False
+                elif eff_origin != 'main':
+                    skip_reason, main_active = 'skipped_origin_draft', False
+                elif eff_audience != 'ai':
+                    skip_reason, main_active = 'skipped_audience_user', False
+                elif not route.allow_nudge:
+                    skip_reason, main_active = f'skipped_mode_{route.mode}', False
+                elif not s.tail.in_progress:
+                    skip_reason, main_active = 'skipped_not_in_progress', False
+                elif s.mention_active:
+                    skip_reason, main_active = 'skipped_mention_active', False
+                else:
+                    skip_reason, main_active = '', True
+                self.maybe_nudge(cid, turn_id, rec, parsed.nudge, main_active, skip_reason=skip_reason, trace_id=trace_id, origin=eff_origin, platform=platform)
+            if parsed.focus:
+                s.focus_label = parsed.focus
+            if self._is_fg(cid):
+                self.emit({
+                    'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None,
+                    'delta': '', 'done': True, 'priority': parsed.priority, 'stance': parsed.stance,
+                    **stream_meta,
+                })
+        except asyncio.CancelledError:
+            trace_log.log_event('core', 'observe', 'observe_cancelled', session_id=cid, turn_id=turn_id, trace_id=trace_id, data={'elapsed_ms': round((time.perf_counter() - obs_t0) * 1000, 1)})
+            return
+        except Exception as e:
+            trace_log.log_event(
+                'core', 'observe', 'observe_error',
+                session_id=cid, turn_id=turn_id, trace_id=trace_id,
+                data={'error_type': type(e).__name__, 'error': str(e)[:400], 'elapsed_ms': round((time.perf_counter() - obs_t0) * 1000, 1)},
+            )
+            if gen == s.session_gen:
+                if route.mode == 'handin':
+                    s.handin_pending = False
+                s.focus_label = f'核对暂未完成：{str(e)[:28]}'
+                if self._is_fg(cid):
+                    self.emit({'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None, 'delta': '', 'done': True, **stream_meta})
+        finally:
+            if gen == s.session_gen:
+                s.obs_running = False
+                self._end_op(s)
+                if self._is_fg(cid):
+                    self.emit(self.snapshot_state())
+                elif self._background_risk_sig(self._conv_id()) != self._last_emitted_bg_sig:
+                    snap = self.snapshot_state()
+                    trace_log.log_event(
+                        'core', 'observe', 'background_risks_changed',
+                        session_id=self._conv_id(),
+                        data={'background_risks': snap['status']['background_risks']},
+                    )
+                    self.emit(snap)
+
+    async def handle_ask(self, msg: dict) -> None:
+        prompt = str(msg.get('prompt') or '').strip()
+        if not prompt:
+            return
+        angle = str(msg.get('angle') or 'free')
+        source = str(msg.get('source') or '')
+        extra_meta = {'prompt': prompt, **({'source': source} if source else {})}
+        slot = self._slot()
+        cid = slot.session_id or self._conv_id()
+        tid_ui = str(msg.get('thread_id') or uuid.uuid4().hex[:10])
+        disc = self.discussions.setdefault(cid, {}).setdefault(tid_ui, [])
+        disc.append({'role': 'user', 'content': prompt})
+        oid = uuid.uuid4().hex[:10]
+        gen = slot.session_gen
+        platform = slot.platform or self.session.get('platform', '')
+        model, effort = self._effective_model_effort(slot)
+        trace_id = uuid.uuid4().hex[:12]
+        ask_t0 = time.perf_counter()
+        trace_log.log_event(
+            'core', 'ask', 'ask_start',
+            session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
+            data={'source': source, 'angle': angle, 'prompt': prompt, 'thread_id': tid_ui, 'model': model or '', 'effort': effort or 'follow'},
+        )
+        if not model or platform not in ('Codex', 'AGY'):
+            disc.append({'role': 'assistant', 'content': '当前尚未绑定有效会话，请先切到 Codex 或 AGY 对话。', **extra_meta})
+            trace_log.log_event(
+                'core', 'ask', 'ask_error',
+                session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
+                data={'source': source, 'angle': angle, 'prompt': prompt, 'error_type': 'unbound', 'error': 'no bound session'},
+            )
+            if self._is_fg(cid):
+                self.emit(self.snapshot_state())
+            return
+        self._begin_op(slot)
+        if self._is_fg(cid):
+            self.emit(self.snapshot_state())
+        buf: list[str] = []
+        pending_out = ''
+        in_append = False
+
+        consult_stance = 'diverge' if angle in ('oppose', 'reframe') else 'aligned'
+
+        _consult_markers = (_PHRASING_MARKER, _APPEND_MARKER)
+        def _flush_consult(final: bool) -> str:
+            nonlocal pending_out, in_append
+            if in_append:
+                return ''
+            idx = min((i for mk in _consult_markers if (i := pending_out.find(mk)) >= 0), default=-1)
+            if idx >= 0:
+                emit_txt = pending_out[:idx]
+                pending_out = ''
+                in_append = True
+                return emit_txt
+            if final:
+                emit_txt = pending_out
+                pending_out = ''
+                return emit_txt
+            hold = _safe_marker_hold(pending_out, _consult_markers)
+            if hold == 0:
+                emit_txt = pending_out
+                pending_out = ''
+                return emit_txt
+            if len(pending_out) > hold:
+                emit_txt = pending_out[:-hold]
+                pending_out = pending_out[-hold:]
+                return emit_txt
+            return ''
+
+        try:
+            ctid = slot.consult_threads.get(tid_ui)
+            ask_images: list[dict] = []
+            def _on_delta(chunk: str) -> None:
+                nonlocal pending_out
+                if gen != slot.session_gen:
+                    return
+                buf.append(chunk)
+                pending_out += chunk
+                if out := _flush_consult(False):
+                    if self._is_fg(cid):
+                        self.emit({
+                            'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
+                            'delta': out, 'done': False, 'priority': 'normal', 'stance': consult_stance,
+                        })
+
+            if platform == 'Codex':
+                cch = await self._ensure_codex(slot.profile)
+                if ctid is None:
+                    ctid = await cch.open_thread(model, CONSULT_CONTRACT)
+                    slot.consult_threads[tid_ui] = ctid
+                    facts = collector.collect_facts(slot.cwd, slot.tail)
+                    ask_images = list(slot.tail.image_items[-2:])
+                    active_ops = self.store.list_sorted(cid)
+                    ctx = collector.build_initial_packet(slot.tail, facts, self.store.rejected.get(cid), active_opinions=active_ops)
+                    full_q = f"【视角】{angle}\n\n{ctx}\n\n【用户提问】\n{prompt}"
+                else:
+                    full_q = f"【视角】{angle}\n\n【用户追问】\n{prompt}"
+                ask_eff_kw = {'effort': effort} if effort is not None else {}
+                ask_res = await cch.run_turn(ctid, model, full_q, _on_delta, low_effort=False, images=ask_images, **ask_eff_kw)
+            else:
+                ach = await self._ensure_agy()
+                ask_eff_kw = {'effort': effort} if effort is not None else {}
+                if ctid is None:
+                    ctid = await ach.open_session(model, force_low=False, **ask_eff_kw)
+                    slot.consult_threads[tid_ui] = ctid
+                    facts = collector.collect_facts(slot.cwd, slot.tail)
+                    ask_images = list(slot.tail.image_items[-2:])
+                    active_ops = self.store.list_sorted(cid)
+                    ctx = collector.build_initial_packet(slot.tail, facts, self.store.rejected.get(cid), active_opinions=active_ops)
+                    full_q = CONSULT_CONTRACT + '\n\n' + f"【视角】{angle}\n\n{ctx}\n\n【用户提问】\n{prompt}"
+                else:
+                    full_q = f"【视角】{angle}\n\n【用户追问】\n{prompt}"
+                ask_res = await ach.run_turn(ctid, model, full_q, _on_delta, force_low=False, images=ask_images, **ask_eff_kw)
+                if isinstance(ask_res, dict) and ask_res.get('sid') and ask_res['sid'] != ctid:
+                    slot.consult_threads[tid_ui] = ask_res['sid']
+            if gen != slot.session_gen:
+                return
+            ar = ask_res if isinstance(ask_res, dict) else {}
+            if tail := _flush_consult(True):
+                if self._is_fg(cid):
+                    self.emit({
+                        'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
+                        'delta': tail, 'done': False, 'priority': 'normal', 'stance': consult_stance,
+                    })
+            reply = ''.join(buf).strip()
+            parts = re.split(r'\n---(PHRASING|APPEND)---\s*\n?', reply)
+            body = parts[0].strip()
+            phrasing, append = '', ''
+            for i in range(1, len(parts) - 1, 2):
+                if parts[i] == 'PHRASING':
+                    phrasing = parts[i + 1].strip()
+                elif parts[i] == 'APPEND':
+                    append = parts[i + 1].strip()
+            eff_phrasing = phrasing or append
+            linked_oid = None
+            if eff_phrasing:
+                summary = body.split('\n', 1)[0].strip()
+                self.store.apply(cid, slot.tail.turn_id, 'consult', ParseResult('opinion', oid, 'normal', summary, body, [], eff_phrasing, draft_phrasing=eff_phrasing), oid=oid, origin='consult', audience='user')
+                linked_oid = oid
+            disc.append({'role': 'assistant', 'content': body, **({'opinion_id': linked_oid} if linked_oid else {}), **extra_meta})
+            ttft_ms = round(float(ar['ttft']) * 1000, 1) if isinstance(ar.get('ttft'), (int, float)) else None
+            total_ms = round((float(ar['total']) if isinstance(ar.get('total'), (int, float)) else (time.perf_counter() - ask_t0)) * 1000, 1)
+            trace_log.log_event(
+                'core', 'ask', 'ask_done',
+                session_id=cid, turn_id=slot.tail.turn_id, opinion_id=linked_oid or oid, trace_id=trace_id,
+                data={
+                    'source': source, 'angle': angle, 'prompt': prompt, 'reply': body,
+                    'model': model or '', 'effort': effort or 'follow',
+                    'linked_opinion_id': linked_oid or '', 'draft_phrasing': eff_phrasing, 'suggested_append': eff_phrasing,
+                    'ttft_ms': ttft_ms, 'total_ms': total_ms, 'usage': ar.get('usage') or {},
+                    'image_count': int(ar.get('image_count', len(ask_images))),
+                    'image_fallback': bool(ar.get('image_fallback', False)),
+                    'transient_retry': bool(ar.get('transient_retry', False)),
+                },
+            )
+            if cid in self.slots:
+                slot.main_dirty = True
+                self._mark_dirty(slot)
+            if self._is_fg(cid):
+                self.emit({
+                    'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
+                    'delta': '', 'done': True, 'priority': 'normal', 'stance': consult_stance,
+                })
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            trace_log.log_event(
+                'core', 'ask', 'ask_error',
+                session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
+                data={'source': source, 'angle': angle, 'prompt': prompt, 'error_type': type(e).__name__, 'error': str(e)[:400]},
+            )
+            if gen == slot.session_gen:
+                disc.append({'role': 'assistant', 'content': f'本次讨论未完成：{e}', **extra_meta})
+                if self._is_fg(cid):
+                    self.emit({'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui, 'delta': '', 'done': True})
+        finally:
+            if gen == slot.session_gen:
+                self._end_op(slot)
+                if self._is_fg(cid):
+                    self.emit(self.snapshot_state())
+                elif self._background_risk_sig(self._conv_id()) != self._last_emitted_bg_sig:
+                    snap = self.snapshot_state()
+                    trace_log.log_event(
+                        'core', 'observe', 'background_risks_changed',
+                        session_id=self._conv_id(),
+                        data={'background_risks': snap['status']['background_risks']},
+                    )
+                    self.emit(snap)
+
+
+async def run_stdio_loop() -> None:
+    def emit(obj: dict) -> None:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\n')
+        sys.stdout.flush()
+    trace_log.log_event('core', 'lifecycle', 'engine_start', data={'log_level': trace_log.get_log_level()})
+    engine = CompanionEngine(emit)
+    try:
+        engine.discover_background_sessions()
+    except Exception:
+        pass
+    emit(engine.snapshot_state())
+    pending: set[asyncio.Task] = set()
+    stop_poll = asyncio.Event()
+
+    async def _poll_loop() -> None:
+        while not stop_poll.is_set():
+            try:
+                await asyncio.wait_for(stop_poll.wait(), timeout=POLL_INTERVAL_S)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await engine.poll_tick()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
+
+    poll_task = asyncio.create_task(_poll_loop())
+    loop = asyncio.get_running_loop()
+    try:
+        while raw := await loop.run_in_executor(None, sys.stdin.readline):
+            if not raw.strip():
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            mtype = msg.get('type')
+            if mtype == 'control':
+                engine.handle_control(msg)
+            elif mtype == 'snapshot':
+                await engine.bind_snapshot(msg)
+            elif mtype == 'adopt':
+                engine.handle_adopt(msg)
+            elif mtype == 'complete_accept':
+                engine.handle_complete_accept(msg)
+            elif mtype == 'review_draft':
+                engine.handle_review_draft(msg)
+            elif mtype == 'undo':
+                engine.handle_undo(msg)
+            elif mtype == 'ask':
+                task = asyncio.create_task(engine.handle_ask(msg))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+    finally:
+        stop_poll.set()
+        poll_task.cancel()
+        await asyncio.gather(poll_task, return_exceptions=True)
+        slot_tasks = [s.obs_task for s in engine.slots.values() if s.obs_task and not s.obs_task.done()]
+        all_tasks = list(pending) + list(engine._bg_tasks) + slot_tasks
+        if all_tasks:
+            await asyncio.gather(*all_tasks, return_exceptions=True)
+        for ch in list(engine.codex_channels.values()) + ([engine.agy] if engine.agy is not None else []):
+            try:
+                await ch.close()
+            except Exception:
+                pass
+        trace_log.log_event('core', 'lifecycle', 'engine_stop', session_id=engine._conv_id(), data={'slot_count': len(engine.slots)})
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    asyncio.run(run_stdio_loop())
