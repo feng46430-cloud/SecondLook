@@ -1114,6 +1114,7 @@ class CompanionEngine:
             self._invalidate_platform_threads('AGY')
         if codex_changed:
             self._invalidate_platform_threads('Codex')
+        route_groups_reset: list[str] = []
         if isinstance(msg.get('task_routes'), dict):
             incoming = msg['task_routes']
             changed_groups: set[str] = set()
@@ -1132,6 +1133,7 @@ class CompanionEngine:
                             changed_groups.add('draft')
                         elif mode == 'consult':
                             changed_groups.add('consult')
+            route_groups_reset = sorted(changed_groups)
             for grp in changed_groups:
                 self._invalidate_route_group(grp)
         dismiss_oid = msg.get('dismiss_opinion_id')
@@ -1153,6 +1155,8 @@ class CompanionEngine:
                 'agy_model': self.agy_model, 'agy_effort': self.agy_effort,
                 'codex_model': self.codex_model, 'codex_effort': self.codex_effort,
                 'agy_threads_reset': agy_changed, 'codex_threads_reset': codex_changed,
+                'task_routes': {m: dict(self.task_routes[m]) for m in TASK_ROUTE_MODES},
+                'route_groups_reset': route_groups_reset,
             },
         )
         self.emit(self.snapshot_state())

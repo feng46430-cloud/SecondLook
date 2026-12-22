@@ -2918,7 +2918,16 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             eng.session = {'id': 'rt-src', 'platform': 'AGY', 'title': 'RT', 'bound': True}
             companion.collector.tail_session('AGY', str(log), slot.tail)
 
-            with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]), \
+            ctrl_events: list[dict] = []
+            _orig_log_event = companion.trace_log.log_event
+
+            def _cap_log(src, cat, ev, *args, **kwargs):
+                if ev == 'control_changed':
+                    ctrl_events.append(dict(kwargs.get('data') or {}))
+                return _orig_log_event(src, cat, ev, *args, **kwargs)
+
+            with mock.patch.object(companion.trace_log, 'log_event', side_effect=_cap_log), \
+                 mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]), \
                  mock.patch.object(eng, '_codex_catalog', return_value=[
                      {'id': 'gpt-6.2-sol', 'name': 'GPT-6.2-Sol', 'efforts': ['low', 'medium', 'high']},
                      {'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['low', 'medium', 'high']},
@@ -2931,6 +2940,8 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                         'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
                     },
                 })
+                self.assertEqual(ctrl_events[-1]['task_routes']['realtime'], {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'})
+                self.assertIn('main', ctrl_events[-1]['route_groups_reset'])
                 with log.open('a', encoding='utf-8') as f:
                     f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/core_fix.py'}}]}) + '\n')
                     f.write(json.dumps({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'edited'}) + '\n')
@@ -2960,6 +2971,8 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
 
                 prev_main_tracks = dict(slot.route_tracks)
                 eng.handle_control({'task_routes': {'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'}}})
+                self.assertEqual(ctrl_events[-1]['task_routes']['realtime']['effort'], 'medium')
+                self.assertEqual(ctrl_events[-1]['route_groups_reset'], [])
                 self.assertEqual(set(slot.route_tracks.keys()), set(prev_main_tracks.keys()))
                 eng.handle_control({'task_routes': {'consult': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'}}})
                 self.assertEqual(slot.consult_threads, {})
