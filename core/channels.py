@@ -14,6 +14,9 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import locator
+import trace_log
+
+AGY_TURN_TIMEOUT_S = 120
 
 CODEX_OFF = (
     'hooks', 'plugins', 'apps', 'memories', 'browser_use', 'code_mode_host',
@@ -320,6 +323,7 @@ class AgyChannel:
             self.proc = None
             self._initialized = False
             self._fail_pending('channel_restarting')
+            self._session_effort.clear()
             groot = Path(self.gem_dir.name)
             (groot / 'config').mkdir(parents=True, exist_ok=True)
             (groot / 'antigravity-cli').mkdir(parents=True, exist_ok=True)
@@ -542,11 +546,14 @@ class AgyChannel:
             try:
                 await self._call('session/set_config_option', {'sessionId': cur_sid, 'configId': 'thought_level', 'value': eff_req}, 15)
                 self._session_effort[cur_sid] = eff_req
-            except Exception:
-                pass
+            except Exception as e:
+                trace_log.log_event(
+                    'core', 'channel', 'agy_effort_switch_failed',
+                    data={'sid': cur_sid, 'effort': eff_req, 'error_type': type(e).__name__, 'error': str(e)[:200]},
+                )
         try:
             try:
-                res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, 90)
+                res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, AGY_TURN_TIMEOUT_S)
             except RuntimeError as e:
                 if any(k in str(e).lower() for k in _AGY_TRANSIENT):
                     self._chunks.pop(cur_sid, None)
@@ -559,7 +566,7 @@ class AgyChannel:
                     self._chunks[cur_sid] = _make_cb(attempt_chunks)
                     if eff_req in locator.VALID_EFFORTS:
                         self._session_effort[cur_sid] = eff_req
-                    res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, 90)
+                    res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': full_prompt}, AGY_TURN_TIMEOUT_S)
                 elif encoded_count > 0:
                     self._chunks.pop(cur_sid, None)
                     attempt_chunks = []
@@ -568,7 +575,7 @@ class AgyChannel:
                     image_fallback = True
                     sent_images = 0
                     self._chunks[cur_sid] = _make_cb(attempt_chunks)
-                    res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': text_only_prompt}, 90)
+                    res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': text_only_prompt}, AGY_TURN_TIMEOUT_S)
                 else:
                     raise
         finally:
@@ -599,5 +606,6 @@ class AgyChannel:
                 except Exception:
                     proc.kill()
             self._fail_pending('channel_closed')
+            self._session_effort.clear()
             shutil.rmtree(self.work_dir.name, ignore_errors=True)
             shutil.rmtree(self.gem_dir.name, ignore_errors=True)

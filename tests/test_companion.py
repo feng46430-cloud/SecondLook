@@ -3175,5 +3175,98 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(snap['status']['model_config']['task_routes'].keys()), {'AGY', 'Codex'})
 
 
+    async def test_agy_channel_clears_effort_cache_and_logs_effort_switch_failure(self):
+        self.assertGreaterEqual(channels.AGY_TURN_TIMEOUT_S, 120)
+        ch = channels.AgyChannel()
+        try:
+            ch._session_effort['sid-1'] = 'low'
+            await ch.close()
+            self.assertEqual(ch._session_effort, {})
+
+            ch = channels.AgyChannel()
+            ch._session_effort['sid-2'] = 'low'
+            logged: list[tuple[str, dict]] = []
+            timeouts: list[float] = []
+
+            async def _fake_call(method, params, timeout=30):
+                if method == 'session/set_config_option':
+                    raise RuntimeError('effort switch unsupported')
+                if method == 'session/prompt':
+                    timeouts.append(timeout)
+                    return {'result': {'usage': {}}}
+                return {'result': {}}
+
+            with mock.patch.object(ch, '_call', side_effect=_fake_call), \
+                 mock.patch.object(channels.trace_log, 'log_event', side_effect=lambda src, cat, ev, *a, **kw: logged.append((ev, dict(kw.get('data') or {})))):
+                res = await ch.run_turn('sid-2', 'gemini-4-neon-high', 'hi', lambda _: None, effort='high')
+            self.assertEqual(res['sid'], 'sid-2')
+            self.assertEqual(timeouts, [channels.AGY_TURN_TIMEOUT_S])
+            self.assertEqual(ch._session_effort['sid-2'], 'low')
+            ev_names = [e for e, _ in logged]
+            self.assertIn('agy_effort_switch_failed', ev_names)
+            ev_data = dict(logged)['agy_effort_switch_failed']
+            self.assertEqual(ev_data['sid'], 'sid-2')
+            self.assertEqual(ev_data['effort'], 'high')
+            self.assertEqual(ev_data['error_type'], 'RuntimeError')
+        finally:
+            await ch.close()
+
+    async def test_cross_platform_codex_reuses_active_codex_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
+            s_agy = companion.SessionSlot(session_id='cp-agy', platform='AGY', title='AGY', model='gemini-4-neon-high')
+            eng.slots = {'cp-agy': s_agy}
+            self.assertIsNone(eng._resolve_codex_profile(s_agy))
+
+            s_cdx_old = companion.SessionSlot(
+                session_id='cp-cdx-1', platform='Codex', title='Old', model='gpt-6.2-sol',
+                profile='.codex-old', last_activity_at=10.0,
+            )
+            s_cdx_active = companion.SessionSlot(
+                session_id='cp-cdx-2', platform='Codex', title='Active', model='gpt-6.2-sol',
+                profile='.codex-active', last_activity_at=100.0,
+            )
+            eng.slots['cp-cdx-1'] = s_cdx_old
+            eng.slots['cp-cdx-2'] = s_cdx_active
+            self.assertEqual(eng._resolve_codex_profile(s_agy), '.codex-active')
+            self.assertEqual(eng._resolve_codex_profile(s_cdx_old), '.codex-old')
+
+            ensured_profiles: list[str | None] = []
+            orig_ensure = eng._ensure_codex
+
+            class _FakeCdx:
+                async def open_thread(self, model, contract):
+                    return 'cdx-reuse-t1'
+                async def run_turn(self, tid, model, text, on_delta, *, low_effort=False, effort=None, images=None):
+                    on_delta('跨平台答复。')
+                    return {'ttft': 0.01, 'total': 0.02, 'usage': {}}
+
+            async def _spy_ensure(profile=None):
+                ensured_profiles.append(profile)
+                if profile not in eng.codex_channels:
+                    eng.codex_channels[profile] = _FakeCdx()
+                return eng.codex_channels[profile]
+
+            eng._ensure_codex = _spy_ensure
+            eng.session = {'id': 'cp-agy', 'platform': 'AGY', 'title': 'AGY', 'bound': True}
+            with mock.patch.object(eng, '_codex_catalog', return_value=[{'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['high']}]):
+                eng.handle_control({'task_routes': {'AGY': {'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}}}})
+                await eng.handle_ask({'prompt': '跨平台复用账号', 'angle': 'free', 'thread_id': 'c-prof'})
+            self.assertEqual(ensured_profiles, ['.codex-active'])
+            self.assertNotIn(None, eng.codex_channels)
+            self.assertIn('.codex-active', eng.codex_channels)
+            s_cdx_default = companion.SessionSlot(
+                session_id='cp-cdx-def', platform='Codex', title='Def', model='gpt-6.2-sol',
+                profile=None, last_activity_at=200.0,
+            )
+            eng.slots['cp-cdx-def'] = s_cdx_default
+            self.assertIsNone(eng._resolve_codex_profile(s_agy))
+            with mock.patch.object(eng, '_codex_catalog', return_value=[{'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['high']}]):
+                await eng.handle_ask({'prompt': '切回默认账号', 'angle': 'free', 'thread_id': 'c-prof'})
+            self.assertEqual(ensured_profiles, ['.codex-active', None])
+            self.assertEqual(eng.slots['cp-agy'].consult_meta['c-prof'], ('Codex', 'gpt-6.3-astra'))
+            eng._ensure_codex = orig_ensure
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -939,6 +939,17 @@ class CompanionEngine:
             prov = self._infer_provider_for_model(model, slot)
         return {'provider': prov, 'model': model, 'effort': eff}
 
+    def _resolve_codex_profile(self, slot: SessionSlot | None) -> str | None:
+        if slot is not None and (slot.platform or '') == 'Codex':
+            return slot.profile
+        best_profile: str | None = None
+        best_activity = -1.0
+        for s in self.slots.values():
+            if (s.platform or '') == 'Codex' and s.last_activity_at >= best_activity:
+                best_activity = s.last_activity_at
+                best_profile = s.profile or None
+        return best_profile
+
     def _resolve_task_route(self, mode: str, slot: SessionSlot | None = None) -> tuple[str, str | None, str | None]:
         s = slot or self._slot()
         source_platform = s.platform or str(self.session.get('platform') or '')
@@ -970,7 +981,7 @@ class CompanionEngine:
                 eff_model_ov = base_model
             fam, eff, label = locator.resolve_agy_model_effort(base_model, eff_model_ov, eff_ov, cat)
             return 'AGY', (label or fam or base_model or None), eff
-        cdx_profile = s.profile if source_platform == 'Codex' else None
+        cdx_profile = self._resolve_codex_profile(s)
         cat = self._codex_catalog(cdx_profile)
         base_model = s.model if source_platform == 'Codex' else (str(cat[0]['id']) if cat else '')
         eff_model_ov = model_ov
@@ -1916,6 +1927,10 @@ class CompanionEngine:
             sp = locator.split_agy_model(track_model_key, force_low=False)
             if sp:
                 track_model_key = sp[0]
+        elif exec_provider == 'Codex' and source_platform != 'Codex':
+            cp = self._resolve_codex_profile(s)
+            if cp:
+                track_model_key = f'{track_model_key}@{cp}'
         track_key = (track_group, exec_provider, track_model_key)
         track = s.route_tracks.get(track_key)
         same_group_keys = [k for k in s.route_tracks if k[0] == track_group]
@@ -2061,7 +2076,7 @@ class CompanionEngine:
 
         ran_model_call = False
         try:
-            cdx_profile = s.profile if source_platform == 'Codex' else None
+            cdx_profile = self._resolve_codex_profile(s)
             if exec_provider == 'Codex':
                 cch = await self._ensure_codex(cdx_profile)
                 if gen != s.session_gen:
@@ -2248,7 +2263,12 @@ class CompanionEngine:
             trace_log.log_event(
                 'core', 'observe', 'observe_error',
                 session_id=cid, turn_id=turn_id, trace_id=trace_id,
-                data={'error_type': type(e).__name__, 'error': str(e)[:400], 'elapsed_ms': round((time.perf_counter() - obs_t0) * 1000, 1)},
+                data={
+                    'error_type': type(e).__name__, 'error': str(e)[:400],
+                    'elapsed_ms': round((time.perf_counter() - obs_t0) * 1000, 1),
+                    'exec_provider': exec_provider,
+                    **({'codex_profile': self._resolve_codex_profile(s)} if exec_provider == 'Codex' else {}),
+                },
             )
             if gen == s.session_gen:
                 if route.mode == 'handin':
@@ -2343,7 +2363,13 @@ class CompanionEngine:
             return ''
 
         try:
-            consult_key = (exec_provider, str(model or ''))
+            cdx_profile_ask = self._resolve_codex_profile(slot) if exec_provider == 'Codex' else None
+            consult_key_model = (
+                f'{model or ""}@{cdx_profile_ask}'
+                if (exec_provider == 'Codex' and source_platform != 'Codex' and cdx_profile_ask)
+                else str(model or '')
+            )
+            consult_key = (exec_provider, consult_key_model)
             ctid = slot.consult_threads.get(tid_ui)
             if ctid is not None and slot.consult_meta.get(tid_ui) not in (None, consult_key):
                 ctid = None
@@ -2362,8 +2388,7 @@ class CompanionEngine:
                         })
 
             if exec_provider == 'Codex':
-                cdx_profile = slot.profile if source_platform == 'Codex' else None
-                cch = await self._ensure_codex(cdx_profile)
+                cch = await self._ensure_codex(cdx_profile_ask)
                 if ctid is None:
                     ctid = await cch.open_thread(model, CONSULT_CONTRACT)
                     slot.consult_threads[tid_ui] = ctid
@@ -2449,7 +2474,12 @@ class CompanionEngine:
             trace_log.log_event(
                 'core', 'ask', 'ask_error',
                 session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
-                data={'source': source, 'angle': angle, 'prompt': prompt, 'error_type': type(e).__name__, 'error': str(e)[:400]},
+                data={
+                    'source': source, 'angle': angle, 'prompt': prompt,
+                    'error_type': type(e).__name__, 'error': str(e)[:400],
+                    'exec_provider': exec_provider,
+                    **({'codex_profile': self._resolve_codex_profile(slot)} if exec_provider == 'Codex' else {}),
+                },
             )
             if gen == slot.session_gen:
                 disc.append({'role': 'assistant', 'content': f'本次讨论未完成：{e}', **extra_meta})
