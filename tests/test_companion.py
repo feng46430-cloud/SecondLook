@@ -2149,7 +2149,8 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             ch._read = _wrapped_read
             ch._call = _fake_call
             try:
-                with mock.patch('channels.asyncio.create_subprocess_exec', side_effect=_fake_exec):
+                with mock.patch('channels.asyncio.create_subprocess_exec', side_effect=_fake_exec), \
+                     mock.patch.object(companion.locator, 'agy_cli_path', return_value='fake-agy'):
                     with self.assertRaisesRegex(RuntimeError, 'init failed once'):
                         await ch.start()
                     self.assertIsNone(ch.proc)
@@ -2354,7 +2355,8 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             return {'result': {}}
 
         ach._call = _fast_init
-        with mock.patch('channels.asyncio.create_subprocess_exec', side_effect=_slow_exec):
+        with mock.patch('channels.asyncio.create_subprocess_exec', side_effect=_slow_exec), \
+             mock.patch.object(companion.locator, 'agy_cli_path', return_value='fake-agy'):
             t_start = asyncio.create_task(ach.start())
             await asyncio.sleep(0.01)
             t_close = asyncio.create_task(ach.close())

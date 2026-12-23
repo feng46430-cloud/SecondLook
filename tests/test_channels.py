@@ -3,6 +3,7 @@ import asyncio
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'core'))
 import channels
@@ -269,7 +270,8 @@ class AgyObserverZeroToolAgentTests(unittest.IsolatedAsyncioTestCase):
         ch._read = _fake_read
         ch._call = _fake_call
         try:
-            await ch.start()
+            with mock.patch.object(channels.locator, 'agy_cli_path', return_value='fake-agy'):
+                await ch.start()
             groot = Path(ch.gem_dir.name)
             agent_file = groot / 'config' / 'agents' / 'observer.md'
             settings_file = groot / 'antigravity-cli' / 'settings.json'
