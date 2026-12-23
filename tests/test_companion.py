@@ -2149,8 +2149,11 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             ch._read = _wrapped_read
             ch._call = _fake_call
             try:
-                with mock.patch('channels.asyncio.create_subprocess_exec', side_effect=_fake_exec), \
-                     mock.patch.object(companion.locator, 'agy_cli_path', return_value='fake-agy'):
+                with tempfile.TemporaryDirectory() as fake_home, \
+                     mock.patch('channels.asyncio.create_subprocess_exec', side_effect=_fake_exec), \
+                     mock.patch.object(companion.locator, 'agy_cli_path', return_value='fake-agy'), \
+                     mock.patch.object(companion.locator, 'codex_home', return_value=Path(fake_home)), \
+                     mock.patch.object(companion.locator, 'codex_cli_path', return_value='fake-codex'):
                     with self.assertRaisesRegex(RuntimeError, 'init failed once'):
                         await ch.start()
                     self.assertIsNone(ch.proc)
