@@ -1,12 +1,9 @@
 """Bounded shoulder-tap nudge queue and dual-platform Hook adapter with trace logging."""
-import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 import time
-import uuid
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -60,11 +57,13 @@ def _platform_matches(item_platform: str | None, req_platform: str | None) -> bo
 
 
 def _item_fp(opinion_id: str, level: str, summary: str, evidence: str) -> str:
+    import hashlib
     raw = json.dumps([str(opinion_id), _norm_level(level), str(summary), str(evidence)], ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]
 
 
 def _atomic_write_json(path: Path, data) -> None:
+    import uuid
     tmp = path.parent / f'.{uuid.uuid4().hex}.tmp'
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
@@ -131,6 +130,9 @@ def write_nudge_detailed(
     level: str = 'soft',
     revision: str = '',
     platform: str = '',
+    *,
+    enqueued_tool_count: int | None = None,
+    observe_elapsed_ms: float | None = None,
 ) -> dict:
     """Atomically enqueue/update a shoulder-tap note in its platform+session bucket file."""
     d = _dir(nudge_dir)
@@ -161,6 +163,10 @@ def write_nudge_detailed(
         'ttl_seconds': ttl_seconds,
         'fp': fp,
     }
+    if enqueued_tool_count is not None:
+        new_item['enqueued_tool_count'] = int(enqueued_tool_count)
+    if observe_elapsed_ms is not None:
+        new_item['observe_elapsed_ms'] = round(float(observe_elapsed_ms), 1)
 
     evicted: list[str] = []
     existing_idx = next((i for i, it in enumerate(items) if it.get('opinion_id') == opinion_id), None)
@@ -209,13 +215,32 @@ def write_nudge(
     level: str = 'soft',
     revision: str = '',
     platform: str = '',
+    *,
+    enqueued_tool_count: int | None = None,
+    observe_elapsed_ms: float | None = None,
 ) -> bool:
     """Atomically enqueue or update a shoulder-tap note deduped by content fingerprint (max 3 queued)."""
     return bool(write_nudge_detailed(
         session_id, turn_id, opinion_id, summary, evidence,
         ttl_seconds=ttl_seconds, nudge_dir=nudge_dir, level=level,
         revision=revision, platform=platform,
+        enqueued_tool_count=enqueued_tool_count,
+        observe_elapsed_ms=observe_elapsed_ms,
     )['ok'])
+
+
+def list_receipt_files(nudge_dir: Path | str | None = None) -> list[Path]:
+    """List pending *.rcpt-*.json files in nudge_dir in one directory scan (fail-open)."""
+    d = Path(nudge_dir) if nudge_dir is not None else DEFAULT_NUDGE_DIR
+    if not d.is_dir():
+        return []
+    try:
+        return sorted(
+            p for p in d.iterdir()
+            if p.is_file() and p.name.endswith('.json') and '.rcpt-' in p.name
+        )
+    except OSError:
+        return []
 
 
 def record_sent_receipts(
@@ -227,6 +252,7 @@ def record_sent_receipts(
     nudge_dir: Path | str | None = None,
 ) -> Path | None:
     """Persist metadata-only sent receipts after hook stdout write+flush succeeds."""
+    import uuid
     now_ts = time.time()
     items = []
     for n in notes:
@@ -238,14 +264,31 @@ def record_sent_receipts(
         item_plat = str(n.get('platform') or '')
         if platform and not _platform_matches(item_plat, platform):
             continue
-        items.append({
+        rcpt_it: dict = {
             'opinion_id': oid,
             'turn_id': str(n.get('turn_id') or fallback_turn_id or ''),
             'revision': str(n.get('revision') or ''),
             'platform': str(platform or item_plat or ''),
             'phase': 'sent',
             'sent_at': now_ts,
-        })
+            'level': _norm_level(n.get('level')),
+        }
+        if n.get('created_at') is not None:
+            try:
+                rcpt_it['queue_wait_ms'] = round(max(0.0, (now_ts - float(n['created_at'])) * 1000.0), 1)
+            except (TypeError, ValueError):
+                pass
+        if n.get('enqueued_tool_count') is not None:
+            try:
+                rcpt_it['enqueued_tool_count'] = int(n['enqueued_tool_count'])
+            except (TypeError, ValueError):
+                pass
+        if n.get('observe_elapsed_ms') is not None:
+            try:
+                rcpt_it['observe_elapsed_ms'] = round(float(n['observe_elapsed_ms']), 1)
+            except (TypeError, ValueError):
+                pass
+        items.append(rcpt_it)
     if not items:
         return None
     d = _dir(nudge_dir)
@@ -254,28 +297,35 @@ def record_sent_receipts(
     return rcpt_path
 
 
-def drain_nudge_receipts(session_id: str, nudge_dir: Path | str | None = None, *, platform: str = '') -> list[dict]:
+def drain_nudge_receipts(
+    session_id: str,
+    nudge_dir: Path | str | None = None,
+    *,
+    platform: str = '',
+    prefetched_files: list[Path] | None = None,
+) -> list[dict]:
     """Atomically claim and drain fresh sent receipts for platform+session (with legacy flat-file compat)."""
+    if prefetched_files is not None and not prefetched_files:
+        return []
     d = _dir(nudge_dir)
     safe_sid = _safe_name(session_id)
     legacy_prefix = f'{safe_sid}.rcpt-'
     plat_prefix = f'{_bucket_stem(session_id, platform)}.rcpt-' if _norm_platform(platform) else ''
     now_ts = time.time()
     out: list[dict] = []
-    try:
-        candidates: list[Path] = []
-        for p in sorted(d.iterdir()):
-            if not (p.is_file() and p.name.endswith('.json') and '.rcpt-' in p.name):
-                continue
-            if plat_prefix:
-                if p.name.startswith(plat_prefix) or p.name.startswith(legacy_prefix):
-                    candidates.append(p)
-            else:
-                stem_before_rcpt = p.name.split('.rcpt-', 1)[0]
-                if stem_before_rcpt == safe_sid or stem_before_rcpt.endswith(f'.{safe_sid}'):
-                    candidates.append(p)
-    except OSError:
+    source_files = prefetched_files if prefetched_files is not None else list_receipt_files(d)
+    candidates: list[Path] = []
+    for p in source_files:
+        if plat_prefix:
+            if p.name.startswith(plat_prefix) or p.name.startswith(legacy_prefix):
+                candidates.append(p)
+        else:
+            stem_before_rcpt = p.name.split('.rcpt-', 1)[0]
+            if stem_before_rcpt == safe_sid or stem_before_rcpt.endswith(f'.{safe_sid}'):
+                candidates.append(p)
+    if not candidates:
         return out
+    import uuid
     for path in candidates:
         is_legacy = path.name.startswith(legacy_prefix)
         claim = d / f'.claim-rcpt-{uuid.uuid4().hex}.json'
@@ -310,6 +360,7 @@ def drain_nudge_receipts(session_id: str, nudge_dir: Path | str | None = None, *
 def _remove_from_file(target: Path, session_id: str, opinion_id: str, platform: str) -> bool:
     if not target.is_file():
         return False
+    import uuid
     claim = target.parent / f'.claim-{uuid.uuid4().hex}.json'
     try:
         os.replace(target, claim)
@@ -382,6 +433,7 @@ def clear_session_nudges(session_id: str, nudge_dir: Path | str | None = None, *
             pass
         legacy = _note_path(d, session_id, '')
         if legacy.is_file():
+            import uuid
             claim = d / f'.claim-{uuid.uuid4().hex}.json'
             try:
                 os.replace(legacy, claim)
@@ -419,6 +471,7 @@ def _consume_from_file(
 ) -> dict:
     if not target.is_file():
         return {'queue_exists': False, 'delivered': [], 'dropped': [], 'kept_count': 0}
+    import uuid
     claim = target.parent / f'.claim-{uuid.uuid4().hex}.json'
     try:
         os.replace(target, claim)
@@ -503,22 +556,65 @@ def consume_nudge(session_id: str, active_turn_id: str | None = None,
 
 def format_nudge_context(notes: list[dict]) -> str:
     blocks = []
+    has_hard = False
     for note in notes:
-        lvl_label = '高危核查' if _norm_level(note.get('level')) == 'hard' else '轻提示'
+        is_hard = _norm_level(note.get('level')) == 'hard'
+        if is_hard:
+            has_hard = True
+        lvl_label = '高危核查' if is_hard else '轻提示'
         blocks.append(
             f"[{note.get('opinion_id', '')} | {lvl_label}]\n"
             f"要点：{note.get('summary', '')}\n"
             f"一手依据：{note.get('evidence', '')}"
         )
+    if has_hard:
+        tail = '\n说明：这里存在高危疑点，请先对照一手事实核查，不要直接跳过；属实立即修正，若判定不适用请用一句一手证据简短说明依据后再继续。'
+    else:
+        tail = '\n说明：请先对照一手事实核实该疑点，属实立即采纳或修正；仅在确认与当前事实不符时才跳过，无需额外解释。'
     return (
         '[SecondLook 轻拍肩提醒]\n'
         + '\n\n'.join(blocks)
-        + '\n说明：以上为另想的独立观察参考，不具强制力。请结合当前真实上下文自行核验，认为有价值则顺手采纳或纠偏，若不适用或与当前事实不符可直接忽略。'
+        + tail
     )
 
 
 def format_hook_output(note: dict) -> dict:
     return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': format_nudge_context([note])}}
+
+
+def _parse_cli_args(argv: list[str]) -> tuple[str, str | None, str | None] | None:
+    hook = ''
+    event: str | None = None
+    nudge_dir: str | None = None
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == '--hook' and i + 1 < n:
+            hook = argv[i + 1]
+            i += 2
+        elif tok.startswith('--hook='):
+            hook = tok.split('=', 1)[1]
+            i += 1
+        elif tok == '--event' and i + 1 < n:
+            event = argv[i + 1]
+            i += 2
+        elif tok.startswith('--event='):
+            event = tok.split('=', 1)[1]
+            i += 1
+        elif tok == '--nudge-dir' and i + 1 < n:
+            nudge_dir = argv[i + 1]
+            i += 2
+        elif tok.startswith('--nudge-dir='):
+            nudge_dir = tok.split('=', 1)[1]
+            i += 1
+        else:
+            return None
+    if hook not in ('codex', 'agy'):
+        return None
+    if event is not None and event not in ('pre_invocation', 'post_tool', 'stop'):
+        return None
+    return hook, event, nudge_dir
 
 
 def main() -> int:
@@ -538,13 +634,11 @@ def main() -> int:
                     data={'reason': flag, 'elapsed_ms': round((time.perf_counter() - t0) * 1000, 2)},
                 )
                 return 0
-        ap = argparse.ArgumentParser()
-        ap.add_argument('--hook', choices=('codex', 'agy'), required=True)
-        ap.add_argument('--event', choices=('pre_invocation', 'post_tool', 'stop'), default=None)
-        ap.add_argument('--nudge-dir', default=None)
-        args = ap.parse_args()
-        hook_name = args.hook
-        event_name = args.event or ('pre_invocation' if args.hook == 'agy' else 'post_tool')
+        parsed_args = _parse_cli_args(sys.argv[1:])
+        if parsed_args is None:
+            return 2
+        hook_name, raw_event, arg_nudge_dir = parsed_args
+        event_name = raw_event or ('pre_invocation' if hook_name == 'agy' else 'post_tool')
         raw = sys.stdin.read().strip()
         data = json.loads(raw) if raw else {}
         if not isinstance(data, dict):
@@ -566,7 +660,7 @@ def main() -> int:
         out: dict | None = None
         min_level = 'soft'
 
-        if args.hook == 'agy':
+        if hook_name == 'agy':
             sid = str(data.get('conversationId') or data.get('conversation_id') or data.get('session_id') or '')
             if not sid:
                 trace_log.log_event(
@@ -591,8 +685,8 @@ def main() -> int:
                 )
                 return 0
             if inv_num is not None and not isinstance(inv_num, bool) and int(inv_num) == 0:
-                q_exists, q_cnt = _peek_queue_count(sid, args.nudge_dir, platform='AGY')
-                clear_session_nudges(sid, args.nudge_dir, platform='AGY')
+                q_exists, q_cnt = _peek_queue_count(sid, arg_nudge_dir, platform='AGY')
+                clear_session_nudges(sid, arg_nudge_dir, platform='AGY')
                 trace_log.log_event(
                     'hook', 'nudge', 'hook_turn_reset',
                     session_id=sid, turn_id=tid,
@@ -629,8 +723,8 @@ def main() -> int:
                 )
                 return 0
 
-        hook_platform = 'AGY' if args.hook == 'agy' else 'Codex'
-        res = consume_nudges_detailed(sid, tid or None, min_level=min_level, nudge_dir=args.nudge_dir, platform=hook_platform)
+        hook_platform = 'AGY' if hook_name == 'agy' else 'Codex'
+        res = consume_nudges_detailed(sid, tid or None, min_level=min_level, nudge_dir=arg_nudge_dir, platform=hook_platform)
         notes = res['delivered']
         dropped = res['dropped']
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -661,7 +755,7 @@ def main() -> int:
             return 0
 
         ctx = format_nudge_context(notes)
-        if args.hook == 'agy':
+        if hook_name == 'agy':
             out = {'injectSteps': [{'systemMessage': {'systemMessage': ctx}}]}
         else:
             out = {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': ctx}}
@@ -671,7 +765,23 @@ def main() -> int:
             sys.stdout.reconfigure(encoding='utf-8')
         sys.stdout.write(payload_str)
         sys.stdout.flush()
-        record_sent_receipts(sid, hook_platform, notes, fallback_turn_id=tid, nudge_dir=args.nudge_dir)
+        now_inject = time.time()
+        queue_wait_ms_list: list[float] = []
+        end_to_end_ms_list: list[float] = []
+        for n in notes:
+            wait_ms = 0.0
+            if n.get('created_at') is not None:
+                try:
+                    wait_ms = round(max(0.0, (now_inject - float(n['created_at'])) * 1000.0), 1)
+                except (TypeError, ValueError):
+                    wait_ms = 0.0
+            queue_wait_ms_list.append(wait_ms)
+            if n.get('observe_elapsed_ms') is not None:
+                try:
+                    end_to_end_ms_list.append(round(float(n['observe_elapsed_ms']) + wait_ms, 1))
+                except (TypeError, ValueError):
+                    pass
+        record_sent_receipts(sid, hook_platform, notes, fallback_turn_id=tid, nudge_dir=arg_nudge_dir)
         trace_log.log_event(
             'hook', 'nudge', 'hook_injected',
             session_id=sid, turn_id=tid,
@@ -682,6 +792,9 @@ def main() -> int:
                 'revisions': [str(n.get('revision') or '') for n in notes],
                 'levels': [_norm_level(n.get('level')) for n in notes],
                 'dropped_count': len(dropped), 'dropped': dropped,
+                'queue_wait_ms_list': queue_wait_ms_list,
+                'queue_wait_ms_max': max(queue_wait_ms_list) if queue_wait_ms_list else 0.0,
+                'end_to_end_ms_list': end_to_end_ms_list,
                 'injected_text': ctx,
                 'elapsed_ms': elapsed_ms,
             },

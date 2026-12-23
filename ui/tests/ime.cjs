@@ -84,30 +84,38 @@ module.exports=async function inputMethod(page,packet){
  await page.waitForFunction(()=>window.hitBoxes.length>0);
  assert.equal(await page.locator('#notice').textContent(),'','do not replay a receipt from session A');
  await page.click('#turnHome');
+ const checkDiscussion=async()=>{
+  // The Windows host clips paint to the reported regions even when CSS is visible.
+  const missing=await page.evaluate(()=>['#silk','#reading','#question','#askBox'].filter(q=>{
+   const el=document.querySelector(q),r=el.getBoundingClientRect();
+   const x=r.left+r.width/2,y=r.top+r.height/2;
+   return !el.checkVisibility({opacityProperty:true,visibilityProperty:true})||
+    !window.hitBoxes.some(b=>x>=b.x&&x<b.x+b.w&&y>=b.y&&y<b.y+b.h)
+  }));
+  assert.deepEqual(missing,[],'local composition must preserve discussion, backdrop and native paint regions')
+ };
  await page.fill('#question','先查再说');await page.locator('#question').evaluate(q=>q.setSelectionRange(2,2));
  const original=await read();
  assert.equal(original.caret,2);
+ await checkDiscussion();
  await page.evaluate(()=>window.focusCalls=[]);
  await compose('pin');await compose('pinyin');await state(false,'B');
- const localStopped=await page.evaluate(()=>window.silkPaints);
+ await checkDiscussion();
  await page.locator('#question').evaluate(q=>q.dispatchEvent(new FocusEvent('blur')));
  assert.equal(await page.evaluate(()=>document.activeElement.id),'question');
- const b=await boxes();assert.equal(b.length,1);assert(b[0].y<=original.top&&b[0].y+b[0].h>original.top);
+ await checkDiscussion();
+ await presence(true);await checkDiscussion();await presence(false);
  await page.evaluate(()=>{
   for(const key of ['Enter','Escape'])document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
-  document.querySelector('#answerSend').click()
+  if(document.querySelector('#answerSend'))throw Error('obsolete submit button')
  });
  assert.deepEqual(await page.evaluate(()=>window.sent),[]);
  assert.equal((await read()).value,'先查pinyin再说');
  await commit('拼音');await page.waitForTimeout(160);
- assert.equal(await page.evaluate(()=>window.silkPaints),localStopped,'the editor stays live without drawing the hidden canvas');
- const active=await boxes();
- assert.equal(active.length,1,'keep the actual native editor region during the return delay');
- assert(active[0].y<=original.top&&active[0].y+active[0].h>original.top);
+ await checkDiscussion();
  assert.deepEqual(await read(),{...original,value:'先查拼音再说',caret:4,end:4});
- await compose('quxiao');await compose('');
- await page.waitForFunction(()=>window.hitBoxes.length>1);
- await page.waitForFunction(count=>window.silkPaints>count+1,localStopped);
+ await compose('quxiao');await checkDiscussion();await compose('');
+ await checkDiscussion();
  assert.deepEqual(await read(),{...original,value:'先查拼音再说',caret:4,end:4});
  assert.deepEqual(await page.evaluate(()=>[window.focusCalls,window.sent]),[[],[]]);
  await page.locator('#question').press('Enter');

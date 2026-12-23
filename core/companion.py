@@ -12,7 +12,7 @@ import uuid
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
-from channels import AgyChannel, CODEX_OFF, CodexChannel
+from channels import AgyChannel, CODEX_OFF, CodexChannel, OpenAICompatChannel
 import collector, locator, nudge_hook, trace_log
 
 MAX_DELTA_TURNS = 16
@@ -31,8 +31,14 @@ _HIGH_RISK_TOOL_NAME_RE = collector._HIGH_RISK_TOOL_NAME_RE
 _HIGH_RISK_CMD_RE = collector._HIGH_RISK_CMD_RE
 
 
+_NON_URGENT_FAIL_TOOL_NAMES = collector._NON_EXEC_TOOL_NAMES | collector._META_TOOL_NAMES | frozenset(('stop_hook_blocked',))
+
+
 def _is_structured_tool_failure(ev: dict) -> bool:
-    """Only trust real non-zero integer exit codes or explicit structured error markers."""
+    """Only trust real non-zero integer exit codes or explicit structured error markers on execution tools."""
+    name = str(ev.get('name') or '').strip().lower()
+    if name in _NON_URGENT_FAIL_TOOL_NAMES:
+        return False
     code = ev.get('exit')
     if isinstance(code, int) and not isinstance(code, bool) and code != 0:
         return True
@@ -42,7 +48,7 @@ def _is_structured_tool_failure(ev: dict) -> bool:
 def _is_high_risk_tool_event(ev: dict) -> bool:
     """Detect zero-exit high-risk commands, deploys, deletes, pushes, or global config writes."""
     name = str(ev.get('name') or '').strip().lower()
-    if name in collector._NON_EXEC_TOOL_NAMES:
+    if name in _NON_URGENT_FAIL_TOOL_NAMES:
         return False
     if ev.get('high_risk'):
         return True
@@ -608,6 +614,7 @@ class SessionSlot:
     last_realtime_done_at: float = 0.0
     last_tool_update_seq: int = 0
     last_activity_at: float = field(default_factory=time.monotonic)
+    sent_nudge_meta: dict[str, dict] = field(default_factory=dict)
 
 
 class CompanionEngine:
@@ -633,6 +640,8 @@ class CompanionEngine:
         self._last_sent_mention = ''
         self.codex_channels: dict[str | None, CodexChannel] = {}
         self.agy: AgyChannel | None = None
+        self.custom_apis: dict[str, dict] = {}
+        self.custom_channels: dict[str, OpenAICompatChannel] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._recent_risk_history: list[dict] = []
         self._nudge_cooldown: dict[tuple[str, str, str], tuple[float, str, str]] = {}
@@ -904,12 +913,65 @@ class CompanionEngine:
     def _codex_catalog(self, profile: str | None = None) -> list[dict]:
         return locator.list_codex_models(profile)
 
+    def _public_custom_apis(self) -> list[dict]:
+        return [
+            {
+                'id': cfg['id'],
+                'name': cfg['name'],
+                'base_url': cfg['base_url'],
+                'models': cfg['models'],
+                'has_key': bool(cfg.get('api_key')),
+            }
+            for cfg in self.custom_apis.values()
+        ]
+
+    @staticmethod
+    def _parse_model_list(raw: object) -> list[str]:
+        if isinstance(raw, list):
+            parts = [str(x).strip() for x in raw]
+        else:
+            parts = [p.strip() for p in re.split(r'[,;\n，；]+', str(raw or ''))]
+        out: list[str] = []
+        seen: set[str] = set()
+        for p in parts:
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+
+    def _custom_catalog(self) -> list[dict]:
+        out: list[dict] = []
+        for api_id, cfg in self.custom_apis.items():
+            if not cfg.get('base_url'):
+                continue
+            for m in self._parse_model_list(cfg.get('models')):
+                out.append({
+                    'provider': f'Custom:{api_id}',
+                    'id': m,
+                    'name': m,
+                    'api_name': cfg.get('name') or api_id,
+                    'efforts': [],
+                })
+        return out
+
+    @staticmethod
+    def _is_custom_provider(provider: str) -> bool:
+        return isinstance(provider, str) and provider.startswith('Custom:') and len(provider) > 7
+
+    def _custom_api_id(self, provider: str) -> str:
+        return provider[7:] if self._is_custom_provider(provider) else ''
+
     def _normalize_provider(self, raw: object) -> str:
-        s = str(raw or '').strip().lower()
-        if s == 'agy':
+        s = str(raw or '').strip()
+        sl = s.lower()
+        if sl == 'agy':
             return 'AGY'
-        if s == 'codex':
+        if sl == 'codex':
             return 'Codex'
+        if sl.startswith('custom:'):
+            suffix = s[7:].strip()
+            if suffix:
+                return f'Custom:{suffix}'
         return 'follow'
 
     def _infer_provider_for_model(self, model_id: str, slot: SessionSlot | None = None) -> str:
@@ -935,6 +997,8 @@ class CompanionEngine:
         eff = locator._normalize_override(d.get('effort')).lower()
         if eff != 'follow' and eff not in locator.VALID_EFFORTS:
             eff = 'follow'
+        if self._is_custom_provider(prov):
+            return {'provider': prov, 'model': model, 'effort': 'follow'}
         if model != 'follow' and prov == 'follow':
             prov = self._infer_provider_for_model(model, slot)
         return {'provider': prov, 'model': model, 'effort': eff}
@@ -958,6 +1022,7 @@ class CompanionEngine:
         prov = route_cfg.get('provider', 'follow')
         model_ov = route_cfg.get('model', 'follow')
         eff_ov = route_cfg.get('effort', 'follow')
+        # Backward compat: fall back to legacy per-platform overrides when task route is all follow.
         if prov == 'follow' and model_ov == 'follow' and eff_ov == 'follow':
             if source_platform == 'AGY':
                 fam, eff, label = locator.resolve_agy_model_effort(
@@ -970,7 +1035,13 @@ class CompanionEngine:
                 )
                 return 'Codex', m, eff
             return source_platform, s.model, None
-        exec_provider = prov if prov in ('AGY', 'Codex') else source_platform
+        exec_provider = prov if (prov in ('AGY', 'Codex') or self._is_custom_provider(prov)) else source_platform
+        if self._is_custom_provider(exec_provider):
+            api_id = self._custom_api_id(exec_provider)
+            cfg = self.custom_apis.get(api_id)
+            models = self._parse_model_list(cfg.get('models')) if cfg else []
+            use_model = model_ov if model_ov != 'follow' else (models[0] if models else '')
+            return exec_provider, (use_model or None), None
         if exec_provider not in ('AGY', 'Codex'):
             return exec_provider, s.model, None
         if exec_provider == 'AGY':
@@ -1071,6 +1142,7 @@ class CompanionEngine:
                         for p in PLATFORM_BUCKETS
                     },
                     'effective_routes': effective_routes,
+                    'custom_apis': self._public_custom_apis(),
                     'agy_model': self.agy_model,
                     'agy_effort': self.agy_effort,
                     'codex_model': self.codex_model,
@@ -1081,6 +1153,7 @@ class CompanionEngine:
                 'model_catalog': {
                     'AGY': self._agy_catalog(),
                     'Codex': self._codex_catalog(slot.profile),
+                    'Custom': self._custom_catalog(),
                 },
             },
             'last_event': slot.last_event,
@@ -1134,10 +1207,56 @@ class CompanionEngine:
             self._invalidate_platform_threads('AGY')
         if codex_changed:
             self._invalidate_platform_threads('Codex')
+        custom_apis_changed: list[str] = []
+        if isinstance(msg.get('custom_apis'), list):
+            new_apis: dict[str, dict] = {}
+            for item in msg['custom_apis']:
+                if not isinstance(item, dict):
+                    continue
+                aid = str(item.get('id') or '').strip()
+                if not aid:
+                    continue
+                models_raw = item.get('models')
+                if isinstance(models_raw, list):
+                    models_str = ', '.join(self._parse_model_list(models_raw))
+                else:
+                    models_str = ', '.join(self._parse_model_list(models_raw))
+                new_apis[aid] = {
+                    'id': aid,
+                    'name': str(item.get('name') or aid).strip() or aid,
+                    'base_url': str(item.get('base_url') or '').strip().rstrip('/'),
+                    'api_key': str(item.get('api_key') or '').strip(),
+                    'models': models_str,
+                }
+            all_ids = set(self.custom_apis.keys()) | set(new_apis.keys())
+            for aid in sorted(all_ids):
+                old_c = self.custom_apis.get(aid)
+                new_c = new_apis.get(aid)
+                if old_c is None or new_c is None or (
+                    old_c.get('base_url') != new_c.get('base_url')
+                    or old_c.get('api_key') != new_c.get('api_key')
+                ):
+                    if aid in self.custom_channels:
+                        old_ch = self.custom_channels.pop(aid)
+                        try:
+                            asyncio.get_running_loop().create_task(old_ch.close())
+                        except RuntimeError:
+                            pass
+                    if old_c is not None:
+                        custom_apis_changed.append(aid)
+                        prov_key = f'Custom:{aid}'.lower()
+                        for s in self.slots.values():
+                            for k in [k for k in s.route_tracks if k[1].lower() == prov_key]:
+                                s.route_tracks.pop(k, None)
+                            for tk in [tk for tk, meta in s.consult_meta.items() if meta and meta[0].lower() == prov_key]:
+                                s.consult_threads.pop(tk, None)
+                                s.consult_meta.pop(tk, None)
+            self.custom_apis = new_apis
         route_groups_reset: list[str] = []
         if isinstance(msg.get('task_routes'), dict):
             incoming = msg['task_routes']
             changed_targets: set[tuple[str, str]] = set()
+            # Two-level platform-bucketed format: {AGY: {realtime, ...}, Codex: {realtime, ...}}
             bucket_items = [
                 (p, incoming[k])
                 for k in incoming
@@ -1158,6 +1277,7 @@ class CompanionEngine:
                                 grp = 'main' if mode in ('realtime', 'handin') else mode
                                 changed_targets.add((bucket_plat, grp))
             else:
+                # Backward compat: legacy flat {realtime, handin, draft, consult} format
                 active_plat = self._normalize_provider(plat)
                 for mode in TASK_ROUTE_MODES:
                     if mode not in incoming:
@@ -1203,6 +1323,8 @@ class CompanionEngine:
                     p: {m: dict(self.task_routes[p][m]) for m in TASK_ROUTE_MODES}
                     for p in PLATFORM_BUCKETS
                 },
+                'custom_apis': self._public_custom_apis(),
+                'custom_apis_reset': custom_apis_changed,
                 'route_groups_reset': route_groups_reset,
             },
         )
@@ -1337,10 +1459,11 @@ class CompanionEngine:
         self.emit({'type': 'exec_undo', 'receipt_id': rid, 'opinion_id': oid})
 
     def maybe_nudge(self, conv_id: str, turn_id: str, rec: dict, should_nudge: bool, main_active: bool,
-                    *, skip_reason: str = '', trace_id: str = '', origin: str = 'main', platform: str = '') -> bool:
+                    *, skip_reason: str = '', trace_id: str = '', origin: str = 'main', platform: str = '',
+                    enqueued_tool_count: int | None = None, observe_elapsed_ms: float | None = None) -> bool:
         oid = str((rec or {}).get('opinion_id') or '')
         rev = str((rec or {}).get('revision') or '')
-        level = 'hard' if ((rec or {}).get('priority') == 'risk' or should_nudge) else 'soft'
+        level = 'hard' if (rec or {}).get('priority') == 'risk' else 'soft'
         summary = str((rec or {}).get('summary') or '')
         evidence = str((rec or {}).get('body') or '')[:600]
         if self.quiet:
@@ -1381,30 +1504,38 @@ class CompanionEngine:
             conv_id, turn_id, oid, summary, evidence,
             nudge_dir=self.nudge_dir, level=level,
             revision=rev, platform=platform,
+            enqueued_tool_count=enqueued_tool_count,
+            observe_elapsed_ms=observe_elapsed_ms,
         )
         if res['ok'] and res['result'] in ('enqueued', 'updated_in_queue'):
             self._nudge_cooldown[cd_key] = (now_cd, level, res['fp'])
             if len(self._nudge_cooldown) > 256:
                 oldest_key = min(self._nudge_cooldown, key=lambda k: self._nudge_cooldown[k][0])
                 self._nudge_cooldown.pop(oldest_key, None)
+        ev_data = {
+            'result': res['result'], 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence,
+            'evicted': res['evicted'], 'queue_size': res['queue_size'], 'fp': res['fp'],
+        }
+        if enqueued_tool_count is not None:
+            ev_data['enqueued_tool_count'] = int(enqueued_tool_count)
+        if observe_elapsed_ms is not None:
+            ev_data['observe_elapsed_ms'] = round(float(observe_elapsed_ms), 1)
         trace_log.log_event(
             'core', 'nudge', 'nudge_decision',
             session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
-            data={
-                'result': res['result'], 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence,
-                'evicted': res['evicted'], 'queue_size': res['queue_size'], 'fp': res['fp'],
-            },
+            data=ev_data,
         )
         return bool(res['ok'])
 
-    def _poll_nudge_receipts(self, slot: SessionSlot) -> bool:
+    def _poll_nudge_receipts(self, slot: SessionSlot, *, prefetched_files: list[Path] | None = None) -> bool:
         cid = slot.session_id
         if not cid:
             return False
-        receipts = nudge_hook.drain_nudge_receipts(cid, nudge_dir=self.nudge_dir, platform=slot.platform)
+        receipts = nudge_hook.drain_nudge_receipts(cid, nudge_dir=self.nudge_dir, platform=slot.platform, prefetched_files=prefetched_files)
         if not receipts:
             return False
         changed = False
+        cur_tc = len(slot.tail.tool_events)
         for it in receipts:
             item_plat = str(it.get('platform') or '')
             if slot.platform and item_plat and item_plat.lower() != slot.platform.lower():
@@ -1415,10 +1546,27 @@ class CompanionEngine:
             tid = str(it.get('turn_id') or '')
             if self.store.apply_nudge_status(cid, oid, rev, phase, turn_id=tid):
                 changed = True
+                rcpt_data: dict = {'revision': rev, 'phase': phase, 'platform': item_plat}
+                if it.get('queue_wait_ms') is not None:
+                    rcpt_data['queue_wait_ms'] = it['queue_wait_ms']
+                if it.get('enqueued_tool_count') is not None:
+                    try:
+                        rcpt_data['tools_advanced_since_enqueue'] = max(0, cur_tc - int(it['enqueued_tool_count']))
+                    except (TypeError, ValueError):
+                        pass
+                if phase == 'sent' and oid:
+                    slot.sent_nudge_meta.pop(oid, None)
+                    slot.sent_nudge_meta[oid] = {
+                        'sent_at': float(it.get('sent_at') or time.time()),
+                        'tool_count_at_sent': cur_tc,
+                        'level': str(it.get('level') or ''),
+                    }
+                    if len(slot.sent_nudge_meta) > 64:
+                        slot.sent_nudge_meta.pop(next(iter(slot.sent_nudge_meta)), None)
                 trace_log.log_event(
                     'core', 'nudge', 'nudge_status_updated',
                     session_id=cid, turn_id=tid, opinion_id=oid,
-                    data={'revision': rev, 'phase': phase, 'platform': item_plat},
+                    data=rcpt_data,
                 )
         if changed:
             slot.last_activity_at = time.monotonic()
@@ -1503,8 +1651,9 @@ class CompanionEngine:
             task.add_done_callback(self._bg_tasks.discard)
 
         candidates = list(self.slots.values()) if self.slots else ([fg] if self.session.get('bound') and fg.record_path else [])
+        rcpt_files = nudge_hook.list_receipt_files(self.nudge_dir) if candidates else []
         for slot in candidates:
-            self._poll_nudge_receipts(slot)
+            self._poll_nudge_receipts(slot, prefetched_files=rcpt_files)
             cid_cur = slot.session_id or self._conv_id()
             if (self.session.get('bound') and self._is_fg(cid_cur)) or slot.obs_running or slot.active_ops > 0:
                 slot.last_activity_at = now
@@ -1563,10 +1712,15 @@ class CompanionEngine:
                     new_tools = slot.tail.tool_events[prev_tool_len:]
                     new_fail_idxs = list(slot.tail._dirty_fail_tool_idxs)
                     slot.tail._dirty_fail_tool_idxs.clear()
+                    has_exec_fail = any(
+                        0 <= idx < len(slot.tail.tool_events)
+                        and str(slot.tail.tool_events[idx].get('name') or '').strip().lower() not in _NON_URGENT_FAIL_TOOL_NAMES
+                        for idx in new_fail_idxs
+                    )
                     is_urgent = (
                         after[1] > before[1]
                         or not slot.tail.in_progress
-                        or bool(new_fail_idxs)
+                        or has_exec_fail
                         or any(_is_structured_tool_failure(ev) or _is_high_risk_tool_event(ev) for ev in new_tools)
                     )
                     is_high_signal = (
@@ -1853,8 +2007,7 @@ class CompanionEngine:
             )
         if not switched:
             cur_has = bool(slot.last_editor_text.strip())
-            cur_ghost = _is_ghost_eligible(slot.last_editor_text, self._ime_composing)
-            if (cur_has, cur_ghost, self._ime_composing, slot.mention_active) != (prev_has, prev_ghost, prev_ime, prev_mention_active):
+            if (cur_has, self._ime_composing, slot.mention_active) != (prev_has, prev_ime, prev_mention_active):
                 self.emit(self.snapshot_state())
         if newly_created or promoted_from_bg:
             self._check_file_stat(slot)
@@ -1882,6 +2035,16 @@ class CompanionEngine:
             self.agy = AgyChannel()
         return self.agy
 
+    async def _ensure_custom(self, api_id: str) -> OpenAICompatChannel | None:
+        cfg = self.custom_apis.get(api_id)
+        if not cfg or not cfg.get('base_url'):
+            return None
+        ch = self.custom_channels.get(api_id)
+        if ch is None:
+            ch = OpenAICompatChannel(cfg['base_url'], cfg.get('api_key', ''))
+            self.custom_channels[api_id] = ch
+        return ch
+
     async def _run_observe(
         self,
         gen: int,
@@ -1903,7 +2066,14 @@ class CompanionEngine:
         handin_forced = bool(route.mode == 'handin' and (s.handin_pending or route.force_emit))
         pkt_editor = (editor_text or '') if eff_origin == 'draft' else ''
         delta_editor = editor_text if eff_origin == 'draft' else None
-        if not cid or cid == 'unbound' or not model or source_platform not in ('Codex', 'AGY') or exec_provider not in ('Codex', 'AGY'):
+        is_custom_exec = self._is_custom_provider(exec_provider)
+        if is_custom_exec:
+            custom_cfg = self.custom_apis.get(self._custom_api_id(exec_provider))
+            if not custom_cfg or not custom_cfg.get('base_url'):
+                trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'custom_api_missing', 'mode': route.mode, 'exec_provider': exec_provider})
+                s.obs_running = False
+                return
+        if not cid or cid == 'unbound' or not model or source_platform not in ('Codex', 'AGY') or (exec_provider not in ('Codex', 'AGY') and not is_custom_exec):
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'unbound', 'mode': route.mode, 'handin_forced': handin_forced})
             s.obs_running = False
             return
@@ -1944,6 +2114,7 @@ class CompanionEngine:
             s.route_tracks[track_key] = track
             same_group_keys.append(track_key)
         elif len(same_group_keys) == 1 and exec_provider == source_platform:
+            # Mirror external single-track resets/mutations (e.g. slot.active_tid = None or forced test counters).
             if is_draft:
                 if s.draft_tid is None:
                     track.tid = None
@@ -1960,7 +2131,10 @@ class CompanionEngine:
                 track.bytes = s.turn_bytes
         multi_track = (len(same_group_keys) > 1) or (exec_provider != source_platform)
         use_cursor = track.cursor if multi_track else None
-        rotate = track.tid is None or track.turns >= MAX_DELTA_TURNS or track.bytes >= MAX_THREAD_BYTES
+        if is_draft:
+            rotate = track.tid is None or track.turns >= MAX_DELTA_TURNS or track.bytes >= MAX_THREAD_BYTES
+        else:
+            rotate = track.tid is None or track.turns >= MAX_DELTA_TURNS or track.bytes >= MAX_THREAD_BYTES
         active_ops = [o for o in self.store.list_sorted(cid) if o.get('track') != 'consult' and o.get('origin') == eff_origin]
         all_disc = self._flat_discussions(cid)
         disc_sent = track.sent_disc_total if multi_track else s.sent_disc_total
@@ -2022,12 +2196,8 @@ class CompanionEngine:
             )
         )
         if use_cursor is None:
-            track.cursor.last_sent_counts = s.tail._last_sent_counts
-            track.cursor.last_sent_tool_seq = s.tail._last_sent_tool_seq
-            track.cursor.emitted_para_count = s.tail._emitted_para_count
-            track.cursor.sent_image_count = s.tail._sent_image_count
-            track.cursor.last_sent_ctx_hash = s.tail._last_sent_ctx_hash
-            track.cursor.last_sent_diff_hash = s.tail._last_sent_diff_hash
+            # Keep single-track cursor snapshot in sync so later adding a second track never replays stale history.
+            collector.sync_cursor_from_tail(track.cursor, s.tail)
         if not pkt.strip():
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'empty_packet', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'exec_provider': exec_provider})
             track.sent_disc_total = len(all_disc)
@@ -2077,7 +2247,16 @@ class CompanionEngine:
         ran_model_call = False
         try:
             cdx_profile = self._resolve_codex_profile(s)
-            if exec_provider == 'Codex':
+            if is_custom_exec:
+                xch = await self._ensure_custom(self._custom_api_id(exec_provider))
+                if xch is None:
+                    return
+                if gen != s.session_gen:
+                    return
+                if rotate:
+                    new_tid = await xch.open_thread(model, OBSERVE_CONTRACT)
+                    track.tid = new_tid; track.turn_id = turn_id; track.turns = 0; track.bytes = 0
+            elif exec_provider == 'Codex':
                 cch = await self._ensure_codex(cdx_profile)
                 if gen != s.session_gen:
                     return
@@ -2102,7 +2281,7 @@ class CompanionEngine:
                             s.draft_tid = new_tid; s.draft_turn_id = turn_id; s.draft_turns = 0; s.draft_bytes = 0
                         else:
                             s.active_tid = new_tid; s.active_turn_id = turn_id; s.turn_turns = 0; s.turn_bytes = 0
-            text_in = pkt if (exec_provider == 'Codex' or not rotate) else (OBSERVE_CONTRACT + '\n\n' + pkt)
+            text_in = pkt if (exec_provider == 'Codex' or is_custom_exec or not rotate) else (OBSERVE_CONTRACT + '\n\n' + pkt)
             use_tid = track.tid
             def _on_delta(chunk: str) -> None:
                 nonlocal pushed_focus
@@ -2123,7 +2302,9 @@ class CompanionEngine:
                     })
             turn_eff_kw = {'effort': effort} if effort is not None else {}
             ran_model_call = True
-            if exec_provider == 'Codex':
+            if is_custom_exec:
+                turn_res = await xch.run_turn(use_tid, model, text_in, _on_delta, images=new_images)
+            elif exec_provider == 'Codex':
                 turn_res = await cch.run_turn(use_tid, model, text_in, _on_delta, low_effort=False, images=new_images, **turn_eff_kw)
             else:
                 turn_res = await ach.run_turn(use_tid, model, text_in, _on_delta, force_low=False, images=new_images, **turn_eff_kw)
@@ -2223,7 +2404,12 @@ class CompanionEngine:
                 for ck in [k for k in self._nudge_cooldown if k[0] == cid and k[2] == str(parsed.target_id)]:
                     self._nudge_cooldown.pop(ck, None)
                 removed = nudge_hook.remove_nudge(cid, parsed.target_id, nudge_dir=self.nudge_dir, platform=source_platform)
-                trace_log.log_event('core', 'observe', 'opinion_retracted', session_id=cid, turn_id=turn_id, opinion_id=str(parsed.target_id), trace_id=trace_id, data={'reason': 'self_corrected'})
+                inj_meta = s.sent_nudge_meta.pop(str(parsed.target_id), None)
+                ret_data: dict = {'reason': 'self_corrected', 'was_injected': inj_meta is not None}
+                if inj_meta is not None:
+                    ret_data['tools_after_inject'] = max(0, len(s.tail.tool_events) - int(inj_meta.get('tool_count_at_sent', 0)))
+                    ret_data['seconds_after_inject'] = round(max(0.0, time.time() - float(inj_meta.get('sent_at', time.time()))), 2)
+                trace_log.log_event('core', 'observe', 'opinion_retracted', session_id=cid, turn_id=turn_id, opinion_id=str(parsed.target_id), trace_id=trace_id, data=ret_data)
                 trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid, turn_id=turn_id, opinion_id=str(parsed.target_id), trace_id=trace_id, data={'reason': 'retract', 'removed_from_queue': removed})
                 s.last_event = {
                     'kind': 'retracted', 'opinion_id': parsed.target_id, 'reason': 'self_corrected', 'ts': time.time(),
@@ -2247,7 +2433,11 @@ class CompanionEngine:
                     skip_reason, main_active = 'skipped_mention_active', False
                 else:
                     skip_reason, main_active = '', True
-                self.maybe_nudge(cid, turn_id, rec, parsed.nudge, main_active, skip_reason=skip_reason, trace_id=trace_id, origin=eff_origin, platform=source_platform)
+                self.maybe_nudge(
+                    cid, turn_id, rec, parsed.nudge, main_active,
+                    skip_reason=skip_reason, trace_id=trace_id, origin=eff_origin, platform=source_platform,
+                    enqueued_tool_count=len(s.tail.tool_events), observe_elapsed_ms=total_ms,
+                )
             if parsed.focus:
                 s.focus_label = parsed.focus
             if self._is_fg(cid):
@@ -2317,12 +2507,14 @@ class CompanionEngine:
             session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
             data={'source': source, 'angle': angle, 'prompt': prompt, 'thread_id': tid_ui, 'platform': source_platform, 'exec_provider': exec_provider, 'model': model or '', 'effort': effort or 'follow'},
         )
-        if not model or source_platform not in ('Codex', 'AGY') or exec_provider not in ('Codex', 'AGY'):
-            disc.append({'role': 'assistant', 'content': '当前尚未绑定有效会话，请先切到 Codex 或 AGY 对话。', **extra_meta})
+        is_custom_ask = self._is_custom_provider(exec_provider)
+        if not model or source_platform not in ('Codex', 'AGY') or (exec_provider not in ('Codex', 'AGY') and not is_custom_ask):
+            msg_txt = '自定义 API 未配置或已被删除，请在托盘「任务路由配置」中检查。' if is_custom_ask else '当前尚未绑定有效会话，请先切到 Codex 或 AGY 对话。'
+            disc.append({'role': 'assistant', 'content': msg_txt, **extra_meta})
             trace_log.log_event(
                 'core', 'ask', 'ask_error',
                 session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
-                data={'source': source, 'angle': angle, 'prompt': prompt, 'error_type': 'unbound', 'error': 'no bound session'},
+                data={'source': source, 'angle': angle, 'prompt': prompt, 'error_type': 'custom_api_missing' if is_custom_ask else 'unbound', 'error': msg_txt},
             )
             if self._is_fg(cid):
                 self.emit(self.snapshot_state())
@@ -2387,7 +2579,23 @@ class CompanionEngine:
                             'delta': out, 'done': False, 'priority': 'normal', 'stance': consult_stance,
                         })
 
-            if exec_provider == 'Codex':
+            if is_custom_ask:
+                xch = await self._ensure_custom(self._custom_api_id(exec_provider))
+                if xch is None:
+                    raise RuntimeError('自定义 API 未配置或已被删除')
+                if ctid is None:
+                    ctid = await xch.open_thread(model, CONSULT_CONTRACT)
+                    slot.consult_threads[tid_ui] = ctid
+                    slot.consult_meta[tid_ui] = consult_key
+                    facts = collector.collect_facts(slot.cwd, slot.tail)
+                    ask_images = list(slot.tail.image_items[-2:])
+                    active_ops = self.store.list_sorted(cid)
+                    ctx = collector.build_initial_packet(slot.tail, facts, self.store.rejected.get(cid), active_opinions=active_ops, cursor=collector.PacketCursor())
+                    full_q = f"【视角】{angle}\n\n{ctx}\n\n【用户提问】\n{prompt}"
+                else:
+                    full_q = f"【视角】{angle}\n\n【用户追问】\n{prompt}"
+                ask_res = await xch.run_turn(ctid, model, full_q, _on_delta, images=ask_images)
+            elif exec_provider == 'Codex':
                 cch = await self._ensure_codex(cdx_profile_ask)
                 if ctid is None:
                     ctid = await cch.open_thread(model, CONSULT_CONTRACT)
@@ -2559,11 +2767,21 @@ async def run_stdio_loop() -> None:
         stop_poll.set()
         poll_task.cancel()
         await asyncio.gather(poll_task, return_exceptions=True)
+        for ch in list(engine.custom_channels.values()):
+            try:
+                ch.abort()
+            except Exception:
+                pass
         slot_tasks = [s.obs_task for s in engine.slots.values() if s.obs_task and not s.obs_task.done()]
         all_tasks = list(pending) + list(engine._bg_tasks) + slot_tasks
         if all_tasks:
-            await asyncio.gather(*all_tasks, return_exceptions=True)
-        for ch in list(engine.codex_channels.values()) + ([engine.agy] if engine.agy is not None else []):
+            try:
+                await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                for t in all_tasks:
+                    if not t.done():
+                        t.cancel()
+        for ch in list(engine.codex_channels.values()) + list(engine.custom_channels.values()) + ([engine.agy] if engine.agy is not None else []):
             try:
                 await ch.close()
             except Exception:

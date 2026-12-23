@@ -186,15 +186,27 @@ def default_agy_models() -> list[dict]:
     return list_agy_models()
 
 
+_CODEX_MODELS_CACHE: dict[str, tuple[int, int, list[dict]]] = {}
+
+
 def list_codex_models(codex_profile: str | None = None) -> list[dict]:
-    """Read local Codex models_cache.json safely (no hardcoded fallback model IDs)."""
+    """Read local Codex models_cache.json safely with mtime+size cache (no hardcoded fallback model IDs)."""
+    cache_key = ''
     try:
         cache_path = codex_home(codex_profile) / 'models_cache.json'
+        cache_key = os.path.normcase(str(cache_path))
         if not cache_path.is_file():
+            _CODEX_MODELS_CACHE.pop(cache_key, None)
             return []
+        st = cache_path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = _CODEX_MODELS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            return [{'id': m['id'], 'name': m['name'], 'efforts': list(m['efforts'])} for m in cached[2]]
         data = json.loads(cache_path.read_text(encoding='utf-8'))
         raw_models = data.get('models') if isinstance(data, dict) else data
         if not isinstance(raw_models, list):
+            _CODEX_MODELS_CACHE.pop(cache_key, None)
             return []
         out: list[dict] = []
         seen: set[str] = set()
@@ -215,8 +227,14 @@ def list_codex_models(codex_profile: str | None = None) -> list[dict]:
                     effs.append(ev_s)
             effs.sort(key=lambda e: VALID_EFFORTS.index(e))
             out.append({'id': slug, 'name': name, 'efforts': effs})
-        return out
+        if out:
+            _CODEX_MODELS_CACHE[cache_key] = (sig[0], sig[1], out)
+            return [{'id': m['id'], 'name': m['name'], 'efforts': list(m['efforts'])} for m in out]
+        _CODEX_MODELS_CACHE.pop(cache_key, None)
+        return []
     except (OSError, ValueError, TypeError, RuntimeError):
+        if cache_key:
+            _CODEX_MODELS_CACHE.pop(cache_key, None)
         return []
 
 

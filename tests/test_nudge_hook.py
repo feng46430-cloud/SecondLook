@@ -132,8 +132,8 @@ class NudgeHookTests(unittest.TestCase):
             )
             ctx = json.loads(p1.stdout)['injectSteps'][0]['systemMessage']['systemMessage']
             self.assertIn('本轮新提醒', ctx)
-            self.assertIn('不具强制力', ctx)
-            self.assertIn('自行核验', ctx)
+            self.assertIn('对照一手事实核实该疑点', ctx)
+            self.assertIn('无需额外解释', ctx)
 
     def test_any_workspace_path_or_omitted_cwd_allowed(self):
         script = str(CORE / 'nudge_hook.py')
@@ -152,16 +152,38 @@ class NudgeHookTests(unittest.TestCase):
                 )
                 ctx = json.loads(pr.stdout)['hookSpecificOutput']['additionalContext']
                 self.assertIn(f'不限目录{idx}', ctx)
-                self.assertIn('不具强制力', ctx)
-                self.assertIn('自行核验', ctx)
+                self.assertIn('对照一手事实核实该疑点', ctx)
+                self.assertIn('无需额外解释', ctx)
 
     def test_format_nudge_context_non_binding_tone(self):
-        ctx = nudge_hook.format_nudge_context([
-            {'opinion_id': 'op-t', 'level': 'soft', 'summary': '可参考点', 'evidence': 'a.py:1'},
+        ctx_soft = nudge_hook.format_nudge_context([
+            {'opinion_id': 'op-s', 'level': 'soft', 'summary': '可参考点', 'evidence': 'a.py:1'},
         ])
-        self.assertIn('不具强制力', ctx)
-        self.assertIn('自行核验', ctx)
-        self.assertIn('可直接忽略', ctx)
+        self.assertIn('轻提示', ctx_soft)
+        self.assertIn('对照一手事实核实该疑点', ctx_soft)
+        self.assertIn('确认与当前事实不符时才跳过', ctx_soft)
+        self.assertIn('无需额外解释', ctx_soft)
+        self.assertNotIn('不具强制力', ctx_soft)
+        self.assertNotIn('可直接忽略', ctx_soft)
+        self.assertNotIn('不要直接跳过', ctx_soft)
+        self.assertNotIn('简短说明依据', ctx_soft)
+
+        ctx_hard = nudge_hook.format_nudge_context([
+            {'opinion_id': 'op-h', 'level': 'hard', 'summary': '高危隐患', 'evidence': 'b.py:2'},
+        ])
+        self.assertIn('高危核查', ctx_hard)
+        self.assertIn('不要直接跳过', ctx_hard)
+        self.assertIn('用一句一手证据简短说明依据后再继续', ctx_hard)
+        self.assertNotIn('无需额外解释', ctx_hard)
+        self.assertNotIn('可直接忽略', ctx_hard)
+        self.assertNotIn('不具强制力', ctx_hard)
+
+        ctx_mix = nudge_hook.format_nudge_context([
+            {'opinion_id': 'op-s', 'level': 'soft', 'summary': '轻', 'evidence': 'a.py:1'},
+            {'opinion_id': 'op-h', 'level': 'hard', 'summary': '重', 'evidence': 'b.py:2'},
+        ])
+        self.assertIn('不要直接跳过', ctx_mix)
+        self.assertIn('简短说明依据', ctx_mix)
 
     def test_tiered_consume_stop_vs_active(self):
         with tempfile.TemporaryDirectory() as td:
@@ -450,6 +472,51 @@ class NudgeHookTests(unittest.TestCase):
             rcpts = nudge_hook.drain_nudge_receipts('b3', nudge_dir=td, platform='Codex')
             self.assertEqual([(r['opinion_id'], r['revision'], r['platform']) for r in rcpts], [('op-b3-ok', 'rv2', 'Codex')])
             self.assertEqual(nudge_hook.drain_nudge_receipts('b3', nudge_dir=td, platform='Codex'), [])
+
+    def test_prefetched_receipt_files_cli_parser_and_latency_telemetry(self):
+        import io
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            log_dir = td_p / 'logs'
+            nudge_hook.write_nudge(
+                'lat1', 't5', 'op-lat', '延迟核查', 'lat.py:1',
+                nudge_dir=td, level='hard', revision='rv-lat', platform='AGY',
+                enqueued_tool_count=10, observe_elapsed_ms=1250.5,
+            )
+            # Empty prefetched list avoids scanning dir completely
+            self.assertEqual(nudge_hook.drain_nudge_receipts('lat1', nudge_dir=td, platform='AGY', prefetched_files=[]), [])
+            # Invalid CLI flag returns exit code 2
+            self.assertEqual(nudge_hook._parse_cli_args(['--bad']), None)
+            self.assertEqual(nudge_hook._parse_cli_args(['--hook', 'agy', '--event=pre_invocation']), ('agy', 'pre_invocation', None))
+
+            ok_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {'SECONDLOOK_LOG_DIR': str(log_dir), 'SECONDLOOK_LOG_LEVEL': 'full'}, clear=False), \
+                 mock.patch.object(sys, 'argv', ['nudge_hook.py', '--hook=agy', '--event=pre_invocation', f'--nudge-dir={td}']), \
+                 mock.patch.object(sys, 'stdin', io.StringIO(json.dumps({'conversationId': 'lat1', 'turn_id': 't5'}))), \
+                 mock.patch.object(sys, 'stdout', ok_buf):
+                self.assertEqual(nudge_hook.main(), 0)
+            self.assertIn('延迟核查', ok_buf.getvalue())
+
+            # Receipt carries queue_wait_ms, enqueued_tool_count, observe_elapsed_ms, level
+            pref = nudge_hook.list_receipt_files(td)
+            self.assertEqual(len(pref), 1)
+            rcpts = nudge_hook.drain_nudge_receipts('lat1', nudge_dir=td, platform='AGY', prefetched_files=pref)
+            self.assertEqual(len(rcpts), 1)
+            self.assertEqual(rcpts[0]['enqueued_tool_count'], 10)
+            self.assertEqual(rcpts[0]['observe_elapsed_ms'], 1250.5)
+            self.assertEqual(rcpts[0]['level'], 'hard')
+            self.assertGreaterEqual(rcpts[0]['queue_wait_ms'], 0.0)
+
+            # hook_injected log carries queue_wait_ms_list, queue_wait_ms_max, end_to_end_ms_list
+            hook_logs = list(log_dir.glob('*-hook.jsonl'))
+            self.assertEqual(len(hook_logs), 1)
+            evs = [json.loads(ln) for ln in hook_logs[0].read_text(encoding='utf-8').splitlines() if ln.strip()]
+            inj = next(e for e in evs if e.get('event') == 'hook_injected')
+            self.assertEqual(len(inj['data']['queue_wait_ms_list']), 1)
+            self.assertGreaterEqual(inj['data']['queue_wait_ms_max'], 0.0)
+            self.assertEqual(len(inj['data']['end_to_end_ms_list']), 1)
+            self.assertGreaterEqual(inj['data']['end_to_end_ms_list'][0], 1250.5)
 
 
 if __name__ == '__main__':

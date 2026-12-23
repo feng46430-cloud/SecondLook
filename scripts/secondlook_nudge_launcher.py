@@ -1,9 +1,5 @@
-"""Shared AGY PreInvocation / Codex PostToolUse nudge launcher for SecondLook."""
-from __future__ import annotations
-
+"""Shared AGY PreInvocation / Codex PostToolUse nudge launcher for SecondLook (in-process)."""
 import os
-from pathlib import Path
-import subprocess
 import sys
 
 
@@ -13,19 +9,17 @@ def main() -> int:
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if not local_app_data:
         return 0
-    target = Path(local_app_data) / "SecondLook" / "app-v2" / "core" / "nudge_hook.py"
-    if not target.is_file():
+    core_dir = os.path.join(local_app_data, "SecondLook", "app-v2", "core")
+    target = os.path.join(core_dir, "nudge_hook.py")
+    if not os.path.isfile(target):
         return 0
+    sys.dont_write_bytecode = True
+    if core_dir not in sys.path:
+        sys.path.insert(0, core_dir)
     try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-B", "-X", "utf8", str(target), *sys.argv[1:]],
-            stdin=sys.stdin,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            check=False,
-        )
-        return int(proc.returncode)
-    except OSError:
+        import nudge_hook  # type: ignore
+        return int(nudge_hook.main() or 0)
+    except Exception:
         return 0
 
 

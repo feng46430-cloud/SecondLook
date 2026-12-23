@@ -41,18 +41,6 @@ internal static class SlashCommand {
         return list;
     }
 
-    internal static bool IsPureCommand(string text) {
-        var trimmed = text.Trim();
-        if (trimmed.Length == 0 || (trimmed[0] != '/' && trimmed[0] != '!')) return false;
-        if (trimmed[0] == '!') {
-            int sp = trimmed.IndexOfAny(new[] { ' ', '\t', '\r', '\n' });
-            var body = sp < 0 ? "" : trimmed[(sp + 1)..].Trim();
-            return body.Length < 8;
-        }
-        var parts = Split(trimmed);
-        return parts.Prefix.Length > 0 && parts.Body.Length < 8;
-    }
-
     internal static string Preserve(string original, string draft) {
         if (string.IsNullOrWhiteSpace(original) || string.IsNullOrWhiteSpace(draft) || draft == original) return draft;
         var parts = Split(original);

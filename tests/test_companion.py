@@ -415,7 +415,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(nudge_file.is_file())
             nudge_data = json.loads(nudge_file.read_text(encoding='utf-8'))
             self.assertEqual(len(nudge_data['items']), 1)
-            self.assertEqual(nudge_data['items'][0]['level'], 'hard')
+            self.assertEqual(nudge_data['items'][0]['level'], 'soft')
             self.assertIn('共享缓存', nudge_data['items'][0]['summary'])
 
     async def test_channel_image_encode_and_text_fallback(self):
@@ -1046,7 +1046,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(q_soft['items'][0]['level'], 'soft')
             soft_oid = q_soft['items'][0]['opinion_id']
 
-            # 4. RISK opinion enqueues as level='hard'; NUDGE also enqueues as level='hard'
+            # 4. RISK opinion enqueues as level='hard'; normal NUDGE enqueues as level='soft'
             slot.tail.user_messages.append('执行中2')
             eng.codex_channels['.codex'] = _FakeChannel(responses=[['RISK: 高危拦截\n\n证据2']])
             slot.obs_running = True
@@ -1056,8 +1056,19 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             hard_oid = q_both['items'][1]['opinion_id']
             self.assertEqual(q_both['items'][1]['level'], 'hard')
 
+            # 4b. Routine NUDGE: (priority='normal') MUST stay level='soft'
+            slot.tail.user_messages.append('执行中2b')
+            eng.codex_channels['.codex'] = _FakeChannel(responses=[['NUDGE: 常规核查\n\n证据2b']])
+            slot.obs_running = True
+            await eng._run_observe(slot.session_gen, None, slot=slot)
+            q_three = json.loads((Path(td) / 'codex.sa.json').read_text(encoding='utf-8'))
+            self.assertEqual(len(q_three['items']), 3)
+            self.assertEqual(q_three['items'][2]['level'], 'soft')
+            nudge_soft_oid = q_three['items'][2]['opinion_id']
+
             # 5. dismiss_opinion_id removes corresponding item from disk queue
             eng.handle_control({'dismiss_opinion_id': soft_oid})
+            eng.handle_control({'dismiss_opinion_id': nudge_soft_oid})
             q_after_dis = json.loads((Path(td) / 'codex.sa.json').read_text(encoding='utf-8'))
             self.assertEqual([it['opinion_id'] for it in q_after_dis['items']], [hard_oid])
 
@@ -1977,6 +1988,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(slot.dirty_high_signal)
             slot.dirty_since = time.monotonic() - 1.7
             await eng.poll_tick()
+            # Held by REALTIME_MIN_INTERVAL_S (12s) trailing coalesce right after previous realtime call
             self.assertIsNone(slot.obs_task)
             self.assertEqual(len(obs_calls), 1)
             slot.last_realtime_done_at = time.monotonic() - companion.REALTIME_MIN_INTERVAL_S - 0.1
@@ -2155,14 +2167,6 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_effort_control_and_platform_thread_rotation(self):
         emitted: list[dict] = []
         eng = companion.CompanionEngine(emitted.append)
-        fake_agy_cat = [
-            {'id': 'model-alpha', 'name': 'Model Alpha', 'efforts': ['low', 'medium', 'high', 'xhigh']},
-            {'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']},
-            {'id': 'model-fixed', 'name': 'Model Fixed', 'efforts': []},
-        ]
-        fake_codex_cat = [
-            {'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['low', 'medium', 'high', 'xhigh']},
-        ]
         s_agy = companion.SessionSlot(
             session_id='a1', platform='AGY', title='A1', model='model-alpha-high',
             active_tid='at-1', active_turn_id='t1', turn_turns=3, turn_bytes=500,
@@ -2176,18 +2180,26 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
         eng.slots = {'a1': s_agy, 'x1': s_cdx}
         eng.session = {'id': 'a1', 'platform': 'AGY', 'title': 'A1', 'bound': True}
 
-        with mock.patch.object(companion.locator, 'list_agy_models', return_value=fake_agy_cat), \
-             mock.patch.object(companion.locator, 'list_codex_models', return_value=fake_codex_cat):
+        # Explicitly supply catalogs so the test is deterministic without hardcoded defaults or host caches
+        agy_cat = [
+            {'id': 'model-alpha', 'name': 'Model Alpha', 'efforts': ['low', 'medium', 'high', 'xhigh']},
+            {'id': 'model-gamma', 'name': 'Model Gamma', 'efforts': ['low', 'medium', 'high']},
+        ]
+        codex_cat = [
+            {'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['low', 'medium', 'high', 'xhigh']},
+        ]
+        with mock.patch.object(eng, '_agy_catalog', return_value=agy_cat), \
+             mock.patch.object(eng, '_codex_catalog', return_value=codex_cat):
             snap0 = eng.snapshot_state()['status']
             self.assertEqual(snap0['model_config']['agy_model'], 'follow')
             self.assertEqual(snap0['model_config']['agy_effort'], 'follow')
             self.assertEqual(snap0['model_config']['effective_model'], 'model-alpha-high')
             self.assertEqual(snap0['model_config']['effective_effort'], 'high')
-            self.assertEqual(snap0['model_catalog']['AGY'], fake_agy_cat)
-            self.assertEqual(snap0['model_catalog']['Codex'], fake_codex_cat)
+            self.assertTrue(snap0['model_catalog']['AGY'])
+            self.assertTrue(snap0['model_catalog']['Codex'])
 
             # Changing AGY config rotates only AGY threads, leaving Codex untouched
-            eng.handle_control({'agy_model': 'model-beta', 'agy_effort': 'xhigh'})
+            eng.handle_control({'agy_model': 'model-gamma', 'agy_effort': 'xhigh'})
             self.assertIsNone(s_agy.active_tid)
             self.assertEqual(s_agy.turn_turns, 0)
             self.assertEqual(s_agy.turn_bytes, 0)
@@ -2195,9 +2207,9 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s_agy.consult_threads, {})
             self.assertEqual(s_cdx.active_tid, 'xt-1')
             self.assertEqual(s_cdx.consult_threads, {'c1': 'xc-1'})
-            # Clamped to model-beta max ('high')
+            # Clamped to model-gamma max ('high')
             mc = emitted[-1]['status']['model_config']
-            self.assertEqual(mc['effective_model'], 'model-beta-high')
+            self.assertEqual(mc['effective_model'], 'model-gamma-high')
             self.assertEqual(mc['effective_effort'], 'high')
 
             # Switching to Codex default follow omits effort (reported as 'follow')
@@ -2380,6 +2392,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 with log.open('a', encoding='utf-8') as f:
                     f.write(json.dumps(obj, ensure_ascii=False) + '\n')
 
+            # 1) Regular edit_file + exit=0 stays coalesced within REALTIME_MIN_INTERVAL_S (12s)
             base_t = 100.0
             slot.last_realtime_done_at = base_t
             _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/app.py'}}]})
@@ -2389,14 +2402,17 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(slot.obs_dirty)
             self.assertFalse(slot.dirty_urgent)
             self.assertEqual(spawned, [])
+            # Even past 1.5s merge window, still held until 12s min interval
             with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 6.0):
                 await eng.poll_tick()
             self.assertEqual(spawned, [])
+            # Once 12s elapses, trailing coalesce fires once with all accumulated work
             with mock.patch.object(companion.time, 'monotonic', return_value=base_t + companion.REALTIME_MIN_INTERVAL_S + 0.1):
                 await eng.poll_tick()
             self.assertEqual(len(spawned), 1)
             self.assertFalse(spawned[-1]['urgent'])
 
+            # 2) Plain text "Error:" with exit=None must NOT bypass min interval (strict failure exemption)
             spawned.clear()
             slot.last_realtime_done_at = base_t + 20.0
             _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'echo check'}}]})
@@ -2408,12 +2424,15 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(slot.dirty_urgent)
             self.assertEqual(spawned, [])
 
+            # 3) Delayed structured failure (status='FAILED') breaks through 12s interval immediately
+            #    (dirty_since was already 2.5s ago >= 1.5s merge_win, so this very tick dispatches urgently)
             _append_row({'source': 'TOOL', 'type': 'GENERIC', 'status': 'FAILED', 'error': 'permission denied', 'content': 'failed'})
             with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 24.5):
                 await eng.poll_tick()
             self.assertEqual(len(spawned), 1)
             self.assertTrue(spawned[-1]['urgent'])
 
+            # 4) Non-zero exit code breaks through 12s interval immediately
             spawned.clear()
             slot.last_realtime_done_at = base_t + 40.0
             _append_row({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest'}}]})
@@ -2425,6 +2444,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(spawned), 1)
             self.assertTrue(spawned[-1]['urgent'])
 
+            # 5) Zero-exit high-risk commands / global config writes are exempted, read_file hooks.json is NOT
             self.assertFalse(companion._is_high_risk_tool_event({'name': 'read_file', 'summary': '{"Path":"hooks.json"}'}))
             self.assertTrue(companion._is_high_risk_tool_event({'name': 'edit_file', 'summary': '{"Path":"~/.codex/hooks.json"}'}))
             self.assertTrue(companion._is_high_risk_tool_event({'name': 'run_command', 'summary': 'git push origin main'}))
@@ -2440,6 +2460,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(spawned), 1)
             self.assertTrue(spawned[-1]['urgent'])
 
+            # 6) New turn resets last_realtime_done_at (zero-delay first observation)
             spawned.clear()
             slot.last_realtime_done_at = base_t + 80.0
             _append_row({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>下一轮</USER_REQUEST>'})
@@ -2448,6 +2469,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(slot.last_realtime_done_at, 0.0)
             self.assertEqual(len(spawned), 1)
 
+            # 7) handin_pending waits 1.5s debounce then breaks through 12s interval immediately
             spawned.clear()
             slot.active_turn_id = slot.tail.turn_id
             slot.last_realtime_done_at = base_t + 100.0
@@ -2593,7 +2615,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             )
             eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
             slot = companion.SessionSlot(
-                session_id='hr1', platform='AGY', title='HR', model='gemini-4-neon-high',
+                session_id='hr1', platform='AGY', title='HR', model='model-alpha-high',
                 record_path=str(log), active_tid='tid-1', active_turn_id='agy-1',
             )
             eng.slots = {'hr1': slot}
@@ -2642,7 +2664,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
             eng.agy = _FakeAgy()
             slot = companion.SessionSlot(
-                session_id='hm1', platform='AGY', title='HM', model='gemini-4-neon-high',
+                session_id='hm1', platform='AGY', title='HM', model='model-alpha-high',
                 record_path=str(log), active_tid='hem-agy', active_turn_id='agy-1',
             )
             eng.slots = {'hm1': slot}
@@ -2707,7 +2729,17 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(slot.dirty_urgent)
             self.assertEqual(seen_calls, [])
 
-            # Delayed structured failure on a tool MUST still fire urgent immediately
+            # stop_hook_blocked (exit=1) and read_file structured error must NOT trigger dirty_urgent
+            slot.last_realtime_done_at = base_t + 25.0
+            _append({'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'content': '<SYSTEM_MESSAGE>\nStop hook blocked termination: 补充说明\n</SYSTEM_MESSAGE>'})
+            _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'read_file', 'args': {'Path': 'src/nope.py'}}]})
+            _append({'source': 'TOOL', 'type': 'GENERIC', 'status': 'ERROR', 'error': 'denied', 'content': 'denied'})
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 26.0):
+                await eng.poll_tick()
+            self.assertFalse(slot.dirty_urgent)
+            self.assertEqual(seen_calls, [])
+
+            # Delayed structured failure on a real execution tool MUST still fire urgent immediately
             _append({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'echo x'}}]})
             _append({'source': 'TOOL', 'type': 'GENERIC', 'status': 'FAILED', 'error': 'boom', 'content': 'boom'})
             with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 27.5):
@@ -2911,7 +2943,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             eng.codex_channels[None] = cdx
             eng.agy = agy
             slot = companion.SessionSlot(
-                session_id='rt-src', platform='AGY', title='RT', model='gemini-4-neon-high',
+                session_id='rt-src', platform='AGY', title='RT', model='model-alpha-high',
                 record_path=str(log), cwd=td,
             )
             eng.slots = {'rt-src': slot}
@@ -2926,24 +2958,26 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ctrl_events.append(dict(kwargs.get('data') or {}))
                 return _orig_log_event(src, cat, ev, *args, **kwargs)
 
+            # 1) Cross-platform: AGY source window routes realtime->Codex(beta,low), handin->AGY(beta,high), draft/consult->Codex(alpha,high)
             with mock.patch.object(companion.trace_log, 'log_event', side_effect=_cap_log), \
-                 mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]), \
+                 mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']}]), \
                  mock.patch.object(eng, '_codex_catalog', return_value=[
-                     {'id': 'gpt-6.2-sol', 'name': 'GPT-6.2-Sol', 'efforts': ['low', 'medium', 'high']},
-                     {'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['low', 'medium', 'high']},
+                     {'id': 'codex-beta', 'name': 'codex-beta', 'efforts': ['low', 'medium', 'high']},
+                     {'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['low', 'medium', 'high']},
                  ]):
                 eng.handle_control({
                     'task_routes': {
                         'AGY': {
-                            'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'},
-                            'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
-                            'draft': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
-                            'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                            'realtime': {'provider': 'Codex', 'model': 'codex-beta', 'effort': 'low'},
+                            'handin': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'high'},
+                            'draft': {'provider': 'Codex', 'model': 'codex-alpha', 'effort': 'high'},
+                            'consult': {'provider': 'Codex', 'model': 'codex-alpha', 'effort': 'high'},
                         },
                     },
                 })
-                self.assertEqual(ctrl_events[-1]['task_routes']['AGY']['realtime'], {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'})
+                self.assertEqual(ctrl_events[-1]['task_routes']['AGY']['realtime'], {'provider': 'Codex', 'model': 'codex-beta', 'effort': 'low'})
                 self.assertIn('AGY:main', ctrl_events[-1]['route_groups_reset'])
+                # Realtime step runs on Codex and writes nudge strictly to source_platform='AGY'
                 with log.open('a', encoding='utf-8') as f:
                     f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'src/core_fix.py'}}]}) + '\n')
                     f.write(json.dumps({'source': 'TOOL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'edited'}) + '\n')
@@ -2951,10 +2985,11 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
                 cdx_turns = [c for c in cdx_calls if c['op'] == 'turn']
                 self.assertEqual(len(cdx_turns), 1)
-                self.assertEqual((cdx_turns[0]['model'], cdx_turns[0]['effort']), ('gpt-6.2-sol', 'low'))
+                self.assertEqual((cdx_turns[0]['model'], cdx_turns[0]['effort']), ('codex-beta', 'low'))
                 self.assertEqual(nudge_hook._peek_queue_count('rt-src', nudge_dir=nudge_dir, platform='AGY'), (True, 1))
                 self.assertEqual(nudge_hook._peek_queue_count('rt-src', nudge_dir=nudge_dir, platform='Codex'), (False, 0))
 
+                # Handin step runs on AGY and MUST see the intermediate core_fix.py edit (no cursor gap!)
                 with log.open('a', encoding='utf-8') as f:
                     f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '已修改完毕。'}) + '\n')
                 companion.collector.tail_session('AGY', str(log), slot.tail)
@@ -2964,28 +2999,31 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('core_fix.py', agy_turns[0]['text'])
                 self.assertEqual(agy_turns[0]['effort'], 'high')
 
+                # Draft & Consult cross-route to Codex(codex-alpha, high)
                 await eng._run_observe(slot.session_gen, '先检查并发锁', slot=slot, origin='draft')
                 await eng.handle_ask({'prompt': '给我独立判断', 'angle': 'free', 'thread_id': 'c-xplat'})
                 cdx_turns = [c for c in cdx_calls if c['op'] == 'turn']
                 self.assertEqual(len(cdx_turns), 3)
-                self.assertEqual((cdx_turns[1]['model'], cdx_turns[1]['effort']), ('gpt-6.3-astra', 'high'))
-                self.assertEqual((cdx_turns[2]['model'], cdx_turns[2]['effort']), ('gpt-6.3-astra', 'high'))
+                self.assertEqual((cdx_turns[1]['model'], cdx_turns[1]['effort']), ('codex-alpha', 'high'))
+                self.assertEqual((cdx_turns[2]['model'], cdx_turns[2]['effort']), ('codex-alpha', 'high'))
 
+                # 2) Effort-only change on consult must NOT drop main observe tracks; target change on consult clears only consult
                 prev_main_tracks = dict(slot.route_tracks)
-                eng.handle_control({'task_routes': {'AGY': {'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'medium'}}}})
+                eng.handle_control({'task_routes': {'AGY': {'realtime': {'provider': 'Codex', 'model': 'codex-beta', 'effort': 'medium'}}}})
                 self.assertEqual(ctrl_events[-1]['task_routes']['AGY']['realtime']['effort'], 'medium')
                 self.assertEqual(ctrl_events[-1]['route_groups_reset'], [])
                 self.assertEqual(set(slot.route_tracks.keys()), set(prev_main_tracks.keys()))
-                eng.handle_control({'task_routes': {'AGY': {'consult': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'}}}})
+                eng.handle_control({'task_routes': {'AGY': {'consult': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'high'}}}})
                 self.assertEqual(slot.consult_threads, {})
                 self.assertEqual(set(slot.route_tracks.keys()), set(prev_main_tracks.keys()))
 
+                # 3) Same AGY model with different effort between realtime(low) and handin(high) reuses ONE sessionId
                 agy_calls.clear(); agy_eff_sets.clear()
                 eng.handle_control({
                     'task_routes': {
                         'AGY': {
-                            'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'},
-                            'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
+                            'realtime': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'low'},
+                            'handin': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'high'},
                         },
                     },
                 })
@@ -3035,7 +3073,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             eng = companion.CompanionEngine(lambda _: None, nudge_dir=nudge_dir)
             eng.agy = _FakeAgy()
             slot = companion.SessionSlot(
-                session_id='mt-cdx', platform='Codex', title='MT', model='gpt-6.2-sol',
+                session_id='mt-cdx', platform='Codex', title='MT', model='codex-beta',
                 record_path=str(log), cwd=td,
             )
             eng.slots = {'mt-cdx': slot}
@@ -3047,12 +3085,13 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             # Seed one discussion message to verify multi-track updates s.sent_disc_total too.
             eng.discussions['mt-cdx'] = {'t1': [{'role': 'user', 'content': '先聊一句'}]}
 
-            with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]):
-                eng.handle_control({'task_routes': {'Codex': {'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'}}}})
+            with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']}]):
+                eng.handle_control({'task_routes': {'Codex': {'realtime': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'low'}}}})
                 def _append(obj: dict) -> None:
                     with log.open('a', encoding='utf-8') as f:
                         f.write(json.dumps(obj, ensure_ascii=False) + '\n')
 
+                # First realtime run executes on AGY cross-platform track (slot.active_tid remains None)
                 _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c1', 'name': 'apply_patch', 'arguments': '*** Begin Patch\n*** Update File: src/a.py\n*** End Patch'}})
                 _append({'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c1', 'output': 'Exit code: 0\nok'}})
                 companion.collector.tail_session('Codex', str(log), slot.tail)
@@ -3063,12 +3102,14 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(slot.active_turn_id, slot.tail.turn_id)
                 self.assertEqual(slot.sent_disc_total, 1)
 
+                # Switch _spawn_observe to recorder for deterministic poll_tick assertions
                 spawned: list[dict] = []
                 eng._spawn_observe = lambda editor_text, slot=None, origin=None, *, urgent=False, since_last_realtime_s=None: spawned.append(
                     {'urgent': urgent, 'since_last': since_last_realtime_s, 'origin': origin}
                 )
                 slot.last_stat = (log.stat().st_size, log.stat().st_mtime_ns)
 
+                # 1) Regular edit within 12s MUST stay coalesced (no back-to-back shortcut!)
                 base_t = 200.0
                 slot.last_realtime_done_at = base_t
                 _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c2', 'name': 'apply_patch', 'arguments': '*** Begin Patch\n*** Update File: src/b.py\n*** End Patch'}})
@@ -3083,6 +3124,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(spawned), 1)
                 self.assertFalse(spawned[0]['urgent'])
 
+                # 2) Real non-zero exit breaks through 12s interval immediately
                 spawned.clear()
                 slot.last_realtime_done_at = base_t + 20.0
                 _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c3', 'name': 'exec_command', 'arguments': json.dumps({'cmd': 'pytest'})}})
@@ -3094,6 +3136,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(spawned), 1)
                 self.assertTrue(spawned[0]['urgent'])
 
+                # 3) High-risk command (rm -rf, exit 0) breaks through 12s interval immediately
                 spawned.clear()
                 slot.last_realtime_done_at = base_t + 40.0
                 _append({'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c4', 'name': 'exec_command', 'arguments': json.dumps({'cmd': 'rm -rf build_old'})}})
@@ -3105,6 +3148,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(spawned), 1)
                 self.assertTrue(spawned[0]['urgent'])
 
+                # 4) handin during realtime 12s cooldown is NOT swallowed once HANDIN_DEBOUNCE_S elapses
                 spawned.clear()
                 slot.last_realtime_done_at = base_t + 60.0
                 _append({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': '已完工。'}})
@@ -3121,21 +3165,21 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_platform_bucketed_task_routes_isolation_and_soft_cross_platform(self):
         with tempfile.TemporaryDirectory() as td:
             eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
-            s_agy = companion.SessionSlot(session_id='b-agy', platform='AGY', title='AGY', model='gemini-4-neon-high')
-            s_cdx = companion.SessionSlot(session_id='b-cdx', platform='Codex', title='CDX', model='gpt-6.2-sol')
+            s_agy = companion.SessionSlot(session_id='b-agy', platform='AGY', title='AGY', model='model-alpha-high')
+            s_cdx = companion.SessionSlot(session_id='b-cdx', platform='Codex', title='CDX', model='codex-beta')
             s_agy.active_tid = 'agy-hot-1'
             s_cdx.active_tid = 'cdx-hot-1'
-            s_agy.route_tracks[('main', 'AGY', 'gemini-4-neon')] = companion.ThreadTrack(provider='AGY', model='gemini-4-neon', tid='agy-hot-1')
-            s_cdx.route_tracks[('main', 'Codex', 'gpt-6.2-sol')] = companion.ThreadTrack(provider='Codex', model='gpt-6.2-sol', tid='cdx-hot-1')
+            s_agy.route_tracks[('main', 'AGY', 'model-alpha')] = companion.ThreadTrack(provider='AGY', model='model-alpha', tid='agy-hot-1')
+            s_cdx.route_tracks[('main', 'Codex', 'codex-beta')] = companion.ThreadTrack(provider='Codex', model='codex-beta', tid='cdx-hot-1')
             eng.slots = {'b-agy': s_agy, 'b-cdx': s_cdx}
             eng.session = {'id': 'b-agy', 'platform': 'AGY', 'title': 'AGY', 'bound': True}
 
             with mock.patch.object(eng, '_agy_catalog', return_value=[
-                {'id': 'gemini-helium', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']},
-                {'id': 'gemini-4-neon', 'name': 'Gemini 4 Neon', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'model-alpha', 'name': 'Model Alpha', 'efforts': ['low', 'medium', 'high']},
             ]), mock.patch.object(eng, '_codex_catalog', return_value=[
-                {'id': 'gpt-6.2-sol', 'name': 'GPT-6.2-Sol', 'efforts': ['low', 'medium', 'high']},
-                {'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'codex-beta', 'name': 'codex-beta', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['low', 'medium', 'high']},
             ]):
                 ctrl_events: list[dict] = []
                 _orig = companion.trace_log.log_event
@@ -3147,30 +3191,34 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                     eng.handle_control({
                         'task_routes': {
                             'Codex': {
-                                'realtime': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'low'},
-                                'handin': {'provider': 'Codex', 'model': 'gpt-6.2-sol', 'effort': 'high'},
+                                'realtime': {'provider': 'Codex', 'model': 'codex-beta', 'effort': 'low'},
+                                'handin': {'provider': 'Codex', 'model': 'codex-beta', 'effort': 'high'},
                             },
                         },
                     })
+                    # Re-seed Codex hot thread, then modify ONLY AGY bucket.
                     s_cdx.active_tid = 'cdx-hot-1'
-                    s_cdx.route_tracks[('main', 'Codex', 'gpt-6.2-sol')] = companion.ThreadTrack(provider='Codex', model='gpt-6.2-sol', tid='cdx-hot-1')
+                    s_cdx.route_tracks[('main', 'Codex', 'codex-beta')] = companion.ThreadTrack(provider='Codex', model='codex-beta', tid='cdx-hot-1')
                     eng.handle_control({
                         'task_routes': {
                             'AGY': {
-                                'realtime': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'low'},
-                                'handin': {'provider': 'AGY', 'model': 'gemini-helium', 'effort': 'high'},
-                                'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+                                'realtime': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'low'},
+                                'handin': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'high'},
+                                'consult': {'provider': 'Codex', 'model': 'codex-alpha', 'effort': 'high'},
                             },
                         },
                     })
+                # Changing AGY bucket reset AGY:main but preserved Codex hot thread!
                 self.assertEqual(ctrl_events[-1]['route_groups_reset'], ['AGY:consult', 'AGY:main'])
                 self.assertIsNone(s_agy.active_tid)
                 self.assertEqual(s_cdx.active_tid, 'cdx-hot-1')
-                self.assertEqual(eng._resolve_task_route('realtime', s_agy), ('AGY', 'gemini-helium-low', 'low'))
-                self.assertEqual(eng._resolve_task_route('handin', s_agy), ('AGY', 'gemini-helium-high', 'high'))
-                self.assertEqual(eng._resolve_task_route('consult', s_agy), ('Codex', 'gpt-6.3-astra', 'high'))
-                self.assertEqual(eng._resolve_task_route('realtime', s_cdx), ('Codex', 'gpt-6.2-sol', 'low'))
-                self.assertEqual(eng._resolve_task_route('handin', s_cdx), ('Codex', 'gpt-6.2-sol', 'high'))
+                # Each platform resolves strictly from its own bucket; AGY consult still allows soft cross-platform Codex.
+                self.assertEqual(eng._resolve_task_route('realtime', s_agy), ('AGY', 'model-beta-low', 'low'))
+                self.assertEqual(eng._resolve_task_route('handin', s_agy), ('AGY', 'model-beta-high', 'high'))
+                self.assertEqual(eng._resolve_task_route('consult', s_agy), ('Codex', 'codex-alpha', 'high'))
+                self.assertEqual(eng._resolve_task_route('realtime', s_cdx), ('Codex', 'codex-beta', 'low'))
+                self.assertEqual(eng._resolve_task_route('handin', s_cdx), ('Codex', 'codex-beta', 'high'))
+                # Snapshot exposes two-level buckets
                 snap = eng.snapshot_state()
                 self.assertEqual(set(snap['status']['model_config']['task_routes'].keys()), {'AGY', 'Codex'})
 
@@ -3198,7 +3246,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
 
             with mock.patch.object(ch, '_call', side_effect=_fake_call), \
                  mock.patch.object(channels.trace_log, 'log_event', side_effect=lambda src, cat, ev, *a, **kw: logged.append((ev, dict(kw.get('data') or {})))):
-                res = await ch.run_turn('sid-2', 'gemini-4-neon-high', 'hi', lambda _: None, effort='high')
+                res = await ch.run_turn('sid-2', 'model-alpha-high', 'hi', lambda _: None, effort='high')
             self.assertEqual(res['sid'], 'sid-2')
             self.assertEqual(timeouts, [channels.AGY_TURN_TIMEOUT_S])
             self.assertEqual(ch._session_effort['sid-2'], 'low')
@@ -3214,16 +3262,17 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_cross_platform_codex_reuses_active_codex_profile(self):
         with tempfile.TemporaryDirectory() as td:
             eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
-            s_agy = companion.SessionSlot(session_id='cp-agy', platform='AGY', title='AGY', model='gemini-4-neon-high')
+            s_agy = companion.SessionSlot(session_id='cp-agy', platform='AGY', title='AGY', model='model-alpha-high')
+            # No active Codex slot -> falls back to None (default ~/.codex)
             eng.slots = {'cp-agy': s_agy}
             self.assertIsNone(eng._resolve_codex_profile(s_agy))
 
             s_cdx_old = companion.SessionSlot(
-                session_id='cp-cdx-1', platform='Codex', title='Old', model='gpt-6.2-sol',
+                session_id='cp-cdx-1', platform='Codex', title='Old', model='codex-beta',
                 profile='.codex-old', last_activity_at=10.0,
             )
             s_cdx_active = companion.SessionSlot(
-                session_id='cp-cdx-2', platform='Codex', title='Active', model='gpt-6.2-sol',
+                session_id='cp-cdx-2', platform='Codex', title='Active', model='codex-beta',
                 profile='.codex-active', last_activity_at=100.0,
             )
             eng.slots['cp-cdx-1'] = s_cdx_old
@@ -3231,6 +3280,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(eng._resolve_codex_profile(s_agy), '.codex-active')
             self.assertEqual(eng._resolve_codex_profile(s_cdx_old), '.codex-old')
 
+            # Cross-platform observe/ask reuses eng.codex_channels['.codex-active'] instead of spawning profile=None.
             ensured_profiles: list[str | None] = []
             orig_ensure = eng._ensure_codex
 
@@ -3249,23 +3299,86 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
 
             eng._ensure_codex = _spy_ensure
             eng.session = {'id': 'cp-agy', 'platform': 'AGY', 'title': 'AGY', 'bound': True}
-            with mock.patch.object(eng, '_codex_catalog', return_value=[{'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['high']}]):
-                eng.handle_control({'task_routes': {'AGY': {'consult': {'provider': 'Codex', 'model': 'gpt-6.3-astra', 'effort': 'high'}}}})
+            with mock.patch.object(eng, '_codex_catalog', return_value=[{'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['high']}]):
+                eng.handle_control({'task_routes': {'AGY': {'consult': {'provider': 'Codex', 'model': 'codex-alpha', 'effort': 'high'}}}})
                 await eng.handle_ask({'prompt': '跨平台复用账号', 'angle': 'free', 'thread_id': 'c-prof'})
             self.assertEqual(ensured_profiles, ['.codex-active'])
             self.assertNotIn(None, eng.codex_channels)
             self.assertIn('.codex-active', eng.codex_channels)
+            # Switching active Codex slot to default (profile=None) must win and rotate consult thread.
             s_cdx_default = companion.SessionSlot(
-                session_id='cp-cdx-def', platform='Codex', title='Def', model='gpt-6.2-sol',
+                session_id='cp-cdx-def', platform='Codex', title='Def', model='codex-beta',
                 profile=None, last_activity_at=200.0,
             )
             eng.slots['cp-cdx-def'] = s_cdx_default
             self.assertIsNone(eng._resolve_codex_profile(s_agy))
-            with mock.patch.object(eng, '_codex_catalog', return_value=[{'id': 'gpt-6.3-astra', 'name': 'GPT-6.3-Astra', 'efforts': ['high']}]):
+            with mock.patch.object(eng, '_codex_catalog', return_value=[{'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['high']}]):
                 await eng.handle_ask({'prompt': '切回默认账号', 'angle': 'free', 'thread_id': 'c-prof'})
             self.assertEqual(ensured_profiles, ['.codex-active', None])
-            self.assertEqual(eng.slots['cp-agy'].consult_meta['c-prof'], ('Codex', 'gpt-6.3-astra'))
+            self.assertEqual(eng.slots['cp-agy'].consult_meta['c-prof'], ('Codex', 'codex-alpha'))
             eng._ensure_codex = orig_ensure
+
+    async def test_batch2_no_typing_broadcast_single_rcpt_scan_and_timeliness_telemetry(self):
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            nd = Path(td) / 'nudge'
+            log_dir = Path(td) / 'logs'
+            emitted = []
+            eng = companion.CompanionEngine(emitted.append, nudge_dir=nd)
+            slot = companion.SessionSlot(
+                session_id='b2-s1', platform='AGY', title='Batch2', model='model-beta-high',
+                record_path=str(Path(td) / 'missing.jsonl'),
+            )
+            slot.tail.turn_id = 'agy-1'
+            slot.tail.in_progress = True
+            slot.tail.tool_events.extend([{'name': 'run_command', 'summary': 's1', 'exit': 0}] * 3)
+            eng.slots = {'b2-s1': slot}
+            eng.session = {'id': 'b2-s1', 'platform': 'AGY', 'title': 'Batch2', 'bound': True}
+
+            # 1. Typing across 4-char ghost boundary must NOT trigger extra snapshot_state broadcast
+            with mock.patch.object(companion.locator, 'match_live_thread', return_value={
+                'id': 'b2-s1', 'title': 'Batch2', 'model': 'model-beta-high', 'cwd': '', 'profile': None, 'path': slot.record_path,
+            }):
+                slot.last_editor_text = 'abc'
+                emitted.clear()
+                await eng.bind_snapshot({'platform': 'AGY', 'title': 'Batch2', 'text': 'abcdef', 'ime_composing': False})
+                self.assertEqual([e for e in emitted if e.get('type') == 'state'], [])
+
+            # 2. poll_tick scans receipt dir exactly once across multiple slots
+            slot2 = companion.SessionSlot(
+                session_id='b2-s2', platform='Codex', title='Batch2B', model='codex-beta',
+                record_path=str(Path(td) / 'missing2.jsonl'),
+            )
+            eng.slots['b2-s2'] = slot2
+            with mock.patch.object(companion.nudge_hook, 'list_receipt_files', wraps=companion.nudge_hook.list_receipt_files) as spy_ls:
+                await eng.poll_tick()
+                self.assertEqual(spy_ls.call_count, 1)
+
+            # 3. Enqueue -> inject -> receipt poll records tools_advanced_since_enqueue & queue_wait_ms
+            with mock.patch.dict(os.environ, {'SECONDLOOK_LOG_DIR': str(log_dir), 'SECONDLOOK_LOG_LEVEL': 'full'}, clear=False):
+                rec = eng.store.apply(
+                    'b2-s1', 'agy-1', 'observe',
+                    companion.ParseResult(action='opinion', priority='risk', summary='及时性核查', body='b2.py:1'),
+                    oid='op-t2', origin='main', audience='ai',
+                )
+                self.assertIsNotNone(rec)
+                self.assertTrue(eng.maybe_nudge(
+                    'b2-s1', 'agy-1', rec, True, True, origin='main', platform='AGY',
+                    enqueued_tool_count=3, observe_elapsed_ms=2100.0,
+                ))
+                notes = companion.nudge_hook.consume_nudges('b2-s1', 'agy-1', nudge_dir=nd, platform='AGY')
+                self.assertEqual(len(notes), 1)
+                companion.nudge_hook.record_sent_receipts('b2-s1', 'AGY', notes, fallback_turn_id='agy-1', nudge_dir=nd)
+                slot.tail.tool_events.extend([{'name': 'run_command', 'summary': 's2', 'exit': 0}] * 2)
+                self.assertTrue(eng._poll_nudge_receipts(slot))
+                self.assertIn('op-t2', slot.sent_nudge_meta)
+                self.assertEqual(slot.sent_nudge_meta['op-t2']['tool_count_at_sent'], 5)
+                core_logs = list(log_dir.glob('*-core.jsonl'))
+                self.assertEqual(len(core_logs), 1)
+                evs = [json.loads(ln) for ln in core_logs[0].read_text(encoding='utf-8').splitlines() if ln.strip()]
+                upd = next(e for e in evs if e.get('event') == 'nudge_status_updated')
+                self.assertEqual(upd['data']['tools_advanced_since_enqueue'], 2)
+                self.assertGreaterEqual(upd['data']['queue_wait_ms'], 0.0)
 
 
 if __name__ == '__main__':

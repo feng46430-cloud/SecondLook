@@ -35,6 +35,7 @@ internal sealed class V2Options
     public Dictionary<string, Dictionary<string, TaskRouteOption>>? PlatformTaskRoutes { get; set; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, TaskRouteOption>? TaskRoutes { get; set; }
+    public List<CustomApiOption>? CustomApis { get; set; }
 }
 
 internal sealed class AppHost : System.Windows.Application
@@ -424,13 +425,88 @@ internal sealed class AppHost : System.Windows.Application
 
     private static string NormalizeProviderValue(string? raw)
     {
-        var s = (raw ?? "").Trim().ToLowerInvariant();
-        return s switch
+        var t = (raw ?? "").Trim();
+        var s = t.ToLowerInvariant();
+        if (s == "agy") return "AGY";
+        if (s == "codex") return "Codex";
+        if (s.StartsWith("custom:", StringComparison.Ordinal))
         {
-            "agy" => "AGY",
-            "codex" => "Codex",
-            _ => "follow",
-        };
+            var suffix = t[7..].Trim();
+            if (!string.IsNullOrEmpty(suffix))
+                return "Custom:" + suffix;
+        }
+        return "follow";
+    }
+
+    private void EnsureCustomApisNormalized()
+    {
+        var normalized = new List<CustomApiOption>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_options.CustomApis != null)
+        {
+            foreach (var item in _options.CustomApis)
+            {
+                if (item == null) continue;
+                var id = (item.Id ?? "").Trim();
+                if (string.IsNullOrEmpty(id))
+                    id = "api-" + Guid.NewGuid().ToString("N")[..8];
+                if (!seen.Add(id)) continue;
+                var name = (item.Name ?? "").Trim();
+                var fetched = new List<string>();
+                var fSeen = new HashSet<string>(StringComparer.Ordinal);
+                if (item.FetchedModels != null)
+                {
+                    foreach (var rawM in item.FetchedModels)
+                    {
+                        var mm = (rawM ?? "").Trim();
+                        if (!string.IsNullOrEmpty(mm) && fSeen.Add(mm))
+                            fetched.Add(mm);
+                    }
+                }
+                normalized.Add(new CustomApiOption
+                {
+                    Id = id,
+                    Name = string.IsNullOrEmpty(name) ? id : name,
+                    BaseUrl = (item.BaseUrl ?? "").Trim().TrimEnd('/'),
+                    ApiKey = (item.ApiKey ?? "").Trim(),
+                    Models = (item.Models ?? "").Trim(),
+                    FetchedModels = fetched,
+                });
+            }
+        }
+        _options.CustomApis = normalized;
+    }
+
+    private List<object> BuildCustomApisPayload(bool includeSecret)
+    {
+        EnsureCustomApisNormalized();
+        var list = new List<object>();
+        foreach (var api in _options.CustomApis!)
+        {
+            if (includeSecret)
+            {
+                list.Add(new
+                {
+                    id = api.Id,
+                    name = api.Name,
+                    base_url = api.BaseUrl,
+                    api_key = api.ApiKey,
+                    models = string.Join(", ", api.ParsedModels()),
+                });
+            }
+            else
+            {
+                list.Add(new
+                {
+                    id = api.Id,
+                    name = api.Name,
+                    base_url = api.BaseUrl,
+                    model_count = api.ParsedModels().Count,
+                    has_key = !string.IsNullOrEmpty(api.ApiKey),
+                });
+            }
+        }
+        return list;
     }
 
     private bool EnsureTaskRoutesNormalized()
@@ -461,6 +537,9 @@ internal sealed class AppHost : System.Windows.Application
         }
         else if (_options.TaskRoutes != null)
         {
+            // One-time lossless migration from legacy flat TaskRoutes into host-platform buckets.
+            // Each entry moves strictly into its own provider's bucket so Codex realtime/handin
+            // immediately stops cross-routing to Gemini while preserving AGY & Codex preferences.
             foreach (var (key, _, _) in TaskRouteWindow.TaskDefs)
             {
                 var src = _options.TaskRoutes
@@ -566,6 +645,7 @@ internal sealed class AppHost : System.Windows.Application
         {
             type = "control",
             task_routes = BuildTaskRoutesPayload(),
+            custom_apis = BuildCustomApisPayload(includeSecret: true),
             agy_model = _options.AgyModel,
             agy_effort = _options.AgyEffort,
             codex_model = _options.CodexModel,
@@ -777,6 +857,7 @@ internal sealed class AppHost : System.Windows.Application
             paused = _options.Paused,
             quiet = _options.Quiet,
             task_routes = BuildTaskRoutesPayload(),
+            custom_apis = BuildCustomApisPayload(includeSecret: true),
             agy_model = NormalizeOptionValue(_options.AgyModel),
             agy_effort = NormalizeOptionValue(_options.AgyEffort, lowercase: true),
             codex_model = NormalizeOptionValue(_options.CodexModel),
@@ -1382,11 +1463,60 @@ internal sealed class AppHost : System.Windows.Application
                 pClampRescue.X >= waPrimary.Left && pClampRescue.X + pClampRescue.Width <= waPrimary.Right &&
                 pClampRescue.Y >= waPrimary.Top && pClampRescue.Y + pClampRescue.Height <= waPrimary.Bottom;
 
-            // Verify JS host bridge exposes all v3 APIs (drag/reset/size + quote halo + ghost continuation)
-            var apiCheckJs = "Boolean(window.SecondLookHost && ['startDrag','resetPosition','setSize','highlightQuote','clearHighlight','showGhost','hideGhost'].every(k => typeof window.SecondLookHost[k] === 'function'))";
+            // Verify JS host bridge exposes all v3 APIs (drag/reset/size/readingHeight + quote halo + ghost continuation)
+            var apiCheckJs = "Boolean(window.SecondLookHost && ['startDrag','resetPosition','setSize','requestReadingHeight','highlightQuote','clearHighlight','showGhost','hideGhost'].every(k => typeof window.SecondLookHost[k] === 'function'))";
             var dragApiTask = ov.EvalScriptAsync(apiCheckJs);
             string dragApiCheck = await WaitAsync(dragApiTask, TimeSpan.FromSeconds(5)) ? dragApiTask.Result : "false";
             bool hostV3ApisOk = string.Equals(dragApiCheck.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
+            // Verify temporary downward-only reading height bridge (no persistence, top/width locked, <=0 restores baseline)
+            bool rhMathOk =
+                OverlayWindow.ComputeReadingHeight(300, 100, 1000, 720, 1.0) == 720
+                && OverlayWindow.ComputeReadingHeight(300, 100, 1000, 1500, 1.0) == 900
+                && OverlayWindow.ComputeReadingHeight(450, 100, 1200, 600, 1.5) == 900
+                && OverlayWindow.ComputeReadingHeight(500, 100, 1000, 320, 1.0) == 500
+                && OverlayWindow.ComputeReadingHeight(500, 100, 1000, 0, 1.0) == 500
+                && OverlayWindow.ComputeReadingHeight(500, 100, 1000, -10, 1.0) == 500
+                && OverlayWindow.ComputeReadingHeight(500, 100, 1000, double.NaN, 1.0) == 500;
+            int rhCommitted = 0;
+            Action<int, int, int, int> rhCommitHandler = (_, _, _, _) => rhCommitted++;
+            ov.BoundsCommitted += rhCommitHandler;
+            bool rhBridgeOk = false;
+            try
+            {
+                if (ov.TryGetWindowRect(out var beforeRc))
+                {
+                    int beforeW = beforeRc.Right - beforeRc.Left;
+                    int beforeH = beforeRc.Bottom - beforeRc.Top;
+                    var growTask = ov.EvalScriptAsync("window.SecondLookHost.requestReadingHeight(900); true;");
+                    _ = await WaitAsync(growTask, TimeSpan.FromSeconds(5));
+                    await Task.Delay(120);
+                    bool gotAfter = ov.TryGetWindowRect(out var afterRc);
+                    bool growOk = gotAfter
+                        && afterRc.Left == beforeRc.Left
+                        && afterRc.Top == beforeRc.Top
+                        && (afterRc.Right - afterRc.Left) == beforeW
+                        && (afterRc.Bottom - afterRc.Top) >= beforeH
+                        && rhCommitted == 0;
+                    var restoreTask = ov.EvalScriptAsync("window.SecondLookHost.requestReadingHeight(0); true;");
+                    _ = await WaitAsync(restoreTask, TimeSpan.FromSeconds(5));
+                    await Task.Delay(120);
+                    bool gotRestored = ov.TryGetWindowRect(out var restoredRc);
+                    bool restoreOk = gotRestored
+                        && restoredRc.Left == beforeRc.Left
+                        && restoredRc.Top == beforeRc.Top
+                        && (restoredRc.Right - restoredRc.Left) == beforeW
+                        && (restoredRc.Bottom - restoredRc.Top) == beforeH
+                        && ov.ReadingBaseHeightPx == null
+                        && rhCommitted == 0;
+                    rhBridgeOk = growOk && restoreOk;
+                }
+            }
+            finally
+            {
+                ov.BoundsCommitted -= rhCommitHandler;
+            }
+            bool readingHeightOk = rhMathOk && rhBridgeOk;
 
             // Verify drag bridge contract (startDrag exposed; synthetic non-Alt pointerdown probe stays non-dragging with 0 JS errors)
             var dragFnTask = ov.EvalScriptAsync("typeof window.SecondLookHost?.startDrag === 'function'");
@@ -1598,13 +1728,31 @@ internal sealed class AppHost : System.Windows.Application
                             && rtJson.Contains("\"CodexEffort\":\"follow\"", StringComparison.Ordinal)
                             && rtJson.Contains("\"PlatformTaskRoutes\":", StringComparison.Ordinal);
                         var testCat = ReadCombinedModelCatalog();
+                        var testCustomApis = new List<CustomApiOption>
+                        {
+                            new()
+                            {
+                                Id = "probe-api",
+                                Name = "DeepSeek",
+                                BaseUrl = "https://api.deepseek.com/v1",
+                                ApiKey = "",
+                                Models = "deepseek-chat",
+                                FetchedModels = new List<string> { "deepseek-reasoner" },
+                            },
+                        };
                         await Dispatcher.InvokeAsync(() =>
                         {
-                            var probeWin = new TaskRouteWindow(CreateDefaultPlatformTaskRoutes(), testCat, _ => { });
+                            var probeWin = new TaskRouteWindow(CreateDefaultPlatformTaskRoutes(), testCustomApis, testCat, (_, _) => { });
                             var collected = probeWin.CollectRoutes();
+                            var collectedApis = probeWin.CollectCustomApis();
+                            var parsed = collectedApis.Count == 1 ? collectedApis[0].ParsedModels() : new List<string>();
                             taskRouteConfigOk = collected.Count == 2
                                 && collected.TryGetValue("AGY", out var cAgy) && cAgy.Count == 4
-                                && collected.TryGetValue("Codex", out var cCdx) && cCdx.Count == 4;
+                                && collected.TryGetValue("Codex", out var cCdx) && cCdx.Count == 4
+                                && collectedApis.Count == 1
+                                && collectedApis[0].Id == "probe-api"
+                                && parsed.Contains("deepseek-chat")
+                                && parsed.Contains("deepseek-reasoner");
                             probeWin.Close();
                         });
                     }
@@ -1774,6 +1922,8 @@ internal sealed class AppHost : System.Windows.Application
             result["hit_surface_ready_ok"] = hitSurfaceReadyOk;
             result["drag_visibility_logic_ok"] = dragVisibilityLogicOk;
             result["host_v3_apis_ok"] = hostV3ApisOk;
+            result["reading_height_ok"] = readingHeightOk;
+            result["reading_height_detail"] = new { math_ok = rhMathOk, bridge_ok = rhBridgeOk, committed = rhCommitted };
             result["presence_math_ok"] = presenceMathOk;
             result["backdrop_math_ok"] = backdropMathOk;
             result["backdrop_detail"] = new { dark_ok = bdDarkOk, light_ok = bdLightOk, hyst_ok = bdHystOk, live_ok = bdLiveOk, dark_luma = bdDark.BgLuma, light_luma = bdLight.BgLuma, live_luma = liveSnap.BgLuma, live_theme = liveSnap.TargetTheme };
@@ -1835,7 +1985,7 @@ internal sealed class AppHost : System.Windows.Application
             result["js_error_details"] = jsErrList;
             result["used_synthetic_ui"] = _selfTestTempUiDir != null;
 
-            bool allOk = wsOk && coreStateOk && regions1 > 0 && placement1Ok && placement1 == "free" && placement2Ok && placementMathOk && hostV3ApisOk && dragBridgeOk && dragVisibilityLogicOk && hitSurfaceReadyOk && presenceMathOk
+            bool allOk = wsOk && coreStateOk && regions1 > 0 && placement1Ok && placement1 == "free" && placement2Ok && placementMathOk && hostV3ApisOk && readingHeightOk && dragBridgeOk && dragVisibilityLogicOk && hitSurfaceReadyOk && presenceMathOk
                 && backdropMathOk && backdropLiveToneOk
                 && rotOk && token1 != token2
                 && reconnOk && reg2Ok && badToken403 && badOrigin403 && largeOk
@@ -1962,12 +2112,30 @@ internal sealed class AppHost : System.Windows.Application
                 });
             }
         }
+        EnsureCustomApisNormalized();
+        foreach (var api in _options.CustomApis!)
+        {
+            if (string.IsNullOrWhiteSpace(api.BaseUrl)) continue;
+            var apiLabel = string.IsNullOrWhiteSpace(api.Name) ? api.Id : api.Name;
+            foreach (var m in api.ParsedModels())
+            {
+                list.Add(new TaskRouteCatalogItem
+                {
+                    Provider = $"Custom:{api.Id}",
+                    Id = m,
+                    Name = m,
+                    ApiName = apiLabel,
+                    Efforts = new List<string>(),
+                });
+            }
+        }
         return list;
     }
 
     private void OpenTaskRouteWindow()
     {
         EnsureTaskRoutesNormalized();
+        EnsureCustomApisNormalized();
         if (_taskRouteWin != null && _taskRouteWin.IsLoaded)
         {
             if (_taskRouteWin.WindowState == WindowState.Minimized)
@@ -1983,12 +2151,20 @@ internal sealed class AppHost : System.Windows.Application
                 bucket[key] = _options.PlatformTaskRoutes![plat][key].Clone();
             current[plat] = bucket;
         }
-        var win = new TaskRouteWindow(current, ReadCombinedModelCatalog(), saved =>
+        var currentApis = _options.CustomApis!.Select(a => a.Clone()).ToList();
+        var win = new TaskRouteWindow(current, currentApis, ReadCombinedModelCatalog(), (savedRoutes, savedApis) =>
         {
-            _options.PlatformTaskRoutes = saved;
+            _options.PlatformTaskRoutes = savedRoutes;
+            _options.CustomApis = savedApis;
             EnsureTaskRoutesNormalized();
+            EnsureCustomApisNormalized();
             SendModelControl();
-            Trace("lifecycle", "tray_action", new { action = "save_task_routes", task_routes = BuildTaskRoutesPayload() });
+            Trace("lifecycle", "tray_action", new
+            {
+                action = "save_task_routes",
+                task_routes = BuildTaskRoutesPayload(),
+                custom_apis = BuildCustomApisPayload(includeSecret: false),
+            });
         });
         win.Closed += (_, _) => { if (ReferenceEquals(_taskRouteWin, win)) _taskRouteWin = null; };
         _taskRouteWin = win;

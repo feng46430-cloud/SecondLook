@@ -2,13 +2,18 @@
 import asyncio
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import tomllib
+import urllib.error
+import urllib.request
+import uuid
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -17,6 +22,7 @@ import locator
 import trace_log
 
 AGY_TURN_TIMEOUT_S = 120
+OPENAI_TURN_TIMEOUT_S = 120
 
 CODEX_OFF = (
     'hooks', 'plugins', 'apps', 'memories', 'browser_use', 'code_mode_host',
@@ -37,7 +43,23 @@ CODEX_OFF = (
     'retain_client_tool_outputs',
 )
 _AGY_DENY = {'permissions': {'deny': ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'mcp(*)']}}
+_AGY_OBSERVER_AGENT_NAME = 'observer'
+_AGY_OBSERVER_AGENT_MD = (
+    '---\n'
+    'name: observer\n'
+    'description: Isolated read-only companion channel with zero tools\n'
+    'tools: []\n'
+    '---\n'
+    '你运行在纯文本只读隔离通道中，没有任何文件、命令、网络或 MCP 工具可用。'
+    '请严格遵循首条用户消息中的输出契约，仅基于已提供的文本内容直接判断并输出。\n'
+)
 _AGY_TRANSIENT = ('plan model not specified', 'failed to construct executor')
+
+
+def _int_usage_dict(raw) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
 
 
 def _image_to_data_url(item: dict, max_bytes: int = 2 * 1024 * 1024) -> tuple[str, str, str] | None:
@@ -78,6 +100,7 @@ class CodexChannel:
         self._nid = 1
         self._pending: dict[int, asyncio.Future] = {}
         self._events: dict[str, asyncio.Queue] = {}
+        self._thread_totals: dict[str, dict[str, int]] = {}
         self._start_lock: asyncio.Lock | None = None
         self._start_lock_loop: asyncio.AbstractEventLoop | None = None
         self._initialized = False
@@ -103,6 +126,7 @@ class CodexChannel:
                     pass
             self.proc = None
             self._initialized = False
+            self._thread_totals.clear()
             self._fail_pending('channel_restarting')
             home = locator.codex_home(self.profile)
             cmd = [locator.codex_cli_path(), 'app-server', '--listen', 'stdio://', '--enable', 'omit_skill_descriptions',
@@ -203,6 +227,13 @@ class CodexChannel:
                 self._initialized = False
                 self._fail_pending('channel_closed')
 
+    def _remember_thread_total(self, tid: str, total: dict[str, int]) -> None:
+        if not tid:
+            return
+        if tid not in self._thread_totals and len(self._thread_totals) >= 256:
+            self._thread_totals.pop(next(iter(self._thread_totals)), None)
+        self._thread_totals[tid] = dict(total)
+
     async def open_thread(self, model: str, contract: str) -> str:
         await self.start()
         res = await self._call('thread/start', ephemeral=True, model=model, modelProvider='openai',
@@ -210,7 +241,9 @@ class CodexChannel:
                                environments=[], baseInstructions=contract)
         if res.get('approvalPolicy') != 'never' or (res.get('sandbox') or {}).get('type') != 'readOnly':
             raise ValueError('Codex 只读沙箱核验未通过。')
-        return res['thread']['id']
+        tid = res['thread']['id']
+        self._remember_thread_total(tid, {})
+        return tid
 
     async def run_turn(self, tid: str, model: str, text: str, on_delta, *, low_effort: bool = False, effort: str | None = None, images: list[dict] | None = None) -> dict:
         q: asyncio.Queue = asyncio.Queue()
@@ -227,6 +260,11 @@ class CodexChannel:
         if eff:
             kw['effort'] = eff
         usage, ttft, t0 = {}, None, time.perf_counter()
+        last_usage: dict = {}
+        first_last: dict[str, int] = {}
+        first_total: dict[str, int] = {}
+        cur_total: dict[str, int] = {}
+        usage_events = 0
         attempt_chunks: list[str] = []
         sent_images = encoded_count
         image_fallback = False
@@ -250,13 +288,53 @@ class CodexChannel:
                     attempt_chunks.append(d)
                     on_delta(d)
                 elif method == 'thread/tokenUsage/updated':
-                    usage = ((params.get('tokenUsage') or {}).get('last') or {})
+                    tu = params.get('tokenUsage') or {}
+                    raw_last = tu.get('last')
+                    if isinstance(raw_last, dict):
+                        last_usage = raw_last
+                        last_ints = _int_usage_dict(raw_last)
+                        if last_ints and not first_last:
+                            first_last = last_ints
+                    total_ints = _int_usage_dict(tu.get('total'))
+                    if total_ints:
+                        if not first_total:
+                            first_total = total_ints
+                        cur_total = total_ints
+                    if isinstance(raw_last, dict) or total_ints:
+                        usage_events += 1
                 elif method == 'turn/completed':
                     if (params.get('turn') or {}).get('status') == 'failed':
                         raise RuntimeError(str((params.get('turn') or {}).get('error')))
                     break
         finally:
             self._events.pop(tid, None)
+        if cur_total:
+            if tid in self._thread_totals:
+                prev = self._thread_totals[tid]
+                rolled_back = any(
+                    k in prev and cur_total.get(k, 0) < prev.get(k, 0)
+                    for k in ('totalTokens', 'inputTokens')
+                )
+                if not rolled_back:
+                    usage = {k: max(0, cur_total[k] - prev.get(k, 0)) for k in cur_total}
+                elif usage_events >= 2 and first_last and first_total:
+                    usage = {
+                        k: max(0, first_last.get(k, 0) + max(0, cur_total.get(k, 0) - first_total.get(k, 0)))
+                        for k in (set(first_last) | set(cur_total))
+                    }
+                else:
+                    usage = last_usage
+            else:
+                if usage_events >= 2 and first_last and first_total:
+                    usage = {
+                        k: max(0, first_last.get(k, 0) + max(0, cur_total.get(k, 0) - first_total.get(k, 0)))
+                        for k in (set(first_last) | set(cur_total))
+                    }
+                else:
+                    usage = last_usage
+            self._remember_thread_total(tid, cur_total)
+        else:
+            usage = last_usage
         return {
             'ttft': ttft, 'total': time.perf_counter() - t0, 'usage': usage,
             'text': ''.join(attempt_chunks),
@@ -266,6 +344,7 @@ class CodexChannel:
     async def close(self) -> None:
         async with self._get_start_lock():
             self._initialized = False
+            self._thread_totals.clear()
             rtask, proc = self.rtask, self.proc
             self.rtask = None
             self.proc = None
@@ -295,6 +374,7 @@ class AgyChannel:
         self._pending: dict[int, asyncio.Future] = {}
         self._chunks: dict[str, object] = {}
         self._session_effort: dict[str, str] = {}
+        self._turn_tool_calls: dict[str, int] = {}
         self.permission_requests = 0
         self.discovered_models: list[dict] | None = None
         self._start_lock: asyncio.Lock | None = None
@@ -325,13 +405,15 @@ class AgyChannel:
             self._fail_pending('channel_restarting')
             self._session_effort.clear()
             groot = Path(self.gem_dir.name)
-            (groot / 'config').mkdir(parents=True, exist_ok=True)
+            (groot / 'config' / 'agents').mkdir(parents=True, exist_ok=True)
             (groot / 'antigravity-cli').mkdir(parents=True, exist_ok=True)
             (groot / 'config' / 'mcp_config.json').write_text('{"mcpServers":{}}', encoding='utf-8')
             (groot / 'config' / 'config.json').write_text('{"plugins":{}}', encoding='utf-8')
+            (groot / 'config' / 'agents' / f'{_AGY_OBSERVER_AGENT_NAME}.md').write_text(_AGY_OBSERVER_AGENT_MD, encoding='utf-8')
             (groot / 'antigravity-cli' / 'settings.json').write_text(json.dumps(_AGY_DENY), encoding='utf-8')
             cmd = [locator.agy_cli_path(), 'acp', '--stdio', '--disable-telemetry',
-                   '--include-default-customizations=false', '--gemini-dir', str(groot), '--app-data-dir', 'antigravity-cli']
+                   '--include-default-customizations=false', '--gemini-dir', str(groot),
+                   '--app-data-dir', 'antigravity-cli', '--agent', _AGY_OBSERVER_AGENT_NAME]
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
@@ -409,15 +491,21 @@ class AgyChannel:
                     fut.set_result(ev)
                 elif ev.get('method') == 'session/update':
                     p = ev.get('params') or {}; upd = p.get('update') or {}
-                    if upd.get('sessionUpdate') == 'agent_message_chunk' and (cb := self._chunks.get(p.get('sessionId'))):
+                    su = upd.get('sessionUpdate')
+                    if su == 'agent_message_chunk' and (cb := self._chunks.get(p.get('sessionId'))):
                         if c := (upd.get('content') or {}).get('text', ''):
                             cb(c)
+                    elif su == 'tool_call':
+                        tsid = p.get('sessionId')
+                        if tsid:
+                            self._turn_tool_calls[tsid] = self._turn_tool_calls.get(tsid, 0) + 1
         except asyncio.CancelledError:
             pass
         finally:
             if self.proc is target:
                 self._initialized = False
                 self._fail_pending('channel_closed')
+            self._session_effort.clear()
 
     @staticmethod
     def _parse_catalog(res: dict) -> list[dict] | None:
@@ -471,7 +559,7 @@ class AgyChannel:
         return out or None
 
     async def discover_models(self) -> list[dict] | None:
-        """Dynamically query available AGY models/efforts via session/new and persist local cache."""
+        """Dynamically query available AGY models/efforts via session/new and persist local cache when supported."""
         try:
             await self.start()
             ev = await self._call('session/new', {'cwd': self.work_dir.name, 'mcpServers': []}, 30)
@@ -479,7 +567,9 @@ class AgyChannel:
             cat = self._parse_catalog(res)
             if cat:
                 self.discovered_models = cat
-                locator.save_agy_models_cache(cat)
+                _save_cache = getattr(locator, 'save_agy_models_cache', None)
+                if callable(_save_cache):
+                    _save_cache(cat)
             return cat
         except Exception:
             return None
@@ -490,25 +580,27 @@ class AgyChannel:
         res = ev.get('result') or {}
         if cat := self._parse_catalog(res):
             self.discovered_models = cat
-            locator.save_agy_models_cache(cat)
+            _save_cache = getattr(locator, 'save_agy_models_cache', None)
+            if callable(_save_cache):
+                _save_cache(cat)
         sid = res.get('sessionId')
         split = locator.split_agy_model(model, force_low=force_low)
         eff_req = str(effort).strip().lower() if effort else ''
         if split:
             family, orig_eff, _ = split
             use_eff = eff_req if eff_req in locator.VALID_EFFORTS else orig_eff
-            for cid, val in (('mode', 'plan'), ('model', family), ('thought_level', use_eff)):
+            for cid, val in (('mode', 'default'), ('model', family), ('thought_level', use_eff)):
                 await self._call('session/set_config_option', {'sessionId': sid, 'configId': cid, 'value': val}, 15)
             if sid:
                 self._session_effort[sid] = use_eff
         elif eff_req in locator.VALID_EFFORTS:
             family = locator.canonical_model('AGY', model) or model
-            for cid, val in (('mode', 'plan'), ('model', family), ('thought_level', eff_req)):
+            for cid, val in (('mode', 'default'), ('model', family), ('thought_level', eff_req)):
                 await self._call('session/set_config_option', {'sessionId': sid, 'configId': cid, 'value': val}, 15)
             if sid:
                 self._session_effort[sid] = eff_req
         else:
-            await self._call('session/set_mode', {'sessionId': sid, 'modeId': 'plan'}, 15)
+            await self._call('session/set_mode', {'sessionId': sid, 'modeId': 'default'}, 15)
             await self._call('session/set_model', {'sessionId': sid, 'modelId': locator.canonical_model('AGY', model) or model}, 15)
             if sid:
                 self._session_effort[sid] = ''
@@ -538,6 +630,7 @@ class AgyChannel:
                 full_prompt.append({'type': 'image', 'data': enc[1], 'mimeType': enc[0]})
                 encoded_count += 1
         self._chunks[cur_sid] = _make_cb(attempt_chunks)
+        self._turn_tool_calls[cur_sid] = 0
         sent_images = encoded_count
         image_fallback = False
         transient_retry = False
@@ -579,12 +672,14 @@ class AgyChannel:
                 else:
                     raise
         finally:
+            tool_call_count = sum(self._turn_tool_calls.pop(s, 0) for s in tracked_sids)
             for s in tracked_sids:
                 self._chunks.pop(s, None)
         return {
             'sid': cur_sid, 'ttft': ttft, 'total': time.perf_counter() - t0,
             'usage': (res.get('result') or {}).get('usage') or {},
             'text': ''.join(attempt_chunks),
+            'tool_call_count': tool_call_count,
             'image_count': sent_images, 'image_fallback': image_fallback, 'transient_retry': transient_retry,
         }
 
@@ -609,3 +704,320 @@ class AgyChannel:
             self._session_effort.clear()
             shutil.rmtree(self.work_dir.name, ignore_errors=True)
             shutil.rmtree(self.gem_dir.name, ignore_errors=True)
+
+
+def _resolve_chat_endpoint(base_url: str) -> str:
+    url = str(base_url or '').strip().rstrip('/')
+    if not url:
+        return ''
+    if url.lower().endswith('/chat/completions'):
+        return url
+    return url + '/chat/completions'
+
+
+def _resolve_api_key(raw: str) -> str:
+    val = str(raw or '').strip()
+    if not val:
+        return ''
+    m = re.fullmatch(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)', val)
+    if m:
+        env_name = m.group(1) or m.group(2)
+        return os.environ.get(env_name, '').strip()
+    return val
+
+
+def _normalize_openai_usage(raw) -> dict[str, int | float]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int | float] = {}
+    for k in ('prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens'):
+        v = raw.get(k)
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[k] = v
+    p_details = raw.get('prompt_tokens_details')
+    if isinstance(p_details, dict):
+        cv = p_details.get('cached_tokens')
+        if isinstance(cv, int) and not isinstance(cv, bool):
+            out['cached_tokens'] = cv
+    if 'cached_tokens' not in out and 'prompt_cache_hit_tokens' in out:
+        out['cached_tokens'] = out['prompt_cache_hit_tokens']
+    c_details = raw.get('completion_tokens_details')
+    if isinstance(c_details, dict):
+        rv = c_details.get('reasoning_tokens')
+        if isinstance(rv, int) and not isinstance(rv, bool):
+            out['reasoning_tokens'] = rv
+    oc = raw.get('opencode')
+    if isinstance(oc, dict):
+        for src_k, dst_k in (('list_cost', 'opencode_list_cost'), ('allowance', 'opencode_allowance')):
+            nv = oc.get(src_k)
+            if isinstance(nv, (int, float)) and not isinstance(nv, bool):
+                out[dst_k] = float(nv)
+        oc_tok = oc.get('tokens')
+        if isinstance(oc_tok, dict):
+            cr = oc_tok.get('cache_read')
+            if isinstance(cr, int) and not isinstance(cr, bool) and 'cached_tokens' not in out:
+                out['cached_tokens'] = cr
+    return out
+
+
+class OpenAICompatChannel:
+    """Zero-dependency OpenAI-compatible HTTP/SSE companion channel (stdlib only)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = '',
+        *,
+        timeout_s: float = OPENAI_TURN_TIMEOUT_S,
+        max_threads: int = 64,
+    ) -> None:
+        self.base_url = str(base_url or '').strip().rstrip('/')
+        self.endpoint = _resolve_chat_endpoint(self.base_url)
+        self._raw_api_key = str(api_key or '').strip()
+        self.timeout_s = float(timeout_s)
+        self.max_threads = max(1, int(max_threads))
+        self._threads: dict[str, dict] = {}
+        self._no_stream_options = False
+        self._closed = False
+        self._active_resps: set = set()
+        self._resp_lock = threading.Lock()
+
+    def _redact(self, text: str, key: str) -> str:
+        s = str(text or '')
+        if key:
+            s = s.replace(key, '***')
+        if self._raw_api_key and not self._raw_api_key.startswith('$'):
+            s = s.replace(self._raw_api_key, '***')
+        return s
+
+    def _evict_if_needed(self) -> None:
+        while len(self._threads) >= self.max_threads:
+            oldest = next(iter(self._threads))
+            self._threads.pop(oldest, None)
+
+    async def open_thread(self, model: str, instructions: str) -> str:
+        self._evict_if_needed()
+        tid = f'oai-{uuid.uuid4().hex[:12]}'
+        self._threads[tid] = {'model': str(model or ''), 'system': str(instructions or ''), 'messages': []}
+        return tid
+
+    def _sync_stream_request(
+        self,
+        payload: dict,
+        key: str,
+        on_chunk,
+        on_reasoning,
+        tid: str = '',
+    ) -> tuple[str, int, dict[str, int | float]]:
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream, application/json',
+            'User-Agent': 'SecondLook/2.0 (OpenAI-Compatible Client)',
+        }
+        if key:
+            headers['Authorization'] = f'Bearer {key}'
+        if tid and 'opencode.ai' in self.endpoint.lower():
+            headers['x-opencode-session'] = str(tid)
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            headers=headers,
+            method='POST',
+        )
+        chunks: list[str] = []
+        reasoning_chars = 0
+        usage: dict[str, int] = {}
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                with self._resp_lock:
+                    if self._closed:
+                        raise RuntimeError('channel_closed')
+                    self._active_resps.add(resp)
+                try:
+                    ctype = str(resp.headers.get('Content-Type') or '').lower()
+                    if 'application/json' in ctype and 'event-stream' not in ctype:
+                        body = json.loads(resp.read().decode('utf-8', errors='replace'))
+                        if isinstance(body, dict):
+                            usage = _normalize_openai_usage(body.get('usage'))
+                            choices = body.get('choices') or []
+                            if choices and isinstance(choices[0], dict):
+                                msg = choices[0].get('message') or {}
+                                rtxt = msg.get('reasoning_content')
+                                if isinstance(rtxt, str) and rtxt:
+                                    reasoning_chars += len(rtxt)
+                                    on_reasoning(rtxt)
+                                txt = msg.get('content')
+                                if isinstance(txt, str) and txt:
+                                    chunks.append(txt)
+                                    on_chunk(txt)
+                        return ''.join(chunks), reasoning_chars, usage
+
+                    for raw_line in resp:
+                        if self._closed:
+                            break
+                        line = raw_line.decode('utf-8', errors='replace').strip()
+                        if not line or line.startswith(':'):
+                            continue
+                        if not line.startswith('data:'):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == '[DONE]':
+                            break
+                        try:
+                            evt = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        if not isinstance(evt, dict):
+                            continue
+                        if isinstance(evt.get('usage'), dict):
+                            usage = _normalize_openai_usage(evt['usage'])
+                        choices = evt.get('choices') or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        delta = choices[0].get('delta') or {}
+                        if isinstance(delta, dict):
+                            rtxt = delta.get('reasoning_content')
+                            if isinstance(rtxt, str) and rtxt:
+                                reasoning_chars += len(rtxt)
+                                on_reasoning(rtxt)
+                            txt = delta.get('content')
+                            if isinstance(txt, str) and txt:
+                                chunks.append(txt)
+                                on_chunk(txt)
+                finally:
+                    with self._resp_lock:
+                        self._active_resps.discard(resp)
+        except urllib.error.HTTPError as e:
+            err_body = ''
+            try:
+                err_body = e.read().decode('utf-8', errors='replace')[:400]
+            except Exception:
+                pass
+            raise _HttpStatusError(e.code, self._redact(f'HTTP {e.code}: {err_body or e.reason}', key)) from None
+        except Exception as e:
+            raise RuntimeError(self._redact(f'{type(e).__name__}: {e}', key)) from None
+        return ''.join(chunks), reasoning_chars, usage
+
+    async def run_turn(
+        self,
+        tid: str,
+        model: str,
+        text: str,
+        on_delta,
+        *,
+        images: list[dict] | None = None,
+        on_reset=None,
+        **_,
+    ) -> dict:
+        if not self.endpoint:
+            raise RuntimeError('custom_api_missing_base_url')
+        state = self._threads.get(tid)
+        if state is None:
+            state = {'model': str(model or ''), 'system': '', 'messages': []}
+            self._threads[tid] = state
+        key = _resolve_api_key(self._raw_api_key)
+        loop = asyncio.get_running_loop()
+        t0 = time.perf_counter()
+        ttft: float | None = None
+
+        def _mark_ttft() -> None:
+            nonlocal ttft
+            if ttft is None:
+                ttft = time.perf_counter() - t0
+
+        def _emit_chunk(chunk: str) -> None:
+            _mark_ttft()
+            if on_delta is not None:
+                loop.call_soon_threadsafe(on_delta, chunk)
+
+        def _emit_reasoning(_chunk: str) -> None:
+            _mark_ttft()
+
+        messages: list[dict] = []
+        if state['system']:
+            messages.append({'role': 'system', 'content': state['system']})
+        messages.extend(state['messages'])
+
+        img_parts: list[dict] = []
+        for it in (images or [])[-2:]:
+            if enc := _image_to_data_url(it):
+                img_parts.append({'type': 'image_url', 'image_url': {'url': enc[2]}})
+
+        sent_images = len(img_parts)
+        image_fallback = False
+
+        def _build_payload(*, with_images: bool, with_stream_options: bool) -> dict:
+            user_content: object = text
+            if with_images and img_parts:
+                user_content = [{'type': 'text', 'text': text}] + img_parts
+            pl: dict = {
+                'model': str(model or state.get('model') or ''),
+                'messages': messages + [{'role': 'user', 'content': user_content}],
+                'stream': True,
+            }
+            if with_stream_options:
+                pl['stream_options'] = {'include_usage': True}
+            return pl
+
+        use_images = sent_images > 0
+        use_so = not self._no_stream_options
+        full_text = ''
+        reasoning_chars = 0
+        usage: dict[str, int] = {}
+
+        for _attempt in range(3):
+            payload = _build_payload(with_images=use_images, with_stream_options=use_so)
+            try:
+                full_text, reasoning_chars, usage = await asyncio.to_thread(
+                    self._sync_stream_request, payload, key, _emit_chunk, _emit_reasoning, tid,
+                )
+                break
+            except _HttpStatusError as e:
+                if e.status == 400 and use_so:
+                    use_so = False
+                    self._no_stream_options = True
+                    if on_reset is not None:
+                        on_reset()
+                    continue
+                if e.status in (400, 422) and use_images:
+                    use_images = False
+                    image_fallback = True
+                    sent_images = 0
+                    if on_reset is not None:
+                        on_reset()
+                    continue
+                raise RuntimeError(str(e)) from None
+
+        state['messages'].append({'role': 'user', 'content': text})
+        state['messages'].append({'role': 'assistant', 'content': full_text})
+        return {
+            'tid': tid,
+            'ttft': ttft,
+            'total': time.perf_counter() - t0,
+            'usage': usage,
+            'text': full_text,
+            'reasoning_chars': reasoning_chars,
+            'image_count': sent_images,
+            'image_fallback': image_fallback,
+        }
+
+    def abort(self) -> None:
+        self._closed = True
+        with self._resp_lock:
+            resps = list(self._active_resps)
+            self._active_resps.clear()
+        for r in resps:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        self.abort()
+        self._threads.clear()
+
+
+class _HttpStatusError(RuntimeError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = int(status)

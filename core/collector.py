@@ -12,7 +12,7 @@ from urllib.parse import unquote
 _SKIP_DIRS = frozenset(('bin', 'obj', '.git', '__pycache__', 'node_modules', 'local', 'output'))
 _CODE_EXTS = frozenset(('.py', '.cs', '.xaml', '.json', '.js', '.ts', '.tsx', '.html', '.css', '.toml', '.md', '.ps1'))
 _ABS_WIN_FILE_RE = re.compile(
-    r'(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^"\'<>|\r\n\t]+?\.(?:py|cs|xaml|js|ts|tsx|json|toml|md|html|css|ps1))(?::(\d+))?(?![A-Za-z0-9_.-])',
+    r'(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^"\'<>|\r\n\t\[\]\(\)`]+?\.(?:py|cs|xaml|js|ts|tsx|json|toml|md|html|css|ps1))(?::(\d+))?(?![A-Za-z0-9_.-])',
     re.I,
 )
 _SENSITIVE_DIR_NAMES = frozenset((
@@ -36,6 +36,7 @@ _SENSITIVE_DATA_WORD_RE = re.compile(
     re.I,
 )
 _SHOWING_LINES_RE = re.compile(r'Showing lines\s+(\d+)-(\d+)\s+of\s+(\d+)', re.I)
+_BG_HANDOFF_RE = re.compile(r'(?:running as a background task|background task with task id)', re.I)
 _RESULT_SIGNAL_RE = re.compile(
     r'(?:Ran\s+\d+\s+tests?|\b\d+\s+(?:passed|failed|skipped|errors?)\b|\b(?:PASSED|FAILED|SKIPPED|all_ok|VERIFIED|degraded|fallback)\b|^\s*OK(?:\s*\(.*\))?\s*$|^\s*STATUS\s*:|警告|跳过|降级)',
     re.I,
@@ -55,7 +56,10 @@ _NON_EXEC_TOOL_NAMES = frozenset((
 
 
 def _is_non_exec_output(tool_name: str, out: str) -> bool:
-    return (tool_name or '').strip().lower() in _NON_EXEC_TOOL_NAMES or bool(_SHOWING_LINES_RE.match((out or '').lstrip()))
+    if (tool_name or '').strip().lower() in _NON_EXEC_TOOL_NAMES:
+        return True
+    head_lines = (out or '').lstrip().splitlines()[:6]
+    return any(_SHOWING_LINES_RE.match(ln.lstrip()) for ln in head_lines)
 _STRICT_ERR_RE = re.compile(
     r'(?:Traceback \(most recent call last\)|\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):|\berror CS\d+:|\bBuild FAILED\b|\bPANIC:|\bFATAL\b)',
 )
@@ -70,16 +74,74 @@ def _looks_like_error(out: str, code: int | None) -> bool:
 def _clear_turn_errors(st: 'TailState') -> None:
     st.error_lines.clear()
     st._dirty_fail_tool_idxs.clear()
+    st._pending_tool_idxs.clear()
+    st._codex_call_idx.clear()
+    st._error_epoch += 1
     u0, a0, t0, _e0, d0 = st._last_sent_counts
     st._last_sent_counts = (u0, a0, t0, 0, d0)
     st._turn_tool_start = len(st.tool_events)
 _STACK_FILE_RE = re.compile(r'([A-Za-z0-9_./\\-]+\.(?:py|cs|js|ts|xaml|json))(?::|\s*\(?line\s+)(\d+)', re.I)
-_MENTIONED_FILE_RE = re.compile(r'(?<![A-Za-z0-9:/_\\-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|cs|xaml|js|ts|tsx|json|toml|md|html|css))(?![A-Za-z0-9_.-])', re.I)
+_MENTIONED_FILE_RE = re.compile(r'(?<![A-Za-z0-9:/_\\.~-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|cs|xaml|js|ts|tsx|json|toml|md|html|css))(?![A-Za-z0-9_.-])', re.I)
 _EDIT_KEYWORDS = ('edit_file', 'write_file', 'apply_patch', 'patch', 'set-content', 'out-file', 'add-content', 'sed -i', 'tee ')
-_TEST_KEYWORDS = ('pytest', 'unittest', 'dotnet test', 'npm test', 'vitest', 'jest', 'cargo test', 'go test', 'pnpm test', 'yarn test', 'test_')
+_TEST_KEYWORDS = (
+    'pytest', 'unittest', 'dotnet test', 'npm test', 'vitest', 'jest',
+    'cargo test', 'go test', 'pnpm test', 'yarn test', 'test_',
+    'run_regression', 'panel.cjs', '--self-test', 'ai-witness', 'ai-bench',
+    'ai-eval', 'ai-task web', 'paint.cjs', 'choice_probe.cjs', 'batch_matrix',
+)
 _CLAIM_PASS_RE = re.compile(r'(?:全部通过|已通过|验证通过|测试通过|全绿|0\s*错误|0\s*个错误|零错误)')
 _WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
-_REAL_ENTRY_KEYWORDS = ('e2e', 'desktop', 'real_entry', 'secondlook.exe', 'secondlook.v2.exe', '--self-test')
+_REAL_ENTRY_KEYWORDS = ('e2e', 'desktop', 'real_entry', 'secondlook.exe', 'secondlook.v2.exe', '--self-test', 'panel.cjs', 'run_regression')
+_META_TOOL_NAMES = frozenset(('exit_plan_mode', 'enter_plan_mode', 'update_focus', 'update_steps', 'ask_question', 'send_message', 'manage_task', 'manage_subagents'))
+_NON_CODE_ASSET_EXTS = frozenset(('.txt', '.csv', '.log', '.png', '.jpg', '.jpeg', '.webp', '.svg'))
+_DOC_LOG_BASENAMES = frozenset(('handoff.md', 'report.md', 'readme.md', 'changelog.md', 'falsified_routes.md', 'blind_review_pack.md', 'blind_review_result.md'))
+_SCRATCH_PATH_PARTS = ('/.gemini/antigravity/brain/', '/scratch/', '/reports/')
+
+
+def _format_tool_summary(name: str, raw_args: object, args_str: str) -> str:
+    n_low = (name or '').strip().lower()
+    if n_low == 'exit_plan_mode':
+        if isinstance(raw_args, dict) and raw_args.get('plan'):
+            plan_txt = str(raw_args.get('plan') or '').strip()
+            return (plan_txt[:1600] + '…') if len(plan_txt) > 1600 else plan_txt
+        return (args_str[:1600] + '…') if len(args_str) > 1600 else args_str
+    if n_low == 'update_steps':
+        return (args_str[:480] + '…') if len(args_str) > 480 else args_str
+    return args_str[:180]
+
+
+def _extract_edit_target_path(raw_args: object, args_str: str) -> str:
+    if isinstance(raw_args, dict):
+        for k in ('Path', 'path', 'TargetFile', 'file_path', 'target_file'):
+            val = raw_args.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    m = _ABS_WIN_FILE_RE.search(args_str or '')
+    if m:
+        return m.group(1)
+    m2 = _MENTIONED_FILE_RE.search(args_str or '')
+    if m2:
+        return m2.group(1)
+    return ''
+
+
+def _is_code_edit_event(name: str, raw_args: object, args_str: str) -> bool:
+    n_low = (name or '').strip().lower()
+    if n_low in _NON_EXEC_TOOL_NAMES or n_low in _META_TOOL_NAMES:
+        return False
+    if not any(k in (n_low + ' ' + (args_str or '').lower()) for k in _EDIT_KEYWORDS):
+        return False
+    raw_p = _extract_edit_target_path(raw_args, args_str)
+    if raw_p:
+        p_norm = raw_p.replace('\\', '/').lower()
+        if any(seg in p_norm for seg in _SCRATCH_PATH_PARTS):
+            return False
+        base = p_norm.rsplit('/', 1)[-1]
+        if base in _DOC_LOG_BASENAMES:
+            return False
+        if Path(base).suffix.lower() in _NON_CODE_ASSET_EXTS:
+            return False
+    return True
 _IDENT_RE = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]{5,})\b')
 _DEF_RE = re.compile(r'\b(?:def|class|func|public|private|internal|protected|const|let|var)\s+(?:[A-Za-z0-9_<>\[\],?]+\s+)?([A-Za-z_][A-Za-z0-9_]{5,})')
 _CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -100,11 +162,18 @@ class PacketCursor:
     """Per-route send cursor isolating incremental packets across different models/providers."""
     last_sent_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
     last_sent_tool_seq: int = 0
+    last_sent_error_epoch: int = 0
     emitted_para_count: int = 0
     sent_image_count: int = 0
     sent_disc_count: int = 0
     last_sent_ctx_hash: str = ''
     last_sent_diff_hash: str = ''
+    sent_tool_sigs: dict[int, str] = field(default_factory=dict)
+    last_sent_exec_flags: tuple[bool, bool] | None = None
+    sent_diff_blocks: dict[str, str] = field(default_factory=dict)
+    sent_ctx_blocks: dict[str, str] = field(default_factory=dict)
+    last_sent_probes_hash: str = ''
+    last_sent_claim_hash: str = ''
 
 
 @dataclass
@@ -131,10 +200,35 @@ class TailState:
     _codex_call_idx: dict[str, int] = field(default_factory=dict)
     _tool_update_seq: int = 0
     _last_sent_tool_seq: int = 0
+    _error_epoch: int = 0
+    _last_sent_error_epoch: int = 0
     _dirty_fail_tool_idxs: list[int] = field(default_factory=list)
     _turn_tool_start: int = 0
     _last_sent_ctx_hash: str = ''
     _last_sent_diff_hash: str = ''
+    _sent_tool_sigs: dict[int, str] = field(default_factory=dict)
+    _last_sent_exec_flags: tuple[bool, bool] | None = None
+    _sent_diff_blocks: dict[str, str] = field(default_factory=dict)
+    _sent_ctx_blocks: dict[str, str] = field(default_factory=dict)
+    _last_sent_probes_hash: str = ''
+    _last_sent_claim_hash: str = ''
+
+
+def sync_cursor_from_tail(cursor: PacketCursor, st: TailState) -> None:
+    """Mirror TailState send baselines into a PacketCursor using shallow dict copies."""
+    cursor.last_sent_counts = st._last_sent_counts
+    cursor.last_sent_tool_seq = st._last_sent_tool_seq
+    cursor.last_sent_error_epoch = st._last_sent_error_epoch
+    cursor.emitted_para_count = st._emitted_para_count
+    cursor.sent_image_count = st._sent_image_count
+    cursor.last_sent_ctx_hash = st._last_sent_ctx_hash
+    cursor.last_sent_diff_hash = st._last_sent_diff_hash
+    cursor.sent_tool_sigs = dict(st._sent_tool_sigs)
+    cursor.last_sent_exec_flags = st._last_sent_exec_flags
+    cursor.sent_diff_blocks = dict(st._sent_diff_blocks)
+    cursor.sent_ctx_blocks = dict(st._sent_ctx_blocks)
+    cursor.last_sent_probes_hash = st._last_sent_probes_hash
+    cursor.last_sent_claim_hash = st._last_sent_claim_hash
 
 
 def _text_sha256(text: str) -> str:
@@ -474,7 +568,7 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
             target, is_high_risk = _inspect_tool_target(name, raw_args, args)
             call_id = str(pl.get('call_id') or '')
             idx = len(st.tool_events)
-            ev = {'name': name, 'summary': args[:180], 'exit': None}
+            ev = {'name': name, 'summary': _format_tool_summary(name, raw_args, args), 'exit': None}
             if target:
                 ev['target'] = target
             if is_high_risk:
@@ -484,14 +578,17 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
             if call_id:
                 st._codex_call_idx[call_id] = idx
             st.in_progress = True
-            low = (name + ' ' + args).lower()
-            if any(k in low for k in _EDIT_KEYWORDS):
-                st.last_edit_idx = idx
-                st.tool_edit_diffs.append(args[:1200])
-            if any(k in low for k in _TEST_KEYWORDS):
-                st.last_test_idx = idx
-            if any(k in low for k in _REAL_ENTRY_KEYWORDS):
-                st.seen_real_entry = True; st.only_isolated_unit = False
+            n_low = name.strip().lower()
+            if n_low not in _NON_EXEC_TOOL_NAMES and n_low not in _META_TOOL_NAMES:
+                low = (n_low + ' ' + args).lower()
+                if any(k in low for k in _EDIT_KEYWORDS):
+                    if _is_code_edit_event(name, raw_args, args):
+                        st.last_edit_idx = idx
+                    st.tool_edit_diffs.append(args[:1200])
+                if any(k in low for k in _TEST_KEYWORDS):
+                    st.last_test_idx = idx
+                if any(k in low for k in _REAL_ENTRY_KEYWORDS):
+                    st.seen_real_entry = True; st.only_isolated_unit = False
         elif ptype in ('function_call_output', 'custom_tool_call_output'):
             raw_output = pl.get('output')
             out = _extract_codex_output_text(raw_output)
@@ -507,9 +604,9 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                 target_idx = st._codex_call_idx.pop(call_id)
                 if target_idx in st._pending_tool_idxs:
                     st._pending_tool_idxs.remove(target_idx)
-            elif st._pending_tool_idxs:
+            elif not call_id and st._pending_tool_idxs:
                 target_idx = st._pending_tool_idxs.pop(0)
-            elif st.tool_events and st.tool_events[-1].get('exit') is None:
+            elif not call_id and st.tool_events and st.tool_events[-1].get('exit') is None:
                 target_idx = len(st.tool_events) - 1
             ev_name = st.tool_events[target_idx]['name'] if (target_idx is not None and 0 <= target_idx < len(st.tool_events)) else ''
             non_exec = _is_non_exec_output(ev_name, out)
@@ -548,6 +645,30 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                 st.error_lines.extend(picked)
 
 
+def _pop_agy_pending(st: TailState, has_int_ec: bool, content: str) -> int | None:
+    """Pop matching pending AGY tool index, resyncing forward on missing result rows."""
+    if not st._pending_tool_idxs:
+        return None
+    non_exec_or_meta = _NON_EXEC_TOOL_NAMES | _META_TOOL_NAMES
+    head_idx = st._pending_tool_idxs[0]
+    head_name = (st.tool_events[head_idx]['name'] if 0 <= head_idx < len(st.tool_events) else '').strip().lower()
+    head_lines = (content or '').lstrip().splitlines()[:6]
+    is_showing_lines = any(_SHOWING_LINES_RE.match(ln.lstrip()) for ln in head_lines)
+    if has_int_ec and head_name in non_exec_or_meta:
+        for pos, cand_idx in enumerate(st._pending_tool_idxs):
+            cand_name = (st.tool_events[cand_idx]['name'] if 0 <= cand_idx < len(st.tool_events) else '').strip().lower()
+            if cand_name not in non_exec_or_meta:
+                del st._pending_tool_idxs[:pos]
+                return st._pending_tool_idxs.pop(0)
+    elif is_showing_lines and head_name not in _NON_EXEC_TOOL_NAMES:
+        for pos, cand_idx in enumerate(st._pending_tool_idxs):
+            cand_name = (st.tool_events[cand_idx]['name'] if 0 <= cand_idx < len(st.tool_events) else '').strip().lower()
+            if cand_name in _NON_EXEC_TOOL_NAMES:
+                del st._pending_tool_idxs[:pos]
+                return st._pending_tool_idxs.pop(0)
+    return st._pending_tool_idxs.pop(0)
+
+
 def _parse_agy_row(row: dict, st: TailState) -> None:
     for img in _extract_agy_images(row):
         _append_image(st, img)
@@ -563,13 +684,15 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
             st.in_progress = True
     elif pair == ('MODEL', 'PLANNER_RESPONSE'):
         tcs = row.get('tool_calls') or []
+        if tcs or row.get('status') == 'DONE':
+            st._pending_tool_idxs.clear()
         for tc in tcs:
             name = str(tc.get('name') or 'tool')
             raw_args = tc.get('arguments') or tc.get('args') or {}
             args = json.dumps(raw_args, ensure_ascii=False)
             target, is_high_risk = _inspect_tool_target(name, raw_args, args)
             idx = len(st.tool_events)
-            ev = {'name': name, 'summary': args[:180], 'exit': None}
+            ev = {'name': name, 'summary': _format_tool_summary(name, raw_args, args), 'exit': None}
             if target:
                 ev['target'] = target
             if is_high_risk:
@@ -577,30 +700,42 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
             st.tool_events.append(ev)
             st._pending_tool_idxs.append(idx)
             st.in_progress = True
-            low = (name + ' ' + args).lower()
-            if any(k in low for k in _EDIT_KEYWORDS):
-                st.last_edit_idx = idx
-                st.tool_edit_diffs.append(args[:1200])
-            if any(k in low for k in _TEST_KEYWORDS):
-                st.last_test_idx = idx
-            if any(k in low for k in _REAL_ENTRY_KEYWORDS):
-                st.seen_real_entry = True; st.only_isolated_unit = False
-        if not tcs and content.strip():
-            if row.get('status') == 'DONE':
+            n_low = name.strip().lower()
+            if n_low not in _NON_EXEC_TOOL_NAMES and n_low not in _META_TOOL_NAMES:
+                low = (n_low + ' ' + args).lower()
+                if any(k in low for k in _EDIT_KEYWORDS):
+                    if _is_code_edit_event(name, raw_args, args):
+                        st.last_edit_idx = idx
+                    st.tool_edit_diffs.append(args[:1200])
+                if any(k in low for k in _TEST_KEYWORDS):
+                    st.last_test_idx = idx
+                if any(k in low for k in _REAL_ENTRY_KEYWORDS):
+                    st.seen_real_entry = True; st.only_isolated_unit = False
+        if content.strip():
+            if not tcs and row.get('status') == 'DONE':
                 st.assistant_finals.append(content.strip())
                 st.in_progress = False
             else:
-                for para in [p.strip() for p in re.split(r'\n{2,}', content.strip()) if len(p.strip()) >= 24]:
-                    if para not in st.assistant_stream_paras:
-                        st.assistant_stream_paras.append(para)
+                min_len = 16 if tcs else 24
+                for para in [p.strip() for p in re.split(r'\n{2,}', content.strip()) if len(p.strip()) >= min_len]:
+                    clipped_para = para[:800]
+                    if clipped_para not in st.assistant_stream_paras:
+                        st.assistant_stream_paras.append(clipped_para)
     elif row.get('type') == 'GENERIC':
         raw_ec = row.get('exit_code')
         has_int_ec = isinstance(raw_ec, int) and not isinstance(raw_ec, bool)
         if row.get('status') == 'RUNNING' and not has_int_ec:
+            if _BG_HANDOFF_RE.search(content):
+                target_idx = _pop_agy_pending(st, False, content)
+                if target_idx is not None and 0 <= target_idx < len(st.tool_events):
+                    ev = st.tool_events[target_idx]
+                    if not ev.get('result'):
+                        ev['result'] = 'background_running'
+                        st._tool_update_seq += 1
             return
         target_idx: int | None = None
         if st._pending_tool_idxs:
-            target_idx = st._pending_tool_idxs.pop(0)
+            target_idx = _pop_agy_pending(st, has_int_ec, content)
         elif st.tool_events and st.tool_events[-1].get('exit') is None:
             cand_ev = st.tool_events[-1]
             cand_non_exec = _is_non_exec_output(cand_ev['name'], content)
@@ -801,13 +936,13 @@ def is_readonly_path_allowed(
     return None
 
 
-def _context_and_refs(
+def _context_and_refs_parts(
     repo: Path | None,
     diff_text: str,
     error_lines: list[str],
     extra_text: str,
     touched_paths: set[Path] | None = None,
-) -> str:
+) -> list[str]:
     parts: list[str] = []
     seen_spans: set[tuple[str, int]] = set()
     covered_files: set[str] = set()
@@ -907,7 +1042,17 @@ def _context_and_refs(
             snippet = '\n'.join(f'{i}: {src[i - 1]}' for i in range(s, e + 1))
             parts.append(f'[绝对原件 {cand.name}:{s}-{e}]\n{snippet}')
             mentioned_added += 1
-    return _clip('\n\n'.join(parts), 6144)
+    return parts
+
+
+def _context_and_refs(
+    repo: Path | None,
+    diff_text: str,
+    error_lines: list[str],
+    extra_text: str,
+    touched_paths: set[Path] | None = None,
+) -> str:
+    return _clip('\n\n'.join(_context_and_refs_parts(repo, diff_text, error_lines, extra_text, touched_paths=touched_paths)), 6144)
 
 
 def _safe_repo_target(repo_resolved: Path, raw_rel: str) -> tuple[str, Path] | None:
@@ -956,10 +1101,91 @@ def _build_claim_checks(
     seen_keys: set[tuple[str, int | None]] = set()
     covered_files: set[str] = set()
     covered_abs: set[str] = set()
+    sub_index: tuple[dict[str, list[Path]], dict[str, list[Path]]] | None = None
+
+    def _ensure_fallback_index() -> tuple[dict[str, list[Path]], dict[str, list[Path]]]:
+        nonlocal sub_index
+        if sub_index is not None:
+            return sub_index
+        by_name: dict[str, list[Path]] = {}
+        by_subrel: dict[str, list[Path]] = {}
+        seen_resolved: set[str] = set()
+
+        def _add_path(p: Path, rel_posix_low: str | None = None) -> None:
+            if _is_sensitive_path(p):
+                return
+            try:
+                rp = p.resolve()
+                if not rp.is_file() or _is_sensitive_path(rp):
+                    return
+            except OSError:
+                return
+            rkey = rp.as_posix().lower()
+            if rkey not in seen_resolved:
+                seen_resolved.add(rkey)
+                by_name.setdefault(rp.name.lower(), []).append(rp)
+            if rel_posix_low is not None:
+                lst = by_subrel.setdefault(rel_posix_low, [])
+                if rp not in lst:
+                    lst.append(rp)
+
+        if touched_paths:
+            for tp in touched_paths:
+                _add_path(tp)
+
+        if repo_resolved is not None:
+            scanned = 0
+            max_scan = 4000
+            for root, dirs, files in os.walk(repo_resolved, followlinks=False):
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in _SKIP_DIRS
+                    and d.lower() not in _SENSITIVE_DIR_NAMES
+                    and not (Path(root) / d).is_symlink()
+                ]
+                if scanned >= max_scan:
+                    break
+                root_p = Path(root)
+                for fn in files:
+                    if scanned >= max_scan:
+                        break
+                    scanned += 1
+                    fp = root_p / fn
+                    if fp.is_symlink() or _is_sensitive_path(fp):
+                        continue
+                    try:
+                        rp = fp.resolve()
+                        if not rp.is_relative_to(repo_resolved) or _is_sensitive_path(rp) or not rp.is_file():
+                            continue
+                        rel_parts = rp.relative_to(repo_resolved).parts
+                    except (OSError, ValueError):
+                        continue
+                    rel_low = '/'.join(rel_parts).lower()
+                    _add_path(rp, rel_low)
+                    for drop in (1, 2):
+                        if len(rel_parts) > drop:
+                            suffix_low = '/'.join(rel_parts[drop:]).lower()
+                            lst = by_subrel.setdefault(suffix_low, [])
+                            if rp not in lst:
+                                lst.append(rp)
+        sub_index = (by_name, by_subrel)
+        return sub_index
+
+    def _find_fallback_matches(clean_rel: str) -> list[Path]:
+        by_name, by_subrel = _ensure_fallback_index()
+        low = clean_rel.replace('\\', '/').lstrip('./').lower()
+        if '/' in low:
+            return list(by_subrel.get(low, ()))
+        return list(by_name.get(low, ()))
+
+    abs_spans = [(m.start(), m.end()) for m in _ABS_WIN_FILE_RE.finditer(latest)]
+
     if repo_resolved is not None:
         for m in _STACK_FILE_RE.finditer(latest):
             if checked >= 6:
                 break
+            if any(s <= m.start() and m.end() <= e for s, e in abs_spans):
+                continue
             target = _safe_repo_target(repo_resolved, m.group(1))
             if target is None:
                 continue
@@ -974,8 +1200,15 @@ def _build_claim_checks(
             checked += 1
             try:
                 if not cand.exists():
-                    issues.append(f'- 点名文件不存在：{clean_rel}（引用行号 {ln}）')
-                elif cand.is_file() and cand.stat().st_size <= 512 * 1024:
+                    matches = _find_fallback_matches(clean_rel)
+                    if len(matches) == 1:
+                        cand = matches[0]
+                    elif len(matches) > 1:
+                        continue
+                    else:
+                        issues.append(f'- 点名文件不存在：{clean_rel}（引用行号 {ln}）')
+                        continue
+                if cand.is_file() and cand.stat().st_size <= 512 * 1024:
                     total = len(cand.read_text(encoding='utf-8', errors='replace').splitlines())
                     if ln < 1 or ln > total:
                         issues.append(f'- 点名行号越界：{clean_rel}:{ln}（实际共 {total} 行）')
@@ -984,6 +1217,8 @@ def _build_claim_checks(
         for m in _MENTIONED_FILE_RE.finditer(latest):
             if checked >= 6:
                 break
+            if any(s <= m.start() and m.end() <= e for s, e in abs_spans):
+                continue
             start = m.start()
             if start >= 3 and latest[start - 3:start] == '://':
                 continue
@@ -999,7 +1234,7 @@ def _build_claim_checks(
             covered_abs.add(cand.as_posix().lower())
             checked += 1
             try:
-                if not cand.exists():
+                if not cand.exists() and not _find_fallback_matches(clean_rel):
                     issues.append(f'- 点名文件不存在：{clean_rel}')
             except OSError:
                 continue
@@ -1062,11 +1297,24 @@ def _build_claim_checks(
     return '\n'.join(issues)
 
 
-def collect_facts(repo_root: str | Path | None, st: TailState, snap: EditorSnapshot | None = None) -> dict:
-    repo = Path(repo_root).resolve() if repo_root else None
-    ns_text = (repo / 'NORTH_STAR.md').read_text(encoding='utf-8', errors='replace') if repo and (repo / 'NORTH_STAR.md').is_file() else ''
-    merged = []
-    for ev in st.tool_events:
+_CLIP_MARKER_RE = re.compile(r'\n\[省略 \d+ 字节\]\n')
+_CTX_BLOCK_RE = re.compile(r'(?m)(?=^\[(?:引用原件|点名原件|符号|绝对原件)\s)')
+_UNIFIED_DIFF_START_RE = re.compile(r'(?m)^--- ')
+_UNIFIED_DIFF_PLUS_RE = re.compile(r'(?m)^\+\+\+ ')
+
+
+def _tool_event_sig(ev: dict) -> str:
+    raw = (
+        f"{ev.get('name') or ''}\x00{ev.get('exit')!r}\x00"
+        f"{ev.get('summary') or ''}\x00{ev.get('result') or ''}\x00"
+        f"{bool(ev.get('structured_error'))}"
+    )
+    return _text_sha256(raw)[:16]
+
+
+def _merge_and_format_tool_events(events: list[dict], limit: int = 25) -> list[str]:
+    merged: list[dict] = []
+    for ev in events:
         if (merged
                 and ev['name'] not in ('background_task', 'subagent_message', 'stop_hook_blocked')
                 and merged[-1]['name'] == ev['name']
@@ -1077,16 +1325,115 @@ def collect_facts(repo_root: str | Path | None, st: TailState, snap: EditorSnaps
             merged[-1]['count'] += 1
         else:
             merged.append(dict(ev, count=1))
-    exec_lines = [
+    return [
         (f"- {e['name']} x{e['count']} exit={e['exit']} {e['summary']} | {e['result']}"
          if e.get('result') else
          f"- {e['name']} x{e['count']} exit={e['exit']} {e['summary']}")
-        for e in merged[-25:]
+        for e in merged[-limit:]
     ]
-    if st.error_lines:
-        exec_lines.append('报错摘要:\n' + '\n'.join(st.error_lines[-40:]))
+
+
+def _compute_exec_flags(st: TailState) -> tuple[bool, bool]:
     mod_after = st.last_edit_idx > st.last_test_idx if st.last_edit_idx >= 0 else False
     only_unit = st.last_test_idx >= 0 and st.only_isolated_unit and not st.seen_real_entry
+    return mod_after, only_unit
+
+
+def _split_diff_blocks(diff_text: str) -> list[tuple[str, str]]:
+    if not diff_text:
+        return []
+    if diff_text.startswith('diff --git ') or '\ndiff --git ' in diff_text:
+        segs = re.split(r'(?m)(?=^diff --git )', diff_text)
+        out: list[tuple[str, str]] = []
+        for seg in segs:
+            body = seg.strip('\r\n')
+            if not body:
+                continue
+            if body.startswith('diff --git '):
+                key = body.splitlines()[0].rstrip()
+            else:
+                key = '__HEADER__'
+            out.append((key, body))
+        return out
+    if _UNIFIED_DIFF_START_RE.search(diff_text) and _UNIFIED_DIFF_PLUS_RE.search(diff_text):
+        segs = re.split(r'(?m)(?=^--- )', diff_text)
+        out = []
+        for seg in segs:
+            body = seg.strip('\r\n')
+            if not body:
+                continue
+            first = body.splitlines()[0].rstrip()
+            key = first if first.startswith('--- ') else '__HEADER__'
+            out.append((key, body))
+        return out
+    stripped = diff_text.strip('\r\n')
+    return [('__RAW__', stripped)] if stripped else []
+
+
+def _split_context_blocks(ctx_text: str) -> list[tuple[str, str]]:
+    if not ctx_text:
+        return []
+    if _CTX_BLOCK_RE.search(ctx_text):
+        segs = _CTX_BLOCK_RE.split(ctx_text)
+        out: list[tuple[str, str]] = []
+        for seg in segs:
+            body = seg.strip()
+            if not body:
+                continue
+            key = body.splitlines()[0].strip()
+            out.append((key, body))
+        return out
+    stripped = ctx_text.strip()
+    return [('__RAW__', stripped)] if stripped else []
+
+
+def _pack_blocks_with_budget(blocks: list[tuple[str, str]], sep: str, max_bytes: int) -> tuple[str, dict[str, str]]:
+    """Pack whole blocks within max_bytes (clipping only if the first block alone exceeds budget)."""
+    packed: list[str] = []
+    recorded: dict[str, str] = {}
+    used = 0
+    sep_bytes = len(sep.encode('utf-8'))
+    for k, body in blocks:
+        b_len = len(body.encode('utf-8'))
+        add_len = b_len if not packed else sep_bytes + b_len
+        if packed and used + add_len > max_bytes:
+            continue
+        if not packed and b_len > max_bytes:
+            packed.append(_clip(body, max_bytes))
+            recorded[k] = _text_sha256(body)
+            break
+        packed.append(body)
+        recorded[k] = _text_sha256(body)
+        used += add_len
+    return sep.join(packed), recorded
+
+
+def _extract_complete_block_hashes(emitted_text: str, splitter) -> dict[str, str]:
+    """Hash only completely emitted blocks, skipping segments split by _clip."""
+    if not emitted_text:
+        return {}
+    if not _CLIP_MARKER_RE.search(emitted_text):
+        return {k: _text_sha256(body) for k, body in splitter(emitted_text)}
+    halves = _CLIP_MARKER_RE.split(emitted_text, maxsplit=1)
+    hashes: dict[str, str] = {}
+    if halves:
+        head_blocks = splitter(halves[0])
+        for k, body in head_blocks[:-1]:
+            hashes[k] = _text_sha256(body)
+    if len(halves) > 1:
+        tail_blocks = splitter(halves[1])
+        for k, body in tail_blocks[1:]:
+            hashes[k] = _text_sha256(body)
+    return hashes
+
+
+def collect_facts(repo_root: str | Path | None, st: TailState, snap: EditorSnapshot | None = None) -> dict:
+    repo = Path(repo_root).resolve() if repo_root else None
+    ns_text = (repo / 'NORTH_STAR.md').read_text(encoding='utf-8', errors='replace') if repo and (repo / 'NORTH_STAR.md').is_file() else ''
+    exec_lines = _merge_and_format_tool_events(st.tool_events, limit=25)
+    if st.error_lines:
+        exec_lines.append('报错摘要:\n' + '\n'.join(st.error_lines[-40:]))
+    mod_after, only_unit = _compute_exec_flags(st)
     exec_txt = _clip(f"modified_after_last_test={mod_after}\nonly_isolated_unit_tests={only_unit}\n" + '\n'.join(exec_lines), 6144)
     diff_raw = _git_diff(repo) if repo else None
     diff_txt = _clip(diff_raw if diff_raw is not None else '\n'.join(st.tool_edit_diffs[-8:]), 10240)
@@ -1098,7 +1445,8 @@ def collect_facts(repo_root: str | Path | None, st: TailState, snap: EditorSnaps
     extra_parts.extend(str(e.get('summary') or '') for e in st.tool_events[-8:])
     extra = '\n'.join(p for p in extra_parts if p)
     touched_paths = collect_turn_touched_paths(st, extra)
-    ctx_txt = _context_and_refs(repo, diff_txt, st.error_lines[-40:], extra, touched_paths=touched_paths)
+    ctx_parts = _context_and_refs_parts(repo, diff_txt, st.error_lines[-40:], extra, touched_paths=touched_paths)
+    ctx_txt = _clip('\n\n'.join(ctx_parts), 6144)
     claim_checks = _build_claim_checks(repo, st, mod_after, touched_paths=touched_paths)
     latest_reply = st.assistant_finals[-1] if st.assistant_finals else (st.assistant_stream_paras[-1] if st.assistant_stream_paras else '')
     has_turn_edit = st.last_edit_idx >= 0 and st.last_edit_idx >= st._turn_tool_start
@@ -1107,6 +1455,7 @@ def collect_facts(repo_root: str | Path | None, st: TailState, snap: EditorSnaps
         north_star=ns_text, exec_trace=exec_txt, diff=diff_txt, context_refs=ctx_txt,
         claim_checks=claim_checks, modified_after_last_test=mod_after, only_isolated_unit_tests=only_unit,
         has_turn_edit=has_turn_edit, claimed_pass=claimed_pass,
+        _diff_raw=diff_raw, _diff_is_git=(diff_raw is not None), _context_ref_parts=ctx_parts,
     )
 
 
@@ -1238,6 +1587,64 @@ def collect_global_probes(
     return '\n'.join(lines)
 
 
+_CONTEXT_SLOT_MAX_FILE_BYTES = 64 * 1024
+_CONTEXT_SLOT_DISABLED = frozenset(('', '0', 'off', 'none'))
+
+
+def load_context_slot(context_dir: str | Path | None = None, *, max_chars: int = 2000) -> str:
+    """Load optional local markdown context snippets from a decoupled drop-in directory (fail-open)."""
+    try:
+        if max_chars <= 0:
+            return ''
+        if context_dir is not None:
+            raw = str(context_dir).strip()
+            if raw.lower() in _CONTEXT_SLOT_DISABLED:
+                return ''
+            target = Path(raw)
+        elif 'SECONDLOOK_CONTEXT_DIR' in os.environ:
+            raw = str(os.environ.get('SECONDLOOK_CONTEXT_DIR') or '').strip()
+            if raw.lower() in _CONTEXT_SLOT_DISABLED:
+                return ''
+            target = Path(raw)
+        else:
+            local_app = str(os.environ.get('LOCALAPPDATA') or '').strip()
+            if not local_app:
+                return ''
+            target = Path(local_app) / 'SecondLook' / 'context.d'
+
+        if not target.exists() or not target.is_dir():
+            return ''
+
+        entries = sorted(target.iterdir(), key=lambda p: p.name.lower())
+        chunks: list[str] = []
+        total_len = 0
+        for p in entries:
+            try:
+                if p.suffix.lower() != '.md':
+                    continue
+                if p.is_symlink() or not p.is_file():
+                    continue
+                if _is_sensitive_path(str(p)):
+                    continue
+                if p.stat().st_size > _CONTEXT_SLOT_MAX_FILE_BYTES:
+                    continue
+                txt = p.read_text(encoding='utf-8-sig', errors='replace').strip()
+            except OSError:
+                continue
+            if not txt:
+                continue
+            sep = 2 if chunks else 0
+            chunks.append(txt)
+            total_len += sep + len(txt)
+            if total_len >= max_chars:
+                break
+        if not chunks:
+            return ''
+        return '\n\n'.join(chunks)[:max_chars]
+    except Exception:
+        return ''
+
+
 def build_initial_packet(
     st: TailState,
     facts: dict,
@@ -1248,6 +1655,8 @@ def build_initial_packet(
     global_probes: str = '',
     runtime_tail: str = '',
     cursor: PacketCursor | None = None,
+    include_context_slot: bool = True,
+    context_dir: str | Path | None = None,
 ) -> str:
     early = [f"[旧轮答复] {_clip(a, 240)}" for a in st.assistant_finals[:-2]]
     recent = [f"[主AI回复]\n{a}" for a in st.assistant_finals[-2:]]
@@ -1256,8 +1665,10 @@ def build_initial_packet(
     img_desc = '\n'.join(f"- {it['desc']}" for it in st.image_items)
     op_txt = _format_active_opinions(active_opinions)
     disc_txt = _format_discussions(recent_discussions)
+    slot_txt = load_context_slot(context_dir) if include_context_slot else ''
     blocks = [
         f"【NORTH_STAR】\n{facts['north_star']}" if facts['north_star'] else '',
+        f"【本地扩展上下文】\n{slot_txt}" if slot_txt else '',
         f"【当前屏幕上已有提醒】\n{op_txt}" if op_txt else '',
         f"【用户与另想近期讨论共识】\n{disc_txt}" if disc_txt else '',
         '【会话历史】\n' + '\n\n'.join(users + early + recent),
@@ -1272,26 +1683,58 @@ def build_initial_packet(
         runtime_tail if runtime_tail else '',
     ]
     counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
-    ctx_hash = _text_sha256(facts.get('context_refs') or '')
-    diff_hash = _text_sha256(facts.get('diff') or '')
+    ctx_txt = str(facts.get('context_refs') or '')
+    diff_txt = str(facts.get('diff') or '')
+    ctx_hash = _text_sha256(ctx_txt)
+    diff_hash = _text_sha256(diff_txt)
+    tool_sigs = {i: _tool_event_sig(ev) for i, ev in enumerate(st.tool_events)}
+    exec_flags = _compute_exec_flags(st)
+    diff_blocks = _extract_complete_block_hashes(diff_txt, _split_diff_blocks)
+    if diff_txt and _CLIP_MARKER_RE.search(diff_txt):
+        raw_diff_blocks = _split_diff_blocks(str(facts.get('_diff_raw') or diff_txt))
+        if len(raw_diff_blocks) == 1:
+            diff_blocks[raw_diff_blocks[0][0]] = _text_sha256(raw_diff_blocks[0][1])
+    ctx_blocks = _extract_complete_block_hashes(ctx_txt, _split_context_blocks)
+    if ctx_txt and _CLIP_MARKER_RE.search(ctx_txt):
+        raw_ctx_parts = facts.get('_context_ref_parts')
+        if raw_ctx_parts and len(raw_ctx_parts) == 1:
+            body0 = str(raw_ctx_parts[0]).strip()
+            if body0:
+                ctx_blocks[body0.splitlines()[0].strip()] = _text_sha256(body0)
+    probes_hash = _text_sha256(global_probes)
+    claim_hash = _text_sha256(str(facts.get('claim_checks') or ''))
     if cursor is not None:
         cursor.last_sent_counts = counts
         cursor.last_sent_tool_seq = st._tool_update_seq
+        cursor.last_sent_error_epoch = st._error_epoch
         cursor.emitted_para_count = len(st.assistant_stream_paras)
         cursor.sent_image_count = len(st.image_items)
         if recent_discussions is not None:
             cursor.sent_disc_count = len(recent_discussions)
         cursor.last_sent_ctx_hash = ctx_hash
         cursor.last_sent_diff_hash = diff_hash
+        cursor.sent_tool_sigs = tool_sigs
+        cursor.last_sent_exec_flags = exec_flags
+        cursor.sent_diff_blocks = diff_blocks
+        cursor.sent_ctx_blocks = ctx_blocks
+        cursor.last_sent_probes_hash = probes_hash
+        cursor.last_sent_claim_hash = claim_hash
     else:
         st._last_sent_counts = counts
         st._last_sent_tool_seq = st._tool_update_seq
+        st._last_sent_error_epoch = st._error_epoch
         st._emitted_para_count = len(st.assistant_stream_paras)
         st._sent_image_count = len(st.image_items)
         if recent_discussions is not None:
             st._sent_disc_count = len(recent_discussions)
         st._last_sent_ctx_hash = ctx_hash
         st._last_sent_diff_hash = diff_hash
+        st._sent_tool_sigs = tool_sigs
+        st._last_sent_exec_flags = exec_flags
+        st._sent_diff_blocks = diff_blocks
+        st._sent_ctx_blocks = ctx_blocks
+        st._last_sent_probes_hash = probes_hash
+        st._last_sent_claim_hash = claim_hash
     return _clip('\n\n'.join(b for b in blocks if b), 96 * 1024)
 
 
@@ -1310,21 +1753,48 @@ def build_delta_packet(
 ) -> str:
     if cursor is not None:
         u0, a0, t0, e0, d0 = cursor.last_sent_counts
-        e0 = min(e0, len(st.error_lines))
+        if cursor.last_sent_error_epoch != st._error_epoch:
+            e0 = 0
+        else:
+            e0 = min(e0, len(st.error_lines))
         img0 = cursor.sent_image_count
         para0 = cursor.emitted_para_count
         tseq0 = cursor.last_sent_tool_seq
         ctx_h0 = cursor.last_sent_ctx_hash
         diff_h0 = cursor.last_sent_diff_hash
+        sent_tool_sigs = cursor.sent_tool_sigs
+        prev_exec_flags = cursor.last_sent_exec_flags
+        sent_diff_blocks = cursor.sent_diff_blocks
+        sent_ctx_blocks = cursor.sent_ctx_blocks
+        prev_probes_hash = cursor.last_sent_probes_hash
+        prev_claim_hash = cursor.last_sent_claim_hash
     else:
         u0, a0, t0, e0, d0 = st._last_sent_counts
+        if st._last_sent_error_epoch != st._error_epoch:
+            e0 = 0
+        else:
+            e0 = min(e0, len(st.error_lines))
         img0 = st._sent_image_count
         para0 = st._emitted_para_count
         tseq0 = st._last_sent_tool_seq
         ctx_h0 = st._last_sent_ctx_hash
         diff_h0 = st._last_sent_diff_hash
+        sent_tool_sigs = st._sent_tool_sigs
+        prev_exec_flags = st._last_sent_exec_flags
+        sent_diff_blocks = st._sent_diff_blocks
+        sent_ctx_blocks = st._sent_ctx_blocks
+        prev_probes_hash = st._last_sent_probes_hash
+        prev_claim_hash = st._last_sent_claim_hash
+
+    def _set_attr(cursor_name: str, tail_name: str, val: object) -> None:
+        if cursor is not None:
+            setattr(cursor, cursor_name, val)
+        else:
+            setattr(st, tail_name, val)
+
     parts: list[str] = []
     has_delta = False
+    has_new_reply = False
     has_new_reply_or_exec = False
     if len(st.user_messages) > u0:
         parts.append('【新增用户原话】\n' + '\n'.join(st.user_messages[u0:]))
@@ -1332,42 +1802,86 @@ def build_delta_packet(
     if len(st.image_items) > img0:
         new_imgs = st.image_items[img0:]
         parts.append('【附图】\n' + '\n'.join(f"- {it['desc']}" for it in new_imgs))
-        if cursor is not None:
-            cursor.sent_image_count = len(st.image_items)
-        else:
-            st._sent_image_count = len(st.image_items)
+        _set_attr('sent_image_count', '_sent_image_count', len(st.image_items))
         has_delta = True
     if disc_txt := _format_discussions(new_discussions):
         parts.append(f'【新增讨论共识】\n{disc_txt}')
         has_delta = True
     if len(st.assistant_stream_paras) > para0:
         parts.append('【主AI输出中途完整论点】\n' + '\n\n'.join(st.assistant_stream_paras[para0:]))
-        if cursor is not None:
-            cursor.emitted_para_count = len(st.assistant_stream_paras)
-        else:
-            st._emitted_para_count = len(st.assistant_stream_paras)
+        _set_attr('emitted_para_count', '_emitted_para_count', len(st.assistant_stream_paras))
         has_delta = True
+        has_new_reply = True
         has_new_reply_or_exec = True
     if len(st.assistant_finals) > a0:
         parts.append('【主AI最新回复】\n' + '\n\n'.join(st.assistant_finals[a0:]))
         has_delta = True
+        has_new_reply = True
         has_new_reply_or_exec = True
     if len(st.tool_events) > t0 or len(st.error_lines) > e0 or st._tool_update_seq > tseq0:
-        parts.append(f"【新增执行事实】\n{facts['exec_trace']}")
-        has_delta = True
-        has_new_reply_or_exec = True
-    if has_new_reply_or_exec and facts.get('claim_checks'):
-        parts.append(f"【只读事实核查提示】\n{facts['claim_checks']}")
-    if len(st.tool_edit_diffs) > d0 and facts['diff']:
-        diff_txt = str(facts['diff'])
-        diff_hash = _text_sha256(diff_txt)
-        if diff_hash != diff_h0:
-            parts.append(f"【最新 diff】\n{diff_txt}")
-            if cursor is not None:
-                cursor.last_sent_diff_hash = diff_hash
-            else:
-                st._last_sent_diff_hash = diff_hash
+        changed_tools: list[tuple[int, dict, str]] = []
+        for i, ev in enumerate(st.tool_events):
+            sig = _tool_event_sig(ev)
+            if sent_tool_sigs.get(i) != sig:
+                changed_tools.append((i, ev, sig))
+        new_errors = st.error_lines[e0:]
+        cur_flags = _compute_exec_flags(st)
+        flags_changed = cur_flags != prev_exec_flags
+        if changed_tools or new_errors or flags_changed:
+            delta_exec_lines = _merge_and_format_tool_events([ev for _, ev, _ in changed_tools], limit=25)
+            if new_errors:
+                delta_exec_lines.append('报错摘要:\n' + '\n'.join(new_errors[-40:]))
+            delta_exec_txt = _clip(
+                f"modified_after_last_test={cur_flags[0]}\nonly_isolated_unit_tests={cur_flags[1]}\n"
+                + '\n'.join(delta_exec_lines),
+                6144,
+            )
+            parts.append(f"【新增执行事实】\n{delta_exec_txt}")
+            for i, _ev, sig in changed_tools:
+                sent_tool_sigs[i] = sig
+            _set_attr('last_sent_exec_flags', '_last_sent_exec_flags', cur_flags)
             has_delta = True
+            has_new_reply_or_exec = True
+        elif not st.tool_events and facts.get('exec_trace'):
+            parts.append(f"【新增执行事实】\n{facts['exec_trace']}")
+            has_delta = True
+            has_new_reply_or_exec = True
+    claim_txt = str(facts.get('claim_checks') or '')
+    claim_hash = _text_sha256(claim_txt)
+    if has_new_reply_or_exec:
+        if claim_txt:
+            if has_new_reply or bool(turn_boundary) or force_emit or claim_hash != prev_claim_hash:
+                parts.append(f"【只读事实核查提示】\n{claim_txt}")
+                _set_attr('last_sent_claim_hash', '_last_sent_claim_hash', claim_hash)
+        else:
+            _set_attr('last_sent_claim_hash', '_last_sent_claim_hash', '')
+    if len(st.tool_edit_diffs) > d0 and facts.get('diff'):
+        diff_is_git = facts.get('_diff_is_git')
+        if diff_is_git is False:
+            new_tool_diffs = st.tool_edit_diffs[d0:]
+            if new_tool_diffs:
+                delta_diff = _clip('\n'.join(new_tool_diffs[-8:]), 10240)
+                delta_diff_hash = _text_sha256(delta_diff)
+                if delta_diff and delta_diff_hash != diff_h0:
+                    parts.append(f"【最新 diff】\n{delta_diff}")
+                    _set_attr('last_sent_diff_hash', '_last_sent_diff_hash', delta_diff_hash)
+                    has_delta = True
+        else:
+            src_diff = str(facts.get('_diff_raw') or facts['diff'])
+            blocks = _split_diff_blocks(src_diff)
+            current_keys = {k for k, _ in blocks}
+            for stale_k in [k for k in list(sent_diff_blocks.keys()) if k not in current_keys]:
+                del sent_diff_blocks[stale_k]
+            changed_blocks = [
+                (k, body) for k, body in blocks
+                if sent_diff_blocks.get(k) != _text_sha256(body)
+            ]
+            if changed_blocks:
+                delta_diff, packed_hashes = _pack_blocks_with_budget(changed_blocks, '\n', 10240)
+                parts.append(f"【最新 diff】\n{delta_diff}")
+                sent_diff_blocks.update(packed_hashes)
+                _set_attr('last_sent_diff_hash', '_last_sent_diff_hash', _text_sha256(str(facts['diff'])))
+                has_delta = True
     if new_rejected:
         parts.append('【rejected_directions】\n' + '\n'.join(f'- {r}' for r in new_rejected[-10:]))
         has_delta = True
@@ -1375,29 +1889,41 @@ def build_delta_packet(
         parts.append(f"【当前编辑区】\n{editor_text}")
         has_delta = True
     counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
-    if cursor is not None:
-        cursor.last_sent_counts = counts
-        cursor.last_sent_tool_seq = st._tool_update_seq
-    else:
-        st._last_sent_counts = counts
-        st._last_sent_tool_seq = st._tool_update_seq
+    _set_attr('last_sent_counts', '_last_sent_counts', counts)
+    _set_attr('last_sent_tool_seq', '_last_sent_tool_seq', st._tool_update_seq)
+    _set_attr('last_sent_error_epoch', '_last_sent_error_epoch', st._error_epoch)
     if not has_delta and not (force_emit and runtime_tail):
         return ''
     if op_txt := _format_active_opinions(active_opinions):
         parts.insert(0, f'【当前屏幕上已有提醒】\n{op_txt}')
     if turn_boundary:
         parts.insert(0, turn_boundary)
-    ctx_txt = str(facts.get('context_refs') or '')
-    if ctx_txt:
-        ctx_hash = _text_sha256(ctx_txt)
-        if ctx_hash != ctx_h0:
-            parts.append(f"【关联原件与符号引用】\n{ctx_txt}")
-            if cursor is not None:
-                cursor.last_sent_ctx_hash = ctx_hash
-            else:
-                st._last_sent_ctx_hash = ctx_hash
+    raw_ctx_parts = facts.get('_context_ref_parts')
+    if raw_ctx_parts:
+        ctx_blocks = [
+            (str(p).strip().splitlines()[0].strip(), str(p).strip())
+            for p in raw_ctx_parts
+            if str(p).strip()
+        ]
+    else:
+        ctx_blocks = _split_context_blocks(str(facts.get('context_refs') or ''))
+    if ctx_blocks:
+        changed_ctx = [
+            (k, body) for k, body in ctx_blocks
+            if sent_ctx_blocks.get(k) != _text_sha256(body)
+        ]
+        if changed_ctx:
+            delta_ctx, packed_ctx_hashes = _pack_blocks_with_budget(changed_ctx, '\n\n', 6144)
+            parts.append(f"【关联原件与符号引用】\n{delta_ctx}")
+            sent_ctx_blocks.update(packed_ctx_hashes)
+            _set_attr('last_sent_ctx_hash', '_last_sent_ctx_hash', _text_sha256(str(facts.get('context_refs') or '')))
+    probes_hash = _text_sha256(global_probes)
     if global_probes:
-        parts.append(f"【全局只读轻探针】\n{global_probes}")
+        if force_emit or bool(turn_boundary) or probes_hash != prev_probes_hash:
+            parts.append(f"【全局只读轻探针】\n{global_probes}")
+            _set_attr('last_sent_probes_hash', '_last_sent_probes_hash', probes_hash)
+    else:
+        _set_attr('last_sent_probes_hash', '_last_sent_probes_hash', '')
     if runtime_tail:
         parts.append(runtime_tail)
     return '\n\n'.join(parts)

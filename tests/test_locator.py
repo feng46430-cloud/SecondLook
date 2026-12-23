@@ -234,6 +234,36 @@ class LocatorTests(unittest.TestCase):
                 self.assertEqual(locator.resolve_codex_model_effort('codex-test-mini', 'follow', 'xhigh', cat), ('codex-test-mini', 'medium'))
                 self.assertEqual(locator.resolve_codex_model_effort('codex-alpha', 'codex-test-mini', 'low', cat), ('codex-test-mini', 'low'))
 
+    def test_list_codex_models_cache_hit_and_invalidation(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cdx = home / '.codex'
+            cdx.mkdir()
+            cache_file = cdx / 'models_cache.json'
+            cache_v1 = {'models': [{'slug': 'codex-cache-v1', 'display_name': 'V1', 'supported_reasoning_levels': [{'effort': 'high'}]}]}
+            cache_v2 = {'models': [{'slug': 'codex-cache-v2', 'display_name': 'V2', 'supported_reasoning_levels': [{'effort': 'low'}]}]}
+            cache_file.write_text(json.dumps(cache_v1), encoding='utf-8')
+            locator._CODEX_MODELS_CACHE.clear()
+            with mock.patch.object(locator, 'HOME', home):
+                orig_read = Path.read_text
+                with mock.patch.object(Path, 'read_text', autospec=True, side_effect=orig_read) as spy_read:
+                    r1 = locator.list_codex_models('.codex')
+                    r2 = locator.list_codex_models('.codex')
+                    self.assertEqual(r1, r2)
+                    self.assertEqual(spy_read.call_count, 1)
+                    # Mutating returned copy must not pollute cache
+                    r1[0]['id'] = 'mutated'
+                    self.assertEqual(locator.list_codex_models('.codex')[0]['id'], 'codex-cache-v1')
+                    self.assertEqual(spy_read.call_count, 1)
+                    # Updating file size/mtime refreshes cache cleanly
+                    cache_file.write_text(json.dumps(cache_v2) + '  ', encoding='utf-8')
+                    r3 = locator.list_codex_models('.codex')
+                    self.assertEqual(r3[0]['id'], 'codex-cache-v2')
+                    self.assertEqual(spy_read.call_count, 2)
+                # Removing file clears cache and returns []
+                cache_file.unlink()
+                self.assertEqual(locator.list_codex_models('.codex'), [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -74,7 +74,7 @@ module.exports=async function checkAudience(page,packet){
   await delta(ai.summary+'\n'+ai.body);
   if(id!=='talk')await line(base.summary);
   await delta('',true);await state([...list,ai],id);
-  if(id==='talk'){assert.ok(await el('#question').isVisible());await el('#exit').click()}
+  if(id==='talk'){assert.ok(await el('#question').isVisible());await el('#turnHome').click()}
   if(id==='drawer'){assert.equal(await el('#tapRows details').count(),2);await el('#tapBack').click()}
   if(id==='detail'){assert.ok(await el('#reason').isVisible());await el('[aria-controls=reason]').click()}
   await state([...list,ack('sent')],id);await line(base.summary);

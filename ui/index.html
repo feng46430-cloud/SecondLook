@@ -532,13 +532,13 @@ html.host,html.host body{background:transparent;color-scheme:light}
  display:flex;flex-direction:column;flex:0 1 auto;min-height:0
 }
 .host #reading.card #overview{
- display:block;flex:none;max-height:calc(100% - var(--reserve,0px))
+ display:block;flex:none
 }
 .host #reading.card #passage{display:flow-root;min-height:0;flex:0 1 auto}
-.host #reading.card :is(#overview,#passage){
+.host #reading.card #passage{
  overflow:auto;overflow-anchor:none;overscroll-behavior:contain;scrollbar-width:none
 }
-.host #stage #side #reading:not(.card),.host #reading.card :is(#overview,#passage){
+.host #stage #side #reading:not(.card),.host #reading.card #passage{
  mask-image:linear-gradient(transparent,#000 var(--fade-in,0px),#000 calc(100% - var(--fade-out,0px)),transparent)
 }
 .host #stage #side #reading.card #actions{
@@ -633,7 +633,19 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side .by.stackFocus #flow{
  grid-column:1/-1;grid-row:2;padding:0;line-height:1.62;letter-spacing:.01em;text-wrap:pretty
 }
-.host #reading.lightNote :is(#passage,#actions){display:none!important}
+.host #reading.lightNote #actions,.host #reading.lightNote #passage:not(:has(.headerRest:not(:empty))){display:none!important}
+.host #reading.lightNote #passage>:not(.headerRest){display:none!important}
+.host #reading.lightNote #passage .headerRest{cursor:pointer}
+.host #stage #side #reading #overview{overflow:clip}
+.host #reading :is(#threadTitle,.headerRest):empty,.host body:not(.talking) #threadTitle{display:none}
+.host #stage #side #threadTitle,.host #stage #side .headerRest{
+ white-space:pre-wrap;overflow-wrap:anywhere;color:var(--letters);font:inherit;font-size:16px;
+ font-weight:600;line-height:1.55;letter-spacing:.018em;text-wrap:pretty;margin:4px 0 0
+}
+.host #stage #side .headerRest{font-size:14.5px;line-height:1.74;font-weight:450;color:var(--body)}
+.host #stage #side #focusRest{color:var(--muted);font-size:13px}
+.host #stage #side #overview :is(#flow,#headline,#threadTitle).carry{overflow:clip;max-height:var(--pinned)}
+
 .host #reading.lightNote #headline{cursor:pointer}
 .host #reading.lightNote #threadText:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
 #tapSignal:empty{display:none}
@@ -665,23 +677,27 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host .talking #stage #side .by :is(.star,.div){margin-top:0}
 .host .talking #stage #side .by #flow{flex:1;line-height:1.6}
 .host .talking #stage #side :is(.qhead,#tapSignal){display:none}
-#latestReply,.host #exit{display:none}
-.host .talking #stage #side .by :is(#exit,#latestReply){
- display:inline-flex;gap:3px;padding:4px 5px;line-height:1.6;font-size:12px;color:var(--muted)
-}
-.host .talking #stage #side .by #latestReply{color:var(--accent)}
-.host .talking #latestReply:after{content:'↓'}
 .host .talking #stage #side #passage{
  display:block;flex:0 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;
  overflow-anchor:none;mask-image:linear-gradient(transparent,#000 var(--fade-in,0px),#000 calc(100% - var(--fade-out,0px)),transparent)
 }
 .host .talking #stage #side #dialog{margin:0;padding:5px 0 8px}
 .host .talking #messages{display:flex;flex-direction:column;gap:12px}
+
+.host .talking #threadOrigin{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--body);font-size:14.5px;line-height:1.8}
+
+.host .talking #threadOrigin:not(:empty)+#messages:not(:empty){margin-top:20px}
 .host .talking #stage #side #messages .bubble{
- align-self:flex-end;max-width:94%;margin:0;padding:8px 13px;border-radius:15px 15px 4px 15px;
- background:linear-gradient(115deg,color-mix(in srgb,var(--accent) 7%,rgb(var(--paper))),color-mix(in srgb,var(--accent) 13%,rgb(var(--paper))));
- color:color-mix(in srgb,var(--letters) 70%,var(--accent));line-height:1.65;font-size:14px;font-weight:500
+ position:relative;align-self:flex-end;max-width:94%;margin:0;padding:0 14px 0 0;border-radius:0;
+ background:none;color:color-mix(in srgb,var(--muted) 72%,var(--accent));line-height:1.7;font-size:14px;font-weight:400
 }
+.host .talking #messages .bubble:after{
+ content:'';position:absolute;right:1px;bottom:.7em;width:3px;height:3px;border-radius:50%;background:var(--accent);opacity:.56
+}
+.host .talking #stage #side #passage #tip:not(:empty){margin:3px 0 6px;padding:0;line-height:1.78;font-size:14.5px}
+.host .talking #stage #side #tip .phrase:before{content:none}
+.host .talking .phrase[data-undo]:after{content:' ✓';color:var(--accent);font-size:.8em}
+.host .talking .phrase[data-undo]:is(:hover,:focus-visible):after{content:' ↶'}
 .host .talking #stage #side #messages .answer{
  margin:0;white-space:normal;color:color-mix(in srgb,var(--body) 74%,var(--muted));
  font-size:14.5px;line-height:1.78;letter-spacing:.012em;text-shadow:none
@@ -705,42 +721,42 @@ html.host,html.host body{background:transparent;color-scheme:light}
  color:var(--letters);padding:2px 4px;border-radius:5px
 }
 .host .talking #messages .answer pre{padding:8px 10px;border-radius:10px}
-.host .talking #welcome{margin:8px 0 4px;color:var(--muted);font-size:13px}
-.host .talking #welcome b{display:block;margin-bottom:4px}
+
 .host .talking #waitingReply{color:var(--muted);font-size:13px}
 .host .talking #stage #side #askBox{
- margin:3px 13px 4px;padding:11px 13px 9px 14px;border-radius:17px;animation:none;
- border:1px solid color-mix(in srgb,var(--accent) 17%,rgb(var(--paper)));
- background:linear-gradient(115deg,rgb(var(--paper)) 42%,color-mix(in srgb,var(--accent) 5%,rgb(var(--paper))));
- box-shadow:inset 0 0 0 1px rgb(var(--paper))
+ margin:-1px 8px 4px;padding:6px 19px 15px;border-radius:0;animation:none;border:0;box-shadow:none;
+ background:transparent
 }
-.host .talking #stage #side #askBox:focus-within{border-color:color-mix(in srgb,var(--accent) 42%,rgb(var(--paper)))}
 .host .talking #stage #side #question{
- background:transparent;font-size:14.5px;line-height:1.65;min-height:26px;max-height:14vh;caret-color:var(--accent)
+ display:block;background:transparent;font-size:14.5px;line-height:1.7;min-height:26px;max-height:14vh;
+ padding:0;caret-color:var(--accent);width:100%;margin:0;outline:0;border:0;box-shadow:none
 }
-.host .talking #question::placeholder{color:color-mix(in srgb,var(--muted) 75%,transparent)}
-.host .talking #askBox .inline{margin-top:5px;gap:6px}
-.host .talking #stage #side #angle{
- font:inherit;font-size:13px;background:transparent;color:var(--muted);cursor:pointer;padding:4px 0
+.host .talking #askBox:before,.host .talking #askBox:after{content:'';position:absolute;pointer-events:none}
+.host .talking #askBox:before{
+ width:4px;height:4px;border-radius:50%;left:22px;top:17px;background:currentColor;
+ color:var(--accent);box-shadow:9px 0 currentColor,18px 0 currentColor;opacity:.34
 }
-.host .talking #angle option{color:var(--letters);background:rgb(var(--paper))}
-.host .talking #stage #side #answerSend{
- width:30px;height:30px;border-radius:50%;color:white;background:linear-gradient(120deg,#6681ee,#7950d6);padding:0
+.host .talking #askBox:has(:is(:focus,textarea:not(:placeholder-shown))):before{display:none}
+.host .talking #askBox:after{
+ left:19px;right:19px;bottom:13px;height:1px;transform-origin:left;transform:scaleX(.05);opacity:0;
+ background:linear-gradient(90deg,#82abff88,#9982f560,transparent)
 }
-.host .talking #stage #side #answerSend:disabled{color:var(--muted);background:color-mix(in srgb,var(--accent) 11%,transparent)}
-.host .talking #answerSend .ic{width:18px;stroke-width:2}
+.host .talking #askBox:focus-within:after{transform:scaleX(1);opacity:1}
+@media(prefers-reduced-motion:no-preference){
+ .host .talking #askBox:before{animation:listen 2.7s ease-in-out infinite alternate}
+ .host .talking #askBox:after{transition:transform .45s var(--ease),opacity .3s}
+}
+@keyframes listen{from{opacity:.22}to{opacity:.56}}
 .host .talking #stage #side #draftResult:not(:empty){margin:0 18px 2px;font-size:12px;padding:1px 2px 1px 8px;border:none;box-shadow:none}
 .host .talking #stage #side #draftResult button{font-size:12px;background:transparent}
 @media(max-height:450px){
  .host .talking #stage #side #askBox{padding-block:5px}
- .host .talking #askBox .inline{margin-top:1px}
+  .host .talking #askBox:after{bottom:5px}
 }
-.host .imeAway :is(#stage,#notice),
-.host .imeWriting :is(#artboard,#reading,#draftResult,#notice,#askBox .inline){
+.host .imeAway :is(#stage,#notice){
  opacity:0!important;pointer-events:none!important
 }
-.host .imeAway #stage *,.host .imeWriting #stage :is(#artboard,#reading,#draftResult,#askBox .inline) *{pointer-events:none!important}
-.host .imeWriting #side:after{opacity:0!important}
+.host .imeAway #stage *{pointer-events:none!important}
 @media(prefers-reduced-motion:no-preference){
  .host #stage{transition:opacity .32s ease-out}
  .host .imeAway #stage{transition:none}
@@ -764,7 +780,8 @@ html.host,html.host body{background:transparent;color-scheme:light}
  width:fit-content;max-width:100%
 }
 .host #stage #side #passage #tip:before{content:none}
-.host #tip .phrase{
+.host .talking #messages .priorPhrase{white-space:pre-wrap;margin-top:10px;color:var(--quiet-ink)}
+.host :is(#tip,.priorPhrase) .phrase{
  user-select:none;-webkit-user-select:none;touch-action:pan-y;box-decoration-break:clone;-webkit-box-decoration-break:clone;
  padding-bottom:3px;transition:color .22s ease-out,background-size .32s var(--ease)
 }
@@ -773,13 +790,13 @@ html.host,html.host body{background:transparent;color-scheme:light}
  background:linear-gradient(145deg,#70aeff,#9581ed 60%,#d99dec);background-clip:text;color:transparent
 }
 .host #tip .phrase[data-order]:before{position:absolute;left:0;top:7px}
-.host #tip [data-append]{
+.host :is(#tip,.priorPhrase) [data-append]{
  background:linear-gradient(90deg,#78b9fa,#9982f5 52%,#dba1ef88 93%,transparent) left bottom / 0% 1.5px no-repeat
 }
-.host #tip [data-append]:is(:hover,:focus-visible){
+.host :is(#tip,.priorPhrase) [data-append]:is(:hover,:focus-visible){
  color:color-mix(in srgb,var(--accent) 78%,var(--letters));background-size:100% 1.5px
 }
-.host #tip [data-append]:active{text-shadow:0 0 7px #9c8aff88}
+.host :is(#tip,.priorPhrase) [data-append]:active{text-shadow:0 0 7px #9c8aff88}
 .host #tip[aria-busy=true] .phrase{color:var(--accent)}
 .host #reading .inkTrail{
  position:absolute;z-index:6;top:0;left:0;width:42px;height:2px;pointer-events:none;
@@ -789,7 +806,7 @@ html.host,html.host body{background:transparent;color-scheme:light}
 @media(prefers-reduced-motion:reduce){
  .host #tip .phrase{transition:none}
 }
-@media(forced-colors:active){.host #tip [data-append]:is(:hover,:focus-visible){text-decoration:underline}}
+@media(forced-colors:active){.host :is(#tip,.priorPhrase) [data-append]:is(:hover,:focus-visible){text-decoration:underline}}
 .host #stage #side #actions #meta{gap:7px}
 .host #stage #side #actions:has(#other.showNext,>#nextSummary){flex-wrap:wrap;row-gap:0}
 .host #stage #side #reading #actions #other:not([hidden]){
@@ -842,7 +859,7 @@ html.host,html.host body{background:transparent;color-scheme:light}
  content:'';width:10px;height:6px;border:solid var(--accent);border-width:0 0 1.6px 1.6px;transform:translateY(-1px) rotate(-45deg)
 }
 @media(prefers-reduced-motion:no-preference){
- .host .deliberating:not(.imeAway,.imeWriting) #stage #side .by .star{animation:starBreathe 2.7s ease-in-out infinite}
+ .host .deliberating:not(.imeAway) #stage #side .by .star{animation:starBreathe 2.7s ease-in-out infinite}
  @keyframes starBreathe{50%{filter:drop-shadow(0 0 4px #9b88fa80);transform:scale(.9) rotate(-6deg)}}
  /* No movement of the hit regions. New text settles in reading order without a blank frame. */
  .host #stage #side #headline.new{animation:readFade .32s var(--ease) both}
@@ -1151,20 +1168,15 @@ const overview=$('#overview'),passage=$('#passage');
 function remaining(el){
  return Math.max(0,el.scrollHeight-el.clientHeight-el.scrollTop)
 }
-function readingGap(){
- if(has('talking'))return remaining(passage);
- return reading.classList.contains('card')?Math.max(remaining(overview),remaining(passage)):remaining(reading)
-}
 function readSurface(){
- if(has('talking'))return passage;
- if(!reading.classList.contains('card'))return reading;
- return remaining(overview)>1?overview:passage
+ return has('talking')||reading.classList.contains('card')?passage:reading
 }
+function readingGap(){return remaining(readSurface())}
 function softenEdges(){
  if(!live)return;
  const discussing=has('talking')&&tapLog.hidden;
- if(discussing)latestReply.hidden=remaining(passage)<=2;
- for(const el of discussing?[passage]:reading.classList.contains('card')?[overview,passage]:[reading]){
+ 
+ for(const el of discussing||reading.classList.contains('card')?[passage]:[reading]){
   const edge=Math.min(discussing?10:30,el.clientHeight*.12);
   const fade=(name,space)=>{
    const value=Math.round(Math.max(0,Math.min(edge,space)))+'px';
@@ -1173,12 +1185,90 @@ function softenEdges(){
   fade('--fade-in',el.scrollTop);fade('--fade-out',remaining(el))
  }
 }
-function layoutReading(){
- if(reading.classList.contains('card')){
-  // A very tall title can overflow on its own. Reserve room for the text below.
-  const reserve=Math.min(80,Math.floor($('#pages').clientHeight*.4),passage.scrollHeight)+'px';
-  if(overview.style.getPropertyValue('--reserve')!==reserve)overview.style.setProperty('--reserve',reserve)
+// Only borrow height below the user's saved window. Never persist an automatic size.
+const room={base:0,requested:0,frame:0,timer:0,at:0};
+function returnRoom(){
+ clearTimeout(room.timer);cancelAnimationFrame(room.frame);room.timer=room.frame=0;
+ if(!room.base)return;
+ room.base=room.requested=0;silkZone.style.removeProperty('height');
+ api?.requestReadingHeight?.(0)
+}
+function measureRoom(){
+ room.frame=0;
+ if(asleep||!tapLog.hidden||(!has('talking')&&!reading.classList.contains('card'))||has('quiet')){
+  returnRoom();return
  }
+ if(ime.away||ime.local||dragPoint)return;
+ // Measure full content, including rows not yet scrolled into view. The native work
+ // area may accept only part of our request, so do not derive it from scrollTop.
+ const overflow=el=>el.offsetHeight?Math.max(0,el.scrollHeight-el.clientHeight):0;
+ const tail=[$('#askBox'),draftResult,reading].find(el=>el.offsetHeight);
+ if(!tail){returnRoom();return}
+ const margin=Number.parseFloat(getComputedStyle(tail).marginBottom)||0;
+ const full=tail.offsetTop+tail.offsetHeight+overflow(passage)+7+margin;
+ const base=room.base||innerHeight;
+ if(full<=base||(!room.base&&!overflow(passage))){returnRoom();return}
+ const desired=Math.ceil(full/16)*16;
+ if(room.requested===desired)return;
+ if(!room.base){
+  room.base=base;
+  // Viewport units would otherwise move the silk and the first line on every resize.
+  silkZone.style.height=getComputedStyle(silkZone).height
+ }
+ room.requested=desired;room.at=performance.now();
+ api.requestReadingHeight(desired)
+}
+function fitRoom(){
+ if(!api?.requestReadingHeight||room.frame||room.timer)return;
+ const delay=room.at+100-performance.now();
+ if(delay>0){room.timer=setTimeout(()=>{room.timer=0;fitRoom()},Math.ceil(delay));return}
+ room.frame=requestAnimationFrame(measureRoom)
+}
+// The header has no scroll position. On very short displays keep complete lines
+// anchored and continue the excess, once, at the start of the reading surface.
+function pinLines(el,rest,space){
+ const style=getComputedStyle(el),line=parseFloat(style.lineHeight);
+ const pad=parseFloat(style.paddingTop)+parseFloat(style.paddingBottom);
+ const rows=Math.max(1,Math.floor((space-pad)/line));
+ const limit=rows*line+pad;
+ let more='';
+ const text=el.firstChild;
+ if(text?.nodeType===3&&el.offsetWidth&&el.scrollHeight>limit+1){
+  const range=document.createRange(),bottom=el.getBoundingClientRect().top+limit;
+  // Find the first character of the next rendered line, respecting actual CJK wrapping.
+  let lo=0,hi=text.length;
+  while(lo<hi){
+   const mid=(lo+hi)>>1;
+   range.setStart(text,mid);range.setEnd(text,mid+1);
+   const rect=range.getBoundingClientRect();
+   if(rect.height&&rect.top+rect.height*.5>=bottom)hi=mid;else lo=mid+1
+  }
+  more=text.data.slice(lo);
+  el.style.setProperty('--pinned',limit+'px')
+ }
+ el.classList.toggle('carry',!!more);
+ if(rest.textContent!==more)rest.textContent=more
+}
+function anchorHeader(){
+ const card=reading.classList.contains('card'),talking=has('talking');
+ const name=talking?$('#threadTitle'):headLine;
+ const label=$('#focusRest'),words=$('#titleRest');
+ if(!label||!tapLog.hidden)return;
+ if(!card&&!talking){
+  if(label.firstChild)label.replaceChildren();
+  if(words.firstChild)words.replaceChildren();
+  focusLine.classList.remove('carry');return
+ }
+ const controls=$('#actions').offsetHeight+draftResult.offsetHeight+$('#askBox').offsetHeight;
+ const available=innerHeight-reading.offsetTop-controls-42;
+ const keep=Math.min(76,Math.max(42,available*.34));
+ const budget=available-keep;
+ const extra=byline.offsetHeight-focusLine.offsetHeight;
+ pinLines(focusLine,label,budget-extra-(name.textContent?36:0));
+ pinLines(name,words,budget-byline.offsetHeight-8)
+}
+function layoutReading(){
+ anchorHeader();fitRoom();
  softenEdges();queueReading()
 }
 function stopReading(){
@@ -1188,7 +1278,7 @@ function stopReading(){
 function startPassage(key){
  if(readingKey===key)return;
  readingKey=key;stopReading();manualReading=false;
- if(tapLog.hidden&&!has('talking'))reading.scrollTop=overview.scrollTop=passage.scrollTop=0
+ if(tapLog.hidden&&!has('talking'))reading.scrollTop=passage.scrollTop=0
 }
 function canAdvanceReading(){
  return live&&!ime.away&&!asleep&&!paused&&!manualReading&&tapLog.hidden&&(!has('talking')||!question.value)&&!has('quiet')&&
@@ -1853,13 +1943,10 @@ $('#platform').onclick=()=>{clearGhost();cancelPreview();const open=$('#platform
 $$('[data-host]').forEach(b=>b.onclick=()=>{host=b.dataset.host;loadScene(current)});
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('#platform,#platformMenu')){show('#platformMenu',false);$('#platform').setAttribute('aria-expanded',false)}});
 $('#send').onclick=send;
-$('#angle').onchange=e=>{
- s.angle=e.target.selectedIndex;
- if(live){updateComposer();question.focus({preventScroll:true})}
-};
+if(!live)$('#angle').onchange=e=>{s.angle=e.target.selectedIndex};
 question.oninput=()=>{s.q=question.value;if(!ime.local)grow(question);if(live){updateComposer();stopReading();queueReading()}};
 
-for(const el of [question,draft])el.onkeydown=e=>{if(!ime.local&&!e.isComposing&&e.keyCode!==229&&e.key==='Enter'&&!e.shiftKey&&!e.altKey){e.preventDefault();el===draft?send():respond()}};
+for(const el of [question,draft])el.onkeydown=e=>{if(!ime.local&&!e.isComposing&&!e.repeat&&e.keyCode!==229&&e.key==='Enter'&&!e.shiftKey&&!e.altKey){e.preventDefault();el===draft?send():respond()}};
 
 
 window.addEventListener('blur',()=>{cancelDwell();spring.tx=spring.ty=0;clearGhost();cancelPreview()});
@@ -1919,32 +2006,37 @@ function orbWidth(width,height){
  return Math.min(width,Math.ceil(Math.min(height*1.58,278)))
 }
 // The native overlay uses one region for both painting and hit testing.
-// Give the IME the entire surface immediately; ease back only after a quiet gap.
+// Yield the overlay only to the external editor. Local composition keeps the full discussion visible.
 // null identifies hosts without real-time IME notifications. A direct false also overrides a stale true.
 const ime={snapshot:false,presence:null,local:false,away:false,returnTimer:0};
 function hostComposing(){return ime.presence??ime.snapshot}
+function restoreImePanel(){
+ clearTimeout(ime.returnTimer);
+ ime.returnTimer=0;ime.away=false;c('imeAway',false);
+ showReviewNotice();reportBounds();layoutReading();paintTap();wake(520)
+}
 function syncIme(){
- const host=hostComposing();
- if(host||ime.local){
-  cancelRecall();
+ if(ime.local){
+  if(ime.away)restoreImePanel();
+  return
+ }
+ if(hostComposing()){
+  cancelRecall();stopJoin();
   dragPoint=null;cancelPhrase();clearTimeout(ime.returnTimer);ime.returnTimer=0;
   if(!ime.away){
-   ime.away=true;stopInk();holdReviewNotice();stopMotionClock();stopReading();cancelDwell();clearTimeout(tapTimer);finger=null;
+   ime.away=true;if(has('talking'))liveClose(true);stopInk();holdReviewNotice();stopMotionClock();stopReading();cancelDwell();clearTimeout(tapTimer);finger=null;
    clearQuote();dimSource();spring.tx=spring.ty=0
   }
-  c('imeAway',!ime.local);c('imeWriting',ime.local);
+  c('imeAway',true);
   reportBounds();paintTap();return
  }
  if(!ime.away||ime.returnTimer)return;
- ime.returnTimer=setTimeout(()=>{
-  ime.returnTimer=0;ime.away=false;c('imeAway',false);c('imeWriting',false);
-  showReviewNotice();reportBounds();layoutReading();paintTap();wake(520)
- },650)
+ ime.returnTimer=setTimeout(restoreImePanel,650)
 }
 function resetIme(){
  clearTimeout(ime.returnTimer);
  ime.returnTimer=0;ime.away=ime.local=ime.snapshot=false;
- c('imeAway',false);c('imeWriting',false)
+ c('imeAway',false)
 }
 function bindIme(){
  const start=()=>{
@@ -1966,15 +2058,14 @@ function bindIme(){
  // A pointer already pressed before the native region changed must not trigger an action.
  for(const type of ['pointerdown','click','mousedown','dblclick']){
   document.addEventListener(type,e=>{
-   if(!ime.away||e.target===question&&has('talking'))return;
+   if(!(ime.away||ime.local)||e.target===question&&has('talking'))return;
    e.preventDefault();e.stopImmediatePropagation()
   },true)
  }
 }
 function reportBounds(){
   if(asleep)return;
-  // A committed local composition still owns the visible input during the return delay.
-  if(ime.away&&!has('imeWriting')){
+  if(ime.away){
    if(regionsKey!=='[]'){regionsKey='[]';api?.regions?.([])}
    return
   }
@@ -1986,7 +2077,7 @@ function reportBounds(){
   $('#side').style.setProperty('--orb-width',w+'px');
   const resting=toolsParked&&has('resting');
   const surfaces=resting?[reading]:[reading,draftResult,$('#askBox')];
-  const boxes=[...(ime.away?[]:[orb]),...(ime.away?[$('#askBox')]:surfaces.concat($('#notice'))).filter(el=>el.offsetHeight>0&&!el.hidden).map(el=>{
+  const boxes=[orb,...surfaces.concat($('#notice')).filter(el=>el.offsetHeight>0&&!el.hidden).map(el=>{
    const r=el.getBoundingClientRect(),x=Math.floor(r.left),y=Math.floor(r.top);
    return {x,y,w:Math.ceil(r.right)-x,h:Math.ceil(r.bottom)-y}
   })];
@@ -2004,7 +2095,7 @@ function reviewNotice(packet){
  pendingReview=packet.message||fallback;
  showReviewNotice()
 }
-// The native window is fully transparent to clicks during composition. Count only visible time.
+// The native window is fully transparent to clicks during external composition. Count only visible time.
 function holdReviewNotice(){
  if(!pendingReview)return;
  clearTimeout(noticeTimer);$('#notice').textContent=''
@@ -2025,6 +2116,45 @@ function settleTools(){
  // Let the fade finish before clipping the tools from the native region.
  toolRestTimer=setTimeout(()=>{toolsParked=true;reportBounds()},reduced.matches?0:240)
 }
+// Passive recall must never activate the WebView or pull the caret out of the main editor.
+const conversation={peek:false,away:false,focus:'',join:0,leave:0};
+function stopJoin(){clearTimeout(conversation.join);conversation.join=0}
+function stopLeave(){clearTimeout(conversation.leave);conversation.leave=0}
+function settleConversation(){
+ stopLeave();
+ if(!has('talking')||(!conversation.away&&!conversation.peek)||ime.local)return;
+ conversation.leave=setTimeout(()=>{
+  if(!has('talking')||ime.local||selectingText()||readingPress!==null)return;
+  if(conversation.peek&&toolsFar!==true&&[silkZone,reading,$('#askBox')].some(e=>e.matches(':hover')))return;
+  liveClose(true)
+ },650)
+}
+function engageConversation(){
+ stopLeave();conversation.peek=conversation.away=false;
+ $('#turnHome').setAttribute('aria-label','返回实时观察');
+ api?.focus(true);question.focus({preventScroll:true});motion.glowFor=140;wake()
+}
+function bindConversation(){
+ window.addEventListener('blur',()=>{
+  stopJoin();
+  if(!has('talking')||ime.local)return;
+  conversation.away=true;settleConversation()
+ });
+ window.addEventListener('focus',()=>{
+  if(!conversation.peek){conversation.away=false;stopLeave()}
+ });
+ question.addEventListener('pointerdown',e=>{
+  if(!e.button&&(conversation.peek||conversation.away))engageConversation()
+ });
+ const side=$('#side');
+ side.addEventListener('pointerleave',settleConversation);
+ for(const surface of [reading,silkZone,$('#askBox')])surface.addEventListener('pointerleave',settleConversation);
+ side.addEventListener('pointerenter',()=>{if(conversation.peek)stopLeave()});
+}
+function canPeek(){
+ return !N.item&&!tap&&!has('talking')&&!s.folded&&!paused&&!N.status.quiet&&tapLog.hidden&&
+  !!N.thread&&!!(question.value||currentDiscussion().length||consultBusy())
+}
 let dragPoint=null;
 function bindTools(){
  for(const type of ['focusin','focusout','pointerenter','pointerleave'])
@@ -2032,17 +2162,29 @@ function bindTools(){
  document.addEventListener('contextmenu',e=>e.preventDefault());
  silkZone.addEventListener('pointerdown',e=>{
   if(e.button!==0||e.altKey||ime.away||!e.isPrimary)return;
+  stopJoin();
   dragPoint={id:e.pointerId,x:e.clientX,y:e.clientY};
   silkZone.setPointerCapture(e.pointerId)
  });
  silkZone.addEventListener('pointermove',e=>{
   if(!dragPoint||e.pointerId!==dragPoint.id||!(e.buttons&1)||ime.away)return;
   if(Math.hypot(e.clientX-dragPoint.x,e.clientY-dragPoint.y)<6)return;
-  dragPoint=null;silkZone.releasePointerCapture(e.pointerId);api?.startDrag()
+  dragPoint=null;silkZone.releasePointerCapture(e.pointerId);api?.startDrag();
+  // A drag can change the available work area without changing the current viewport.
+  if(room.base){room.requested=0;setTimeout(fitRoom,450)}
+ });
+ silkZone.addEventListener('pointerup',e=>{
+  if(!dragPoint||e.pointerId!==dragPoint.id||e.button!==0||ime.away||
+    Math.hypot(e.clientX-dragPoint.x,e.clientY-dragPoint.y)>=6)return;
+  // Reserve the double-click for the native position reset.
+  conversation.join=setTimeout(()=>{
+   conversation.join=0;
+   if(!asleep&&!ime.away&&N.bound&&!dragPoint)liveConsult()
+  },285)
  });
  for(const event of ['pointerup','pointercancel','lostpointercapture'])
-  silkZone.addEventListener(event,()=>{dragPoint=null});
- silkZone.ondblclick=e=>{if(e.button===0&&!ime.away)api?.resetPosition()};
+  silkZone.addEventListener(event,()=>{dragPoint=null;fitRoom()});
+ silkZone.ondblclick=e=>{stopJoin();if(e.button===0&&!ime.away){returnRoom();api?.resetPosition();fitRoom()}};
 }
 const other=$('#other'),secondView={
  title:'超时后，先查支付结果。',lead:'客户端没等到回执，网关却已经扣了款。',
@@ -2057,13 +2199,13 @@ const tapLabels={sent:'已向主 AI 发出轻拍',received:'主 AI 已收到提�
 const tapBooks=new Map();
 let tapBook=null,tap=null,nudgeTimer=0,reviewTop=null;
 function readingPosition(){
- return {key:readingKey,outer:reading.scrollTop,header:overview.scrollTop,body:passage.scrollTop,
+ return {key:readingKey,outer:reading.scrollTop,body:passage.scrollTop,
   expanded:has('expanded'),manual:manualReading}
 }
 function restorePosition(mark){
  if(!mark||mark.key!==readingKey)return;
  stopReading();manualReading=mark.manual;
- reading.scrollTop=mark.outer;overview.scrollTop=mark.header;passage.scrollTop=mark.body;
+ reading.scrollTop=mark.outer;passage.scrollTop=mark.body;
  softenEdges();queueReading()
 }
 function tapEntry(item){
@@ -2379,14 +2521,16 @@ function recallReminder(){
 }
 function bindRecall(){
  const linger=e=>{
-  if(dragPoint||!has('resting')||ime.away||asleep||e.pointerType==='touch'||e.buttons||e.target.closest('button,#tapHistory[role]')){
+  const peek=canPeek()&&e.currentTarget===silkZone;
+  if(dragPoint||conversation.join||(!has('resting')&&!peek)||ime.away||asleep||e.pointerType==='touch'||e.buttons||e.target.closest('button,#tapHistory[role]')){
    cancelRecall();return
   }
   if(recallPoint&&Math.hypot(e.clientX-recallPoint.x,e.clientY-recallPoint.y)<6)return;
   cancelRecall();recallPoint={x:e.clientX,y:e.clientY};
   recallTimer=setTimeout(()=>{
    if(toolsFar===true)cancelRecall();
-   else recallReminder()
+   else if(peek&&canPeek()&&!dragPoint&&!asleep&&!ime.away&&!conversation.join)liveConsult(true);
+   else if(!peek)recallReminder()
   },380)
  };
  for(const area of [silkZone,byline]){
@@ -2595,7 +2739,7 @@ const nextSummary=document.createElement('span');
 function matchAppend(){
  const button=tip.querySelector('[data-append]');
  if(!button)return;
- if(headLine.dataset.order)button.dataset.order=headLine.dataset.order;
+ if(!has('talking')&&headLine.dataset.order)button.dataset.order=headLine.dataset.order;
  else delete button.dataset.order
 }
 nextSummary.id='nextSummary';
@@ -2692,22 +2836,24 @@ function liveReset(keepFocus=false,key=''){
  reviewTop=null;
  clearTimeout(quoteHover);quoteZone=null;
  clearQuote();ambientRisk=false;
- if(N.key)hostDrafts.set(N.key,{text:question.value,angle:$('#angle').selectedIndex,thread:N.thread});
- if(has('talking')&&!keepFocus)api?.focus(false);
+ if(N.key)hostDrafts.set(N.key,{text:question.value,thread:N.thread});
+ if(has('talking')&&!keepFocus&&!conversation.peek&&!conversation.away)api?.focus(false);
+ stopLeave();stopJoin();conversation.away=conversation.peek=false;
+ $('#threadOrigin').replaceChildren();$('#threadTitle').replaceChildren();
  resetReading();cancelDwell();
  Object.assign(N,{records:[],item:null,chosen:'',pending:null,writes:[],received:new Set(),lastEvent:'',shown:'',divided:false,thread:'',discussions:[],attention:false,thinking:false,selected:null});
  N.thoughts.clear();N.active.clear();motion.glowFor=motion.forkIn=motion.releaseFor=0;
  snap(motion,'dissolve',0);snap(motion,'light',0);
  delete meta.dataset.key;meta.replaceChildren();tip.replaceChildren();claimed.replaceChildren();$('#messages').replaceChildren();
  lastReadout='';question.value='';s.folded=false;s.q='';speaking=false;
- submittedQuestion=null;consultPosition=cardPosition=null;latestReply.hidden=true;passage.removeAttribute('tabindex');
+ submittedQuestion=null;consultPosition=cardPosition=null;passage.removeAttribute('tabindex');
  clearNotice();$('#receiptStatus').textContent='';reading.scrollTop=0;
  draftResult.replaceChildren();delete draftResult.dataset.key;
  for(const k of ['talking','typing','expanded','linked','quiet','attentive','resolved'])c(k,false);
 }
-function panelSuggestion(){
+function panelSuggestion(id=N.selected){
  if(asleep||!tapLog.hidden||!N.bound||!N.connected||paused||N.status.quiet||s.folded)return null;
- const item=has('talking')?N.records.find(x=>x.opinion_id===N.selected):N.item;
+ const item=has('talking')?id&&N.records.find(x=>x.opinion_id===id&&(x.origin==='consult'||!x.origin&&x.track==='consult')):N.item;
  if(item?.archived||isLight(item)||!item?.opinion_id||!item.revision||N.thoughts.has(item.opinion_id))return null;
  const text=item.draft_phrasing??(item.can_adopt===false?'':item.suggested_append);
  if(typeof text!=='string'||!text.trim())return null;
@@ -2740,10 +2886,10 @@ function sendInk(point){
   a.onfinish=a.oncancel=()=>trail.remove()
  }
 }
-function liveAdopt(token,point){
- const t=panelSuggestion();
+function liveAdopt(token,point,slot){
+ const t=panelSuggestion(slot===tip?N.selected:slot.dataset.id);
  if(!mayAppend(t)||t.key!==token.key||t.id!==token.id||t.revision!==token.revision||
-    t.text!==token.text||tip.textContent!==t.text){
+    t.text!==token.text||slot.textContent!==t.text){
   notice('建议已更新，请重新核对');return
  }
  if(sendLive({type:'adopt',mode:'append',opinion_id:t.id,expected_revision:t.revision,expected_text:t.text})){
@@ -2753,20 +2899,22 @@ function liveAdopt(token,point){
 // Commit on release. A drag, long press or changed suggestion is never an adoption.
 let phrasePress=null;
 function cancelPhrase(){phrasePress=null}
-function renderPhrase(text,token){
- const key=JSON.stringify([text,token?.key,token?.id,token?.revision,has('talking')]);
- if(tip.dataset.key===key&&tip.textContent===text)return;
- cancelPhrase();tip.dataset.key=key;tip.replaceChildren();
+function renderPhrase(text,token,undo,slot=tip){
+ const rid=undo?.rid;
+ const key=JSON.stringify([text,token?.key,token?.id,token?.revision,rid,has('talking')]);
+ if(slot.dataset.key===key&&slot.textContent===text)return;
+ cancelPhrase();slot.dataset.key=key;slot.replaceChildren();
  if(!text)return;
  const line=document.createElement('span');
- line.className='phrase';line.textContent=text;tip.append(line);
- if(!token)return;
- line.dataset.append='';line.tabIndex=0;
- line.setAttribute('role','button');line.setAttribute('aria-label','追加到草稿');
- line.setAttribute('aria-description',text);matchAppend();
+ line.className='phrase';line.textContent=text;slot.append(line);
+ if(!token&&!undo)return;
+ if(undo)line.dataset.undo='';else line.dataset.append='';
+ line.tabIndex=0;
+ line.setAttribute('role','button');line.setAttribute('aria-label',undo?'已追加，再点撤回':'追加到草稿');
+ line.setAttribute('aria-description',text);if(!has('talking'))matchAppend();
  const valid=()=>line.isConnected&&!asleep&&!ime.away&&!document.hidden&&
-  tapLog.hidden&&!selectingText()&&!swapping&&mayAppend(token);
- const commit=point=>{if(valid())liveAdopt(token,point)};
+  tapLog.hidden&&!selectingText()&&!swapping&&(undo?!N.pending&&undo===N.writes.at(-1)&&undo.canUndo:mayAppend(token));
+ const commit=point=>{if(valid()){if(undo)liveUndo(undo);else liveAdopt(token,point,slot)}};
  line.onmousedown=e=>{if(e.button===0)e.preventDefault()};
  line.onpointerdown=e=>{
   if(e.button!==0||!e.isPrimary||e.ctrlKey||e.altKey||e.shiftKey||e.metaKey||!valid())return;
@@ -2789,9 +2937,15 @@ function renderPhrase(text,token){
 }
 // Retain undo for confirmed writes from older hosts during a rolling upgrade.
 const draftResult=$('#draftResult');
-function renderUndo(){
+function liveUndo(last){
+ if(N.pending||hostComposing()||last!==N.writes.at(-1)||!last.canUndo)return;
+ if(sendLive({type:'undo',receipt_id:last.rid,opinion_id:last.id})){
+  N.pending={action:'undo',id:last.id,key:N.key,rid:last.rid};liveMeta()
+ }
+}
+function renderUndo(inline){
  const last=N.writes.at(-1);
- const showUndo=last?.canUndo&&!asleep&&tapLog.hidden&&!s.folded;
+ const showUndo=!inline&&last?.canUndo&&!asleep&&tapLog.hidden&&!s.folded;
  const key=showUndo?JSON.stringify([last.rid,N.pending?.action,hostComposing()]):'';
  if(draftResult.dataset.key===key)return;
  draftResult.dataset.key=key;draftResult.replaceChildren();
@@ -2803,12 +2957,7 @@ function renderUndo(){
  button.textContent=N.pending?.rid===last.rid?'正在撤回…':completion?'撤回补写':'撤回追加';
  if(!button.disabled)button.insertAdjacentHTML('afterbegin',icon('undo'));
  button.onmousedown=e=>e.preventDefault();
- button.onclick=()=>{
-  if(N.pending||hostComposing()||last!==N.writes.at(-1)||!last.canUndo)return;
-  if(sendLive({type:'undo',receipt_id:last.rid,opinion_id:last.id})){
-   N.pending={action:'undo',id:last.id,key:N.key,rid:last.rid};liveMeta()
-  }
- };
+ button.onclick=()=>liveUndo(last);
  draftResult.append(button)
 }
 function showEvidence(text){
@@ -2824,12 +2973,37 @@ function showEvidence(text){
  }
  if(words.size)CSS.highlights.set('quotedTerms',words)
 }
+function inlineReceipt(t){
+ const last=N.writes.at(-1);
+ return has('talking')&&t&&last?.source==='opinion'&&last.id===t.id&&last.revision===t.revision&&last.canUndo?last:null
+}
+// Keep earlier wordings attached to their own reply even if its receipt arrives after a follow-up.
+function pastPhrases(){
+ let linked=false;
+ if(!has('talking'))return false;
+ const messages=$('#messages');
+ currentDiscussion().forEach((m,i)=>{
+  if(m.role!=='assistant'||!m.opinion_id)return;
+  const row=messages.children[i];
+  if(!row||row.sourceText!==m.content||!row.classList.contains('answer'))return;
+  let slot=row.querySelector('.priorPhrase');
+  const t=m.opinion_id===N.selected?null:panelSuggestion(m.opinion_id);
+  if(!t){slot?.remove();return}
+  if(!slot){slot=document.createElement('div');slot.className='priorPhrase';row.append(slot)}
+  slot.dataset.id=t.id;
+  const undo=inlineReceipt(t);
+  if(undo)linked=true;
+  renderPhrase(t.text,mayAppend(t)?t:null,undo,slot)
+ });
+ return linked
+}
 function liveMeta(){
- renderUndo();
+ const t=panelSuggestion(),allowed=!!mayAppend(t),undo=inlineReceipt(t);
+ const prior=pastPhrases();
+ renderUndo(undo||prior);
  if(!tapLog.hidden)return;
- const t=panelSuggestion(),allowed=!!mayAppend(t);
  const details=reading.classList.contains('card')&&!!continuation;
- const controls=JSON.stringify([N.key,N.pending?.action,t?.id,t?.revision,allowed,details,hostComposing(),paused,has('talking')]);
+ const controls=JSON.stringify([N.key,N.pending?.action,t?.id,t?.revision,undo?.rid,allowed,details,hostComposing(),paused,has('talking')]);
  const text=N.item?.archived&&!has('talking')?N.item.wording||'':t?.text||'';
  if(!details)setEvidence(false);
  prose.hidden=!has('expanded');
@@ -2846,7 +3020,7 @@ function liveMeta(){
  }else{headLine.removeAttribute('tabindex');headLine.removeAttribute('role')}
  if(controls===meta.dataset.key&&tip.textContent===text)return;
  meta.dataset.key=controls;meta.replaceChildren();
- renderPhrase(text,allowed?t:null);
+ renderPhrase(text,allowed?t:null,undo);
  const sending=N.pending?.action==='adopt'&&N.pending.id===t?.id&&N.pending.revision===t?.revision;
  if(sending)tip.setAttribute('aria-busy','true');
  else tip.removeAttribute('aria-busy');
@@ -2908,8 +3082,6 @@ function formatReply(el,text,streaming){
  }
  el.replaceChildren(out)
 }
-const latestReply=document.createElement('button');
-latestReply.id='latestReply';latestReply.textContent='到最新';latestReply.hidden=true;
 let submittedQuestion=null,consultPosition=null,cardPosition=null;
 function currentDiscussion(){
  return N.discussions.find(t=>t.thread_id===N.thread)?.messages||[]
@@ -2918,9 +3090,7 @@ function consultBusy(){
  return !!submittedQuestion||N.active.has(N.thread)||(N.thinking&&currentDiscussion().at(-1)?.role==='user')
 }
 function updateComposer(){
- $('#answerSend').disabled=ime.local||hostComposing()||paused||!N.connected||!question.value.trim()||consultBusy();
- const next=currentDiscussion().length||submittedQuestion?'继续追问…':'问问另想…';
- question.placeholder=[next,'想让我反驳哪个观点？','想换个角度看什么？','最初想达成什么目标？','我们可能一起忽略了什么？','你在权衡哪些选择？'][$('#angle').selectedIndex]
+ question.setAttribute('aria-busy',String(consultBusy()))
 }
 function startLatestTurn(){
  const start=$$('#messages .bubble').at(-1);
@@ -2932,13 +3102,13 @@ function renderConsult(){
  if(!has('talking'))return;
  const entries=currentDiscussion(),pending=N.active.get(N.thread);
  const messages=$('#messages'),busy=consultBusy();
- N.selected=busy?null:entries.at(-1)?.opinion_id;
+ N.selected=!busy&&entries.at(-1)?.role==='assistant'?entries.at(-1).opinion_id:null;
  updateComposer();
  if(pending?.stance==='diverge')N.divided=true;
  const tag=JSON.stringify([N.thread,entries,submittedQuestion,pending?.text,busy]);
  if(lastReadout===tag||selectingText())return;
  lastReadout=tag;
- $('#welcome').hidden=!!(entries.length||busy);
+ 
  // Retain the same nodes as the provisional question and streamed reply become history.
  let index=0;
  function row(kind,text,id=''){
@@ -2967,7 +3137,7 @@ function liveRender(){
  const focus=item?.archived?'回看 · '+item.historyLabel:tap?.ai?tap.focus:tap?.passing?tapLabels[tap.row.phase]:keepFocus?lastStatus:
   !item&&!N.thinking&&N.records.some(tapEntry)?'在你身边':
   N.thinking&&st.focus_label?st.focus_label:anchor?'核对「'+anchor+'」':st.focus_label||'在你身边';
- const label=!N.connected?'正在连接':paused?'已暂停':st.quiet?'已静默':!N.bound?'等待绑定会话':has('talking')?'独立讨论':s.folded?'已收起':focus;
+ const label=!N.connected?'正在连接':paused?'已暂停':st.quiet?'已静默':!N.bound?'等待绑定会话':has('talking')?conversation.focus:s.folded?'已收起':focus;
  if(!has('talking')&&tapLog.hidden){
   const key=JSON.stringify([N.key,item?versionKey(item):label]);
   if(key!==readingKey||hidden)setEvidence(false);
@@ -2999,8 +3169,8 @@ function liveState(msg){
  const changed=N.key!==key;
  N.restoring=changed;
  if(changed){
-  if(!asleep)rememberVisible();liveReset(!!msg.status?.ime_composing,key);N.key=key;bindTapBook(key);hostTone='';
-  const saved=hostDrafts.get(key);paintTone();question.value=s.q=saved?.text||'';$('#angle').selectedIndex=s.angle=saved?.angle||0;N.thread=saved?.thread||''
+  if(!asleep)rememberVisible();returnRoom();liveReset(!!msg.status?.ime_composing,key);N.key=key;bindTapBook(key);hostTone='';
+  const saved=hostDrafts.get(key);paintTone();question.value=s.q=saved?.text||'';N.thread=saved?.thread||''
  }
  N.bound=!!key;N.status=msg.status||{};readEnvironment(N.status);readEnvironment(msg);paused=!!N.status.paused;N.thinking=!!N.status.thinking;
  ime.snapshot=!!N.status.ime_composing;syncIme();
@@ -3089,35 +3259,48 @@ function changeView(talking){
   viewMotion.push(el.animate([{opacity:.08,transform:'translateY('+offset+'px)'},{opacity:1,transform:'none'}],
     {duration,delay,easing:ease,fill:'backwards'}))
  };
- enter(focusLine,3,210);
  enter(passage,talking?9:-7,300,36);
  if(talking)enter($('#askBox'),0,230);
  else enter($('#insight'),-5,255);
  wake(480)
 }
-function liveConsult(){
+function liveConsult(peek=false){
+ stopJoin();peek=peek===true;
  if(hostComposing()||ime.local)return;
  if(ime.away)resetIme();
  if(!N.bound||paused){notice(paused?'另想已暂停':'请先绑定会话');api?.focus(false);return}
  if(!tapLog.hidden)openTapLog(false);
  nextLight=null;
  if(tap){cancelTap();selectLiveItem()}
- if(has('talking')){question.focus({preventScroll:true});return}
+ if(has('talking')){if(!peek)engageConversation();return}
+ conversation.peek=peek;conversation.away=false;
+ conversation.focus=lastStatus||N.status.focus_label||'在你身边';
  // Both views use the same scroll surface. Remember the card before discussion clears it.
  cardPosition=reading.classList.contains('card')&&!isLight(N.item)&&N.item?.revision?readingPosition():null;
  setDetail(false);s.folded=false;stopReading();manualReading=false;
  N.thread=N.thread||N.discussions.at(-1)?.thread_id||crypto.randomUUID();
- changeView(true);api?.focus(true);passage.tabIndex=0;
+ const origin=$('#threadOrigin'),title=$('#threadTitle');
+ if(!peek&&cardPosition&&!N.item.archived&&headLine.textContent){
+  title.textContent=headLine.textContent;origin.textContent=lead.textContent;
+  origin.dataset.version=versionKey(N.item)
+ }else if(!peek&&(!N.item||origin.dataset.version!==versionKey(N.item))){origin.replaceChildren();title.replaceChildren()}
+ changeView(true);passage.tabIndex=0;
+ if(peek)$('#turnHome').setAttribute('aria-label','继续和另想讨论');
  grow(question);liveRender();
  if(consultPosition?.tag===lastReadout){
   passage.scrollTop=consultPosition.top;manualReading=consultPosition.manual
  }else startLatestTurn();
- layoutReading();reportBounds();question.focus({preventScroll:true})
+ layoutReading();reportBounds();if(!peek)engageConversation()
 }
-function liveClose(){
+function liveClose(passive=false){
+ stopLeave();stopJoin();
+ const release=!passive&&!conversation.peek&&!conversation.away;
+ conversation.peek=conversation.away=false;
+ if(document.activeElement===question)question.blur();
  if(has('talking'))consultPosition={top:passage.scrollTop,tag:lastReadout,manual:manualReading};
- stopReading();manualReading=false;latestReply.hidden=true;passage.removeAttribute('tabindex');
- if(has('talking'))changeView(false);N.selected=null;api?.focus(false);reading.scrollTop=passage.scrollTop=0;liveRender();
+ stopReading();manualReading=false;passage.removeAttribute('tabindex');
+ if(has('talking'))changeView(false);
+ N.selected=null;if(release)api?.focus(false);reading.scrollTop=passage.scrollTop=0;liveRender();
  // Only restore a surviving revision. Never override a newer decision or request a new highlight.
  if(cardPosition&&cardPosition.key===readingKey&&reading.classList.contains('card')&&!isLight(N.item)){
   if(cardPosition.expanded&&continuation){setEvidence(true,false);liveMeta();layoutReading()}
@@ -3129,7 +3312,7 @@ function liveAsk(){
  if(ime.local||hostComposing())return;
  const prompt=question.value.trim();
  if(!prompt||!N.bound||paused||!has('talking')||!N.thread||consultBusy())return;
- const angle=['free','oppose','reframe','drift','blindspot','tradeoff'][$('#angle').selectedIndex];
+ const angle='free';
  if(sendLive({type:'ask',prompt,angle,thread_id:N.thread})){
   submittedQuestion={text:prompt,after:currentDiscussion().length};question.value=s.q='';grow(question);question.focus({preventScroll:true});
   stopReading();manualReading=false;renderConsult();startLatestTurn()
@@ -3183,24 +3366,25 @@ function receiveWrite(packet){
 }
 function connectHost(){
  bindTools();bindIme();bindRecall();
- byline.append(latestReply,$('#exit'));
- $('#answerSend').setAttribute('aria-label','发送问题');
- $('#answerSend').title='发送（Enter），换行（Shift + Enter）';
- $('#answerSend').innerHTML='<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>';
- latestReply.onclick=()=>{
-  manualReading=false;passage.scrollTop=passage.scrollHeight;question.focus({preventScroll:true});layoutReading()
- };
+ // The offline replay retains its own controls. The overlay uses only the text surface.
+ $('#dialog .qhead').remove();$('#welcome').remove();$('#askBox .inline').remove();
+ overview.insertAdjacentHTML('beforeend','<div id="threadTitle" role="heading" aria-level="1"></div>');
+ passage.insertAdjacentHTML('afterbegin','<div id="focusRest" class="headerRest" aria-hidden="true"></div><div id="titleRest" class="headerRest" aria-hidden="true"></div>');
+ $('#titleRest').onclick=()=>{if(!has('talking')&&tap?.ai&&holdingTap())openTapLog(true,tap.row)};
+ $('#messages').insertAdjacentHTML('beforebegin','<div id="threadOrigin"></div>');
+ question.placeholder=' ';question.setAttribute('aria-description','回车发送，Shift 加回车换行');
+ bindConversation();
  document.addEventListener('selectionchange',()=>{
   if(has('talking')&&!selectingText())renderConsult()
  });
  s={step:0,folded:false,q:'',messages:[],undo:[],sent:[]};resetReading();
  const args=new URLSearchParams(location.search),port=Number(args.get('port')),token=args.get('token');
  // A delayed animation frame must not leave the native crop at the old composer position.
- const regions=new ResizeObserver(()=>has('talking')?reportBounds():report());
+ const regions=new ResizeObserver(()=>{fitRoom();has('talking')?reportBounds():report()});
  // Native cropping follows the outer edge of each visible surface.
  for(const node of [reading,draftResult,silkZone,$('#askBox'),$('#notice')])regions.observe(node,{box:'border-box'});
  const layout=new ResizeObserver(()=>{layoutReading();paintTap()});
- for(const node of [reading,overview,passage,focusLine,headLine,lead,tip,meta,other,$('#messages')])layout.observe(node);
+ for(const node of [reading,overview,passage,focusLine,headLine,lead,tip,meta,other,$('#threadTitle'),$('#messages')])layout.observe(node);
  new ResizeObserver(arrangeFocus).observe(byline);
  reading.addEventListener('scroll',softenEdges,{passive:true,capture:true});
  for(const event of ['wheel','touchstart','keydown'])reading.addEventListener(event,manualRead,{passive:true});
@@ -3297,7 +3481,8 @@ function tuneMist(){
  if(!live)return;
  const box=$('#side').style;
  box.setProperty('--reading-y',reading.offsetTop+'px');
- box.setProperty('--reading-h',reading.offsetHeight+'px')
+ const end=has('talking')?$('#askBox'):reading;
+ box.setProperty('--reading-h',Math.max(reading.offsetHeight,end.offsetTop+end.offsetHeight-reading.offsetTop)+'px')
 }
 function setPresence(p){
  if(typeof p?.ime_composing==='boolean'&&p.ime_composing!==ime.presence){
@@ -3317,7 +3502,7 @@ function setPresence(p){
  const wasFar=toolsFar;
  toolsFar=p.pointer_near===false;
  // Native hit testing may release the pointer before WebView sees pointerleave.
- if(toolsFar)cancelRecall();
+ if(toolsFar){cancelRecall();if(wasFar!==true)settleConversation()}
  if(wasFar!==toolsFar&&N.item&&(N.item.archived||sequence.done.has(versionKey(N.item))))paceJudgments();
  settleTools();
  motion.pxAim=nr(2*p?.pointer_x/Math.max(1,innerWidth)-1);
@@ -3657,7 +3842,7 @@ function feel(dt,now){
 let frameId=0,sleepId=0,hotUntil=0,frameDue=0,lastRatio=0;
 let hostVisible=true,pageVisible=true,asleep=document.hidden;
 function visibleNow(){return hostVisible&&pageVisible&&!document.hidden}
-// During composition keep the host bridge and editor layout alive, but park the invisible canvas.
+// Keep the host bridge and editor layout alive while the canvas is hidden.
 function stopMotionClock(){
  clearTimeout(sleepId);cancelAnimationFrame(frameId);
  sleepId=frameId=frameDue=prior=0
@@ -3676,11 +3861,12 @@ function syncVisible(){
  if(asleep===next)return;
  asleep=next;
  if(next){
-  stopInk();holdReviewNotice();cancelRecall();
+  returnRoom();stopInk();holdReviewNotice();cancelRecall();
   rememberVisible();
   stopMotionClock();cancelAnimationFrame(reportId);reportId=0;
   clearTimeout(idleTimer);cancelDwell();clearQuote();
   if(live){
+   stopJoin();if(has('talking')&&!ime.local)liveClose(true);
    if(!tapLog.hidden)openTapLog(false);
    readingPress=null;
    if(tap?.ai)pauseLight();
@@ -3748,9 +3934,9 @@ reduced.addEventListener('change',()=>{
 function start(){
  $('#turnHome').setAttribute('aria-label','和另想讨论');
  if(!live){draft.placeholder='继续对话…';}
- $('#turnHome').onclick=()=>{if(live&&ime.away)return;if(has('talking'))closeAsk();else ask()};
+ $('#turnHome').onclick=()=>{if(live&&ime.away)return;if(live&&conversation.peek)engageConversation();else if(has('talking'))closeAsk();else ask()};
 
- $('#exit').onclick=closeAsk;$('#answerSend').onclick=respond;
+ if(!live){$('#exit').onclick=closeAsk;$('#answerSend').onclick=respond}
  if(live){paintTone();connectHost()}else{
   hookEditor();loadScene(0);paintSky();new ResizeObserver(checkOrigin).observe($('#thread'))
  }

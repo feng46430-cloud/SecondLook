@@ -53,7 +53,7 @@ module.exports=async(page,packet)=>{
   assert.ok(Math.abs((await pos())-y)<2);
   if(part==='#historyMark')await el('#question').fill('先别发，我还没写完。');
   else assert.equal(await el('#question').inputValue(),'先别发，我还没写完。');
-  await el(part==='#turnHome b'?'#exit':part).click();
+  await el(part).click();
   assert.ok(await el('#question').isHidden());
   assert.equal(await el('#turnHome').getAttribute('aria-expanded'),'false');
   assert.ok(await el('#headline').isVisible());

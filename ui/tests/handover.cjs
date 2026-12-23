@@ -33,25 +33,29 @@ module.exports=async function handover(page,packet){
  await waitLine(b);await state([b,a]);await wait(5000);await line(b);
  await waitLine({summary:''},3500);await state([b,a]);await line({summary:''});await silent();
  console.log('PASS: distant tools release their hit regions, keyboard and proximity restore, one pass without looping, no blank focus');
- // Long AI titles must finish rolling, then get a full dwell. Interrupt the first mid-scroll.
+ // Long AI titles keep their first lines pinned and roll only excess text, then get a full dwell. Interrupt the first mid-scroll.
  await page.setViewportSize({width:320,height:340});
  const first={...a,audience:'ai',summary:'第一条，'+('核对出发码头和当天的检票时刻。').repeat(8)+'末行。'};
- const second={...first,opinion_id:'next',summary:'第二条，'+('确认接驳车和周末最后一班船。').repeat(8)+'末行。'};
+ const second={...first,opinion_id:'next',summary:'第二条，'+('确认接驳车和周末最后一班船。').repeat(11)+'末行。'};
  await state([first],'long');await state([first,second],'long');
- const scroll=()=>el('#overview').evaluate(e=>e.scrollTop);
+ const scroll=()=>el('#passage').evaluate(e=>e.scrollTop);
  const end=()=>page.waitForFunction(()=>{
-  const r=document.querySelector('#overview');return r.scrollTop>0&&r.scrollHeight-r.scrollTop-r.clientHeight<=1
+  const r=document.querySelector('#passage');return r.scrollTop>0&&r.scrollHeight-r.scrollTop-r.clientHeight<=1
  },null,{timeout:26000});
- await page.waitForFunction(()=>document.querySelector('#overview').scrollTop>6,null,{timeout:7600});
+ await page.waitForFunction(()=>document.querySelector('#artboard').getBoundingClientRect().height===80&&document.querySelector('#titleRest').textContent.endsWith('末行。'));
+ const pinned=await top();
+ await page.waitForFunction(()=>document.querySelector('#passage').scrollTop>6,null,{timeout:7600});
  await present({ime_composing:true});const freeze=await scroll();
  await wait(1150);await state([first,second],'long');assert.equal(await scroll(),freeze);
  assert.deepEqual(await page.evaluate(()=>window.hitBoxes),[]);
  await present({ime_composing:false});await wait(900);assert.equal(await scroll(),freeze);await line(first);
  const verifyTail=async item=>{
   await end();await line(item);
-  const clear=()=>el('#headline').evaluate(h=>{
+  assert.equal(await top(),pinned);
+  assert.equal(await el('#overview').evaluate(e=>e.scrollTop),0);
+  const clear=()=>el('#titleRest').evaluate(h=>{
    const range=document.createRange();range.selectNodeContents(h);
-   const row=Array.from(range.getClientRects()).at(-1),viewport=h.closest('#overview').getBoundingClientRect();
+   const row=Array.from(range.getClientRects()).at(-1),viewport=h.closest('#passage').getBoundingClientRect();
    return row.top>=viewport.top&&row.bottom<=viewport.bottom&&row.bottom<innerHeight
   });
   assert.ok(await clear());await wait(4250);await line(item);assert.ok(await clear())

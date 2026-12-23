@@ -102,8 +102,10 @@ internal sealed class OverlayWindow : Window
     private NativePoint _dragStartMouse;
     private NativeRect _dragStartWin;
     private (int X, int Y, int? Width, int? Height)? _pendingSavedBounds;
+    private int? _readingBaseHeightPx;
 
     internal IntPtr Handle => _hwnd;
+    internal int? ReadingBaseHeightPx => _readingBaseHeightPx;
     internal string CurrentPlacement => _currentPlacement;
     internal string? LastSentPlacement => _lastSentPlacement;
     internal bool HasPositioned => _hasPositioned;
@@ -193,6 +195,7 @@ internal sealed class OverlayWindow : Window
                 startDrag: () => send('start_drag', { trigger: 'host_api' }),
                 resetPosition: () => send('reset_position', {}),
                 setSize: (width, height) => send('set_size', { width: Number(width), height: Number(height) }),
+                requestReadingHeight: (heightCss) => send('request_reading_height', { height: heightCss == null ? 0 : Number(heightCss) }),
                 highlightQuote: (text) => send('highlight_quote', { text: String(text || '') }),
                 clearHighlight: () => send('clear_highlight', {}),
                 showGhost: (opinionId, text, expectedText, expectedRevision, reqSeq) => send('show_ghost', {
@@ -264,6 +267,11 @@ internal sealed class OverlayWindow : Window
                     double? reqW = root.TryGetProperty("width", out var wProp) && wProp.ValueKind == JsonValueKind.Number ? wProp.GetDouble() : null;
                     double? reqH = root.TryGetProperty("height", out var hProp) && hProp.ValueKind == JsonValueKind.Number ? hProp.GetDouble() : null;
                     Dispatcher.Invoke(() => ApplyRequestedSize(reqW, reqH));
+                }
+                else if (type == "request_reading_height")
+                {
+                    double? reqH = root.TryGetProperty("height", out var hProp) && hProp.ValueKind == JsonValueKind.Number ? hProp.GetDouble() : 0;
+                    Dispatcher.Invoke(() => ApplyReadingHeight(reqH));
                 }
                 else if (type == "highlight_quote")
                 {
@@ -641,6 +649,17 @@ internal sealed class OverlayWindow : Window
     internal void NavigateFresh()
     {
         if (!_webReady || _webView.CoreWebView2 == null) return;
+        if (_readingBaseHeightPx is { } baseH)
+        {
+            _readingBaseHeightPx = null;
+            if (_hwnd != IntPtr.Zero && GetWindowRect(_hwnd, out var rc))
+            {
+                int curW = rc.Right - rc.Left;
+                int curH = rc.Bottom - rc.Top;
+                if (curH != baseH)
+                    ApplyPlacement(new PlacementResult(_currentPlacement, rc.Left, rc.Top, curW, baseH));
+            }
+        }
         _navCompleted = false;
         _lastSentImeComposing = null;
         _lastSentPresenceKey = "";
@@ -657,6 +676,7 @@ internal sealed class OverlayWindow : Window
 
     internal void ApplySavedBounds(int x, int y, int? width, int? height)
     {
+        _readingBaseHeightPx = null;
         if (_hwnd == IntPtr.Zero)
         {
             _pendingSavedBounds = (x, y, width, height);
@@ -676,6 +696,7 @@ internal sealed class OverlayWindow : Window
     internal void ResetFreePosition()
     {
         StopNativeDrag(emitCancelled: true);
+        _readingBaseHeightPx = null;
         _pendingSavedBounds = null;
         _hasCustomPosition = false;
         _hasPositioned = false;
@@ -687,8 +708,54 @@ internal sealed class OverlayWindow : Window
             DockToWorkArea();
     }
 
+    internal static int ComputeReadingHeight(
+        int baseHeightPx,
+        int currentTopPx,
+        int workBottomPx,
+        double requestedHeightCss,
+        double dpiScaleY)
+    {
+        int safeBase = Math.Max(160, baseHeightPx);
+        if (!double.IsFinite(requestedHeightCss) || requestedHeightCss <= 0)
+            return safeBase;
+        double scale = dpiScaleY > 0 && double.IsFinite(dpiScaleY) ? dpiScaleY : 1.0;
+        int desiredPx = (int)Math.Round(requestedHeightCss * scale);
+        int maxBottomPx = Math.Max(safeBase, workBottomPx - currentTopPx);
+        return Math.Clamp(desiredPx, safeBase, maxBottomPx);
+    }
+
+    private void ApplyReadingHeight(double? reqHeightCss)
+    {
+        if (_hwnd == IntPtr.Zero || _isDragging) return;
+        if (!GetWindowRect(_hwnd, out var rc)) return;
+        int curW = rc.Right - rc.Left;
+        int curH = rc.Bottom - rc.Top;
+        if (!reqHeightCss.HasValue || !double.IsFinite(reqHeightCss.Value) || reqHeightCss.Value <= 0)
+        {
+            if (_readingBaseHeightPx is not { } restoreH) return;
+            _readingBaseHeightPx = null;
+            if (restoreH != curH)
+                ApplyPlacement(new PlacementResult(_currentPlacement, rc.Left, rc.Top, curW, restoreH));
+            return;
+        }
+        int baseH = _readingBaseHeightPx ?? curH;
+        var (work, _, sy) = GetMonitorMetrics(_hwnd);
+        int targetH = ComputeReadingHeight(baseH, rc.Top, work.Bottom, reqHeightCss.Value, sy);
+        if (targetH <= baseH)
+        {
+            _readingBaseHeightPx = null;
+            if (curH != baseH)
+                ApplyPlacement(new PlacementResult(_currentPlacement, rc.Left, rc.Top, curW, baseH));
+            return;
+        }
+        _readingBaseHeightPx = baseH;
+        if (targetH != curH)
+            ApplyPlacement(new PlacementResult(_currentPlacement, rc.Left, rc.Top, curW, targetH));
+    }
+
     private void ApplyRequestedSize(double? reqWidthCss, double? reqHeightCss)
     {
+        _readingBaseHeightPx = null;
         if (_hwnd == IntPtr.Zero) return;
         if (!GetWindowRect(_hwnd, out var rc)) return;
         var (_, sx, sy) = GetMonitorMetrics(_hwnd);
@@ -959,7 +1026,7 @@ internal sealed class OverlayWindow : Window
                     _hasPositioned = true;
                     if (_navCompleted && _webReady && _webView.CoreWebView2 != null)
                         _ = _webView.CoreWebView2.ExecuteScriptAsync("window.__slSuppressClickUntil = Date.now() + 250;");
-                    BoundsCommitted?.Invoke(endX, endY, endW, endH);
+                    BoundsCommitted?.Invoke(endX, endY, endW, _readingBaseHeightPx ?? endH);
                     BackdropRefreshRequested?.Invoke();
                 }
                 DragEventReported?.Invoke("drag_end", new { trigger, end_x = endX, end_y = endY, moved_px = movedPx });
@@ -985,6 +1052,7 @@ internal sealed class OverlayWindow : Window
         if (_hwnd == IntPtr.Zero) return;
         if (_hasCustomPosition || _isDragging) return;
         if (_hasPositioned && targetHwnd == _lastPositionedTargetHwnd) return;
+        _readingBaseHeightPx = null;
         if (targetHwnd == IntPtr.Zero || !GetWindowRect(targetHwnd, out var rc))
         {
             DockToWorkArea();
@@ -1000,6 +1068,7 @@ internal sealed class OverlayWindow : Window
     private void DockToWorkArea()
     {
         if (_hwnd == IntPtr.Zero) return;
+        _readingBaseHeightPx = null;
         var (work, sx, sy) = GetMonitorMetrics(_hwnd);
         int gapX = Math.Max(4, (int)Math.Round(GapCss * sx));
         int gapY = Math.Max(4, (int)Math.Round(GapCss * sy));

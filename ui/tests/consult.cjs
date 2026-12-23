@@ -7,15 +7,15 @@ module.exports=async function checkConsult(page,packet){
  const chunk=(delta,done=false)=>packet({type:'stream',track:'consult',thread_id:'demo',opinion_id:'reply',delta,done});
  const sent=()=>page.evaluate(()=>window.sent);
  const top=()=>el('#passage').evaluate(e=>e.scrollTop);
- const input=el('#question'), send=el('#answerSend');
+ const input=el('#question');
  async function fit(){
   // Wait for layout and its ResizeObserver, even on a cold graphics startup.
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const result=await page.evaluate(()=>{
    const get=q=>document.querySelector(q),rect=q=>get(q).getBoundingClientRect();
    const p=rect('#passage'),r=rect('#reading'),a=rect('#askBox'),u=rect('#draftResult');
-   const visible=['#exit','#answerSend','#angle','#question','#draftResult button'].filter(get);
-   return {layout:r.bottom<=a.top+1&&a.bottom<=innerHeight+1&&p.height>30&&rect('#exit').bottom<=p.top+1&&
+   const visible=['#turnHome','#question','#draftResult button'].filter(get);
+   return {layout:r.bottom<=a.top+1&&a.bottom<=innerHeight+1&&p.height>30&&rect('#turnHome').bottom<=p.top+1&&
      p.bottom<=r.bottom+1&&(!u.height||u.top>=r.bottom-1&&u.bottom<=a.top+1)&&get('#passage').scrollWidth<=p.width+1,
     misses:visible.filter(q=>{
      const {x,y,width:w,height:h}=rect(q),cx=x+w/2,cy=y+h/2;
@@ -30,16 +30,15 @@ module.exports=async function checkConsult(page,packet){
   const box=document.querySelector('#askBox').getBoundingClientRect();
   return window.hitBoxes.some(r=>r.y===Math.floor(box.top)&&r.y+r.h>=box.bottom)
  }));
- assert.ok(await el('#welcome').isVisible()&&await send.isDisabled());
- await el('#angle').selectOption({index:5});
- assert.match(await input.getAttribute('placeholder'),/权衡/);
+ assert.equal(await el('#welcome,#angle,#answerSend,#exit,#latestReply').count(),0);
+ assert.equal(await input.getAttribute('placeholder'),' ');
  await input.fill('换车还是直达？');await input.press('Shift+Enter');
  await input.press('End');await input.press('a');
  await input.evaluate(e=>e.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true})));
  assert.equal((await sent()).length,0);
  const prompt=await input.inputValue();assert.ok(prompt.includes('\n'));
  await input.press('Enter');
- assert.deepEqual(await sent(),[{type:'ask',prompt,angle:'tradeoff',thread_id:'demo'}]);
+ assert.deepEqual(await sent(),[{type:'ask',prompt,angle:'free',thread_id:'demo'}]);
  assert.ok(await el('#waitingReply').isVisible());
  const user={role:'user',content:prompt};
  await state([user],true);await input.fill('下一问');await input.press('Enter');
@@ -70,10 +69,10 @@ module.exports=async function checkConsult(page,packet){
  await page.setViewportSize({width:320,height:334});
  await input.fill('自己的草稿\n仍然保留\n还有一行');await fit();
  await page.evaluate(()=>window.SecondLook.setBackdrop({bg_luma:.06}));await fit();
- await el('#latestReply').click();
+ await el('#passage').press('End');await page.waitForTimeout(320);
  assert.ok(await el('#tip [data-append]').evaluate(el=>{const r=el.getBoundingClientRect();return document.elementFromPoint(r.x+30,r.y+r.height/2)===el}));
  assert.ok(await el('#passage').evaluate(e=>e.scrollHeight-e.clientHeight-e.scrollTop<2));
- await el('#exit').click();await open();
+ await el('#turnHome').click();await open();
  assert.equal(await input.inputValue(),'自己的草稿\n仍然保留\n还有一行');
  await state([],false,'B');await open();
  assert.equal(await el('#messages').textContent(),'');assert.equal(await input.inputValue(),'');
@@ -110,7 +109,7 @@ module.exports=async function checkConsult(page,packet){
  assert.deepEqual(await el('#messages pre').allTextContents(),['printf "ok"',command]);
  assert.equal(await el('#messages h3').textContent(),'后续正文');
  assert.equal((await sent()).length,1);
- await el('#exit').click();
+ await el('#turnHome').click();
  console.log('PASS: split fences, standalone and inline commands, multiline code, following prose');
  // The same scroll container alternates between card evidence and discussion history.
  const card={opinion_id:'main',revision:'1',turn_id:'t',origin:'main',summary:'核对末班车。',
@@ -123,7 +122,7 @@ module.exports=async function checkConsult(page,packet){
  await withCard(card);await el('[aria-controls=reason]').click();
  assert.equal(await seek(187),187);
  await el('#turnHome').click();await withCard(card);
- await input.fill('我还要核对返程。');await el('#exit').click();
+ await input.fill('我还要核对返程。');await el('#turnHome').click();
  assert.ok(await el('#reason').isVisible());assert.equal(await top(),187);
  await page.waitForTimeout(3400);
  assert.equal(await top(),187,'manual reading must remain paused after returning');

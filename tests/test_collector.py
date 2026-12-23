@@ -1,10 +1,12 @@
 """Offline tests for core/collector.py."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'core'))
 import collector
@@ -954,6 +956,577 @@ class CollectorTests(unittest.TestCase):
             collector.tail_session('Codex', cdx_log, st_c)
             self.assertEqual(st_c.tool_events[-1]['exit'], 1)
             self.assertTrue(any('real shell fail' in ln for ln in st_c.error_lines))
+
+    def test_claim_checks_subdirs_markdown_links_dotted_names_and_sensitive_guard(self):
+        with tempfile.TemporaryDirectory() as outer:
+            parent = Path(outer)
+            # Parent workspace containing a subproject SecondLook-v2/
+            proj = parent / 'SecondLook-v2'
+            (proj / 'core').mkdir(parents=True)
+            (proj / 'ui').mkdir(parents=True)
+            (proj / 'secrets').mkdir(parents=True)
+            (proj / 'CONTRACT.md').write_text('# Contract\nline2\n', encoding='utf-8')
+            (proj / 'core' / 'companion.py').write_text('a = 1\nb = 2\nc = 3\nd = 4\n', encoding='utf-8')
+            (proj / 'ui' / 'index.html').write_text('<html></html>\n', encoding='utf-8')
+            (proj / 'ui' / 'ime.cjs').write_text('console.log(1)\n', encoding='utf-8')
+            (proj / 'HANDOFF.md').write_text('# Handoff\n', encoding='utf-8')
+            (proj / 'secrets' / 'config.py').write_text('SECRET_ONLY = 1\n', encoding='utf-8')
+
+            # 1. Bare names & subproject-relative paths under parent workspace -> zero false positives;
+            #    consecutive Markdown file:/// links do not merge across parens; options.v2.json does not yield v2.json
+            st_ok = collector.TailState()
+            st_ok.assistant_finals.append(
+                f'已核对 CONTRACT.md、companion.py、index.html 与 core/companion.py:2，'
+                f'见 [ime.cjs](file:///{(proj / "ui" / "ime.cjs").as_posix()}) · '
+                f'[HANDOFF.md](file:///{(proj / "HANDOFF.md").as_posix()})，'
+                f'配置 options.v2.json 待确认。'
+            )
+            cc_ok = collector.collect_facts(parent, st_ok)['claim_checks']
+            self.assertNotIn('CONTRACT.md', cc_ok)
+            self.assertNotIn('companion.py', cc_ok)
+            self.assertNotIn('index.html', cc_ok)
+            self.assertNotIn('ime.cjs', cc_ok)
+            self.assertNotIn('HANDOFF.md', cc_ok)
+            self.assertNotIn('：v2.json', cc_ok)
+            # options.v2.json truly does not exist -> full name reported cleanly (not fragment v2.json)
+            self.assertIn('：options.v2.json', cc_ok)
+            # And when options.v2.json exists inside subproject, zero false positives at all
+            (proj / 'options.v2.json').write_text('{}\n', encoding='utf-8')
+            self.assertEqual(collector.collect_facts(parent, st_ok)['claim_checks'], '')
+
+            # 2. Unique subproject file with out-of-range line still gets line-checked accurately
+            st_line = collector.TailState()
+            st_line.assistant_finals.append('见 core/companion.py:99')
+            cc_line = collector.collect_facts(parent, st_line)['claim_checks']
+            self.assertIn('点名行号越界：core/companion.py:99（实际共 4 行）', cc_line)
+
+            # 3. Genuinely missing files (bare, relative, line-numbered) still reported
+            st_miss = collector.TailState()
+            st_miss.assistant_finals.append('参见 ghost_mod.py、sub/missing_file.py 和 nope_file.py:12')
+            cc_miss = collector.collect_facts(parent, st_miss)['claim_checks']
+            self.assertIn('点名文件不存在：ghost_mod.py', cc_miss)
+            self.assertIn('点名文件不存在：sub/missing_file.py', cc_miss)
+            self.assertIn('点名文件不存在：nope_file.py（引用行号 12）', cc_miss)
+
+            # 4. Sensitive subdirectory file must NOT be indexed or leaked
+            st_sens = collector.TailState()
+            st_sens.assistant_finals.append('不要引用 secrets/config.py:99 或 config.py')
+            cc_sens = collector.collect_facts(parent, st_sens)['claim_checks']
+            self.assertNotIn('SECRET_ONLY', cc_sens)
+            self.assertNotIn('secrets/config.py', cc_sens)
+            # Bare config.py must NOT resolve to secrets/config.py (so still treated as not found, not line-checked)
+            self.assertNotIn('实际共', cc_sens)
+            self.assertIn('点名文件不存在：config.py', cc_sens)
+
+    def test_claim_checks_windows_short_tilde_path_not_truncated(self):
+        with tempfile.TemporaryDirectory() as outer:
+            short_dir = Path(outer) / 'SHORT~1' / 'AppData' / 'Local' / 'Temp' / 'SecondLook-v2'
+            short_dir.mkdir(parents=True)
+            handoff = short_dir / 'HANDOFF.md'
+            handoff.write_text('# Handoff\nline2\n', encoding='utf-8')
+            py_file = short_dir / 'app.py'
+            py_file.write_text('x = 1\ny = 2\n', encoding='utf-8')
+
+            st = collector.TailState()
+            st.assistant_finals.append(
+                f'见 [HANDOFF.md](file:///{handoff.as_posix()})、'
+                f'{handoff.as_posix()}:2 与 {py_file.as_posix()}:2'
+            )
+            cc = collector.collect_facts(Path(outer), st)['claim_checks']
+            self.assertNotIn('1/AppData', cc)
+            self.assertNotIn('HANDOFF.md', cc)
+            self.assertNotIn('app.py', cc)
+
+            st_abs_miss = collector.TailState()
+            st_abs_miss.assistant_finals.append(
+                '见 file:///C:/Users/user/AppData/Local/Temp/missing_case/NOPE_DOC.md 与 '
+                'C:/Users/user/AppData/Local/Temp/missing_case/nope_mod.py:12'
+            )
+            cc_miss = collector.collect_facts(Path(outer), st_abs_miss)['claim_checks']
+            self.assertNotIn('1/AppData', cc_miss)
+            self.assertIn('点名文件不存在：NOPE_DOC.md', cc_miss)
+            self.assertIn('点名文件不存在：nope_mod.py（引用行号 12）', cc_miss)
+
+    def test_load_context_slot_and_initial_packet_injection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing = root / 'does_not_exist'
+            empty = root / 'empty_ctx'
+            empty.mkdir()
+            ctx = root / 'ctx'
+            ctx.mkdir()
+
+            # 1. Missing, empty, explicit disabled, env disabled, and max_chars<=0 return '' without touching cwd
+            cwd_md = root / 'cwd_trap'
+            cwd_md.mkdir()
+            (cwd_md / 'trap.md').write_text('SHOULD_NOT_READ_CWD', encoding='utf-8')
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_md)
+                self.assertEqual(collector.load_context_slot(missing), '')
+                self.assertEqual(collector.load_context_slot(empty), '')
+                for val in ('', '   ', '0', 'off', 'OFF', 'none', 'None'):
+                    self.assertEqual(collector.load_context_slot(val), '', f'explicit={val!r}')
+                    with mock.patch.dict(os.environ, {'SECONDLOOK_CONTEXT_DIR': val}, clear=False):
+                        self.assertEqual(collector.load_context_slot(), '', f'env={val!r}')
+                self.assertEqual(collector.load_context_slot(ctx, max_chars=0), '')
+            finally:
+                os.chdir(old_cwd)
+
+            # 2. Default env path resolution when SECONDLOOK_CONTEXT_DIR absent -> %LOCALAPPDATA%\SecondLook\context.d
+            fake_local = root / 'localappdata'
+            fake_ctx = fake_local / 'SecondLook' / 'context.d'
+            fake_ctx.mkdir(parents=True)
+            (fake_ctx / '01_default.md').write_text('DEFAULT_SLOT_OK', encoding='utf-8')
+            env_without_ctx = {k: v for k, v in os.environ.items() if k != 'SECONDLOOK_CONTEXT_DIR'}
+            env_without_ctx['LOCALAPPDATA'] = str(fake_local)
+            with mock.patch.dict(os.environ, env_without_ctx, clear=True):
+                self.assertEqual(collector.load_context_slot(), 'DEFAULT_SLOT_OK')
+
+            # 3. Missing LOCALAPPDATA and absent SECONDLOOK_CONTEXT_DIR safely returns ''
+            env_empty = {k: v for k, v in os.environ.items() if k not in ('SECONDLOOK_CONTEXT_DIR', 'LOCALAPPDATA')}
+            with mock.patch.dict(os.environ, env_empty, clear=True):
+                self.assertEqual(collector.load_context_slot(), '')
+
+            # 4. Sorting, filtering (subdir, non-md, >64KB, empty, sensitive .env.md, symlink), UTF-8 BOM, and max_chars cap
+            (ctx / 'B_second.md').write_text('SECOND_BODY', encoding='utf-8')
+            (ctx / 'a_first.md').write_text('\ufeffFIRST_BODY\n', encoding='utf-8')
+            (ctx / 'c_empty.md').write_text('   \n\t  ', encoding='utf-8')
+            (ctx / 'ignore.txt').write_text('IGNORED_TXT', encoding='utf-8')
+            (ctx / '.env.md').write_text('SENSITIVE_ENV_MD', encoding='utf-8')
+            (ctx / 'big.md').write_text('X' * (64 * 1024 + 1), encoding='utf-8')
+            sub = ctx / 'sub'
+            sub.mkdir()
+            (sub / 'nested.md').write_text('IGNORED_NESTED', encoding='utf-8')
+            real_outside = root / 'outside.md'
+            real_outside.write_text('IGNORED_SYMLINK', encoding='utf-8')
+            sym_path = ctx / 'd_link.md'
+            symlink_created = False
+            try:
+                sym_path.symlink_to(real_outside)
+                symlink_created = True
+            except OSError:
+                pass
+
+            loaded = collector.load_context_slot(ctx)
+            self.assertEqual(loaded, 'FIRST_BODY\n\nSECOND_BODY')
+            for bad in ('IGNORED_TXT', 'SENSITIVE_ENV_MD', 'IGNORED_NESTED', 'XXXX'):
+                self.assertNotIn(bad, loaded)
+            if symlink_created:
+                self.assertNotIn('IGNORED_SYMLINK', loaded)
+            else:
+                with mock.patch.object(Path, 'is_symlink', autospec=True, side_effect=lambda p: p.name == 'B_second.md'):
+                    self.assertEqual(collector.load_context_slot(ctx), 'FIRST_BODY')
+
+            # Sensitive parent directory name also skipped
+            sens_dir = root / 'secrets'
+            sens_dir.mkdir()
+            (sens_dir / 'note.md').write_text('SENSITIVE_DIR_MD', encoding='utf-8')
+            self.assertEqual(collector.load_context_slot(sens_dir), '')
+
+            # Strict max_chars truncation
+            capped = collector.load_context_slot(ctx, max_chars=14)
+            self.assertEqual(len(capped), 14)
+            self.assertEqual(capped, 'FIRST_BODY\n\nSE')
+
+            # 5. build_initial_packet injects right after 【NORTH_STAR】; include_context_slot=False / disabled omits it;
+            #    build_delta_packet never includes 【本地扩展上下文】.
+            st = collector.TailState()
+            st.user_messages.append('你好')
+            facts = {
+                'north_star': '保持主目标稳定',
+                'exec_trace': '无',
+                'claim_checks': '',
+                'diff': '',
+                'context_refs': '',
+            }
+            pkt_on = collector.build_initial_packet(st, facts, context_dir=ctx)
+            ns_idx = pkt_on.index('【NORTH_STAR】')
+            slot_idx = pkt_on.index('【本地扩展上下文】')
+            hist_idx = pkt_on.index('【会话历史】')
+            self.assertLess(ns_idx, slot_idx)
+            self.assertLess(slot_idx, hist_idx)
+            self.assertIn('FIRST_BODY\n\nSECOND_BODY', pkt_on)
+
+            # Default env injection works when context_dir is omitted
+            with mock.patch.dict(os.environ, {'SECONDLOOK_CONTEXT_DIR': str(ctx)}, clear=False):
+                pkt_env = collector.build_initial_packet(st, facts)
+                self.assertIn('【本地扩展上下文】\nFIRST_BODY\n\nSECOND_BODY', pkt_env)
+
+            pkt_flag_off = collector.build_initial_packet(st, facts, include_context_slot=False, context_dir=ctx)
+            self.assertNotIn('【本地扩展上下文】', pkt_flag_off)
+
+            pkt_dir_off = collector.build_initial_packet(st, facts, context_dir='off')
+            self.assertNotIn('【本地扩展上下文】', pkt_dir_off)
+
+            st.user_messages.append('继续第二步')
+            with mock.patch.dict(os.environ, {'SECONDLOOK_CONTEXT_DIR': str(ctx)}, clear=False):
+                delta = collector.build_delta_packet(st, facts)
+            self.assertIn('继续第二步', delta)
+            self.assertNotIn('【本地扩展上下文】', delta)
+            self.assertNotIn('FIRST_BODY', delta)
+
+    def test_lossless_delta_dedup_exec_diff_ctx_probes_and_multitrack(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(['git', 'init'], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(['git', 'config', 'user.email', 't@t.local'], cwd=str(repo), check=True)
+            subprocess.run(['git', 'config', 'user.name', 't'], cwd=str(repo), check=True)
+            (repo / 'a.py').write_text('alpha_v1 = 1\nalpha_tail = 2\n', encoding='utf-8')
+            (repo / 'b.py').write_text('beta_v1 = 10\nbeta_tail = 20\n', encoding='utf-8')
+            (repo / 'c.py').write_text('gamma_v1 = 100\ngamma_tail = 200\n', encoding='utf-8')
+            subprocess.run(['git', 'add', '.'], cwd=str(repo), check=True)
+            subprocess.run(['git', 'commit', '-m', 'init'], cwd=str(repo), check=True, capture_output=True)
+
+            # 1. Execution facts dedup + in-place status backfill must re-emit
+            st = collector.TailState()
+            st.user_messages.append('检查 a.py')
+            st.tool_events.append({'name': 'run_command', 'summary': 'echo step_one_keep', 'exit': 0, 'result': ''})
+            st.tool_events.append({'name': 'run_command', 'summary': 'pytest unit_pending', 'exit': None, 'result': ''})
+            (repo / 'a.py').write_text('alpha_v2 = 1\nalpha_tail = 2\n', encoding='utf-8')
+            (repo / 'b.py').write_text('beta_v2 = 10\nbeta_tail = 20\n', encoding='utf-8')
+            st.tool_edit_diffs.append('edit a,b')
+            st.last_edit_idx = 0
+            st.assistant_finals.append('已修改 a.py，全部通过。')
+            facts0 = collector.collect_facts(repo, st)
+            probes0 = '- 同区反复改写：a.py 本轮已修改 3 次'
+            p0 = collector.build_initial_packet(st, facts0, global_probes=probes0)
+            self.assertIn('step_one_keep', p0)
+            self.assertIn('unit_pending', p0)
+            self.assertIn('alpha_v2', p0)
+            self.assertIn('beta_v2', p0)
+            self.assertIn('alpha_v2 = 1', p0)
+            self.assertIn(probes0, p0)
+            self.assertIn('【只读事实核查提示】', p0)
+
+            # Unchanged state yields empty delta
+            self.assertEqual(collector.build_delta_packet(st, facts0, global_probes=probes0), '')
+
+            # Backfill second tool + add third tool + unchanged probes -> only updated/new tool emitted, no old tool, no unchanged probes
+            st.tool_events[1]['exit'] = 0
+            st.tool_events[1]['result'] = '5 passed'
+            st._tool_update_seq += 1
+            st.tool_events.append({'name': 'run_command', 'summary': 'echo step_three_new', 'exit': 0, 'result': ''})
+            facts1 = collector.collect_facts(repo, st)
+            d1 = collector.build_delta_packet(st, facts1, global_probes=probes0)
+            self.assertIn('unit_pending', d1)
+            self.assertIn('5 passed', d1)
+            self.assertIn('step_three_new', d1)
+            self.assertNotIn('step_one_keep', d1)
+            self.assertNotIn('【全局只读轻探针】', d1)
+            self.assertNotIn('【只读事实核查提示】', d1)
+            # Same state again yields empty delta
+            self.assertEqual(collector.build_delta_packet(st, facts1, global_probes=probes0), '')
+
+            # Changed probes emitted immediately; force_emit re-emits unchanged probes
+            probes1 = '- 同区反复改写：a.py 本轮已修改 4 次'
+            d_probe = collector.build_delta_packet(st, facts1, global_probes=probes1, runtime_tail='tail', force_emit=True)
+            self.assertIn(probes1, d_probe)
+            d_probe_force = collector.build_delta_packet(st, facts1, global_probes=probes1, runtime_tail='tail', force_emit=True)
+            self.assertIn(probes1, d_probe_force)
+
+            # 2. Git diff per-file dedup: edit only c.py -> only c.py diff sent; then edit a.py -> only a.py diff sent
+            (repo / 'c.py').write_text('gamma_v2 = 100\ngamma_tail = 200\n', encoding='utf-8')
+            st.tool_edit_diffs.append('edit c')
+            d_diff_c = collector.build_delta_packet(st, collector.collect_facts(repo, st))
+            self.assertIn('gamma_v2', d_diff_c)
+            self.assertNotIn('diff --git a/a.py', d_diff_c)
+            self.assertNotIn('diff --git a/b.py', d_diff_c)
+
+            (repo / 'a.py').write_text('alpha_v3 = 1\nalpha_tail = 2\n', encoding='utf-8')
+            st.tool_edit_diffs.append('edit a again')
+            d_diff_a = collector.build_delta_packet(st, collector.collect_facts(repo, st))
+            self.assertIn('alpha_v3', d_diff_a)
+            self.assertNotIn('diff --git a/b.py', d_diff_a)
+            self.assertNotIn('diff --git a/c.py', d_diff_a)
+            # Context block for a.py changed on disk -> re-emitted
+            self.assertIn('[点名原件 a.py:1-2]', d_diff_a)
+            self.assertIn('alpha_v3 = 1', d_diff_a)
+
+            # 3. Context ref per-block dedup: mention b.py while still mentioning a.py -> only b.py ref emitted
+            st.assistant_finals.append('继续核对 a.py 和 b.py，全部通过。')
+            d_ctx = collector.build_delta_packet(st, collector.collect_facts(repo, st))
+            self.assertIn('[点名原件 b.py:1-2]', d_ctx)
+            self.assertNotIn('[点名原件 a.py:1-2]', d_ctx)
+            # New reply re-claiming pass still emits claim_checks
+            self.assertIn('【只读事实核查提示】', d_ctx)
+
+            # 4. Multi-block context refs exceeding 6144 bytes pack whole blocks without clip-loop resend
+            big_a = '[点名原件 big_a.py:1-80]\n' + ('a' * 3800)
+            big_b = '[点名原件 big_b.py:1-80]\n' + ('b' * 3800)
+            big_st = collector.TailState()
+            big_st.user_messages.append('start')
+            collector.build_initial_packet(big_st, {'north_star': '', 'exec_trace': '', 'diff': '', 'context_refs': ''})
+            big_facts = {
+                'north_star': '', 'exec_trace': '', 'diff': '',
+                'context_refs': f'{big_a}\n\n{big_b}',
+                '_context_ref_parts': [big_a, big_b],
+            }
+            big_st.user_messages.append('step1')
+            bd1 = collector.build_delta_packet(big_st, big_facts)
+            self.assertIn('[点名原件 big_a.py:1-80]', bd1)
+            self.assertNotIn('[点名原件 big_b.py:1-80]', bd1)
+            self.assertNotIn('[省略 ', bd1)
+            big_st.user_messages.append('step2')
+            bd2 = collector.build_delta_packet(big_st, big_facts)
+            self.assertNotIn('[点名原件 big_a.py:1-80]', bd2)
+            self.assertIn('[点名原件 big_b.py:1-80]', bd2)
+            self.assertNotIn('[省略 ', bd2)
+            big_st.user_messages.append('step3')
+            bd3 = collector.build_delta_packet(big_st, big_facts)
+            self.assertNotIn('【关联原件与符号引用】', bd3)
+
+            # 5. sync_cursor_from_tail copies dicts independently without shared mutation
+            cur_copy = collector.PacketCursor()
+            collector.sync_cursor_from_tail(cur_copy, st)
+            cur_copy.sent_tool_sigs[999] = 'mutated'
+            cur_copy.sent_diff_blocks['fake'] = 'mutated'
+            cur_copy.sent_ctx_blocks['fake'] = 'mutated'
+            self.assertNotIn(999, st._sent_tool_sigs)
+            self.assertNotIn('fake', st._sent_diff_blocks)
+            self.assertNotIn('fake', st._sent_ctx_blocks)
+
+            # 5. Multi-track error_epoch isolation: Turn 1 has 3 errors, Turn 2 clears and adds 1 error -> BOTH tracks see new error
+            mt = collector.TailState()
+            c1 = collector.PacketCursor()
+            c2 = collector.PacketCursor()
+            mt.user_messages.append('turn1')
+            mt.error_lines.extend(['e1', 'e2', 'e3'])
+            collector.build_initial_packet(mt, collector.collect_facts(None, mt), cursor=c1)
+            collector.build_initial_packet(mt, collector.collect_facts(None, mt), cursor=c2)
+            # Turn 2 clears errors and appends fewer errors (1 < 3)
+            collector._clear_turn_errors(mt)
+            mt.user_messages.append('turn2')
+            mt.error_lines.append('turn2_only_err')
+            mt_facts = collector.collect_facts(None, mt)
+            dt1 = collector.build_delta_packet(mt, mt_facts, cursor=c1)
+            dt2 = collector.build_delta_packet(mt, mt_facts, cursor=c2)
+            self.assertIn('turn2_only_err', dt1)
+            self.assertIn('turn2_only_err', dt2)
+            self.assertNotIn('e1', dt1)
+            self.assertNotIn('e1', dt2)
+
+    def test_non_exec_output_with_timestamp_header_not_treated_as_error(self):
+        self.assertTrue(collector._is_non_exec_output(
+            'custom_view',
+            'Created At: 2026-12-23T12:00:00Z\nCompleted At: 2026-12-23T12:00:01Z\nShowing lines 350-520 of 983\nTraceback (most recent call last):\nValueError: fake',
+        ))
+        self.assertFalse(collector._is_non_exec_output(
+            'run_command',
+            '\n'.join(f'line {i}' for i in range(1, 10)) + '\nShowing lines 1-5 of 10',
+        ))
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'agy_hdr.jsonl'
+            rows = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>读文件</USER_REQUEST>'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'custom_view', 'args': {'Path': 'channels.py'}}]},
+                {
+                    'source': 'MODEL',
+                    'type': 'GENERIC',
+                    'content': (
+                        'Created At: 2026-12-23T12:00:00Z\n'
+                        'Completed At: 2026-12-23T12:00:01Z\n'
+                        'Showing lines 350-520 of 983\n'
+                        'Traceback (most recent call last):\n'
+                        'ValueError: fake inside source code\n'
+                    ),
+                },
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '已核对完毕，全绿。'},
+            ]
+            log.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+            st = collector.TailState()
+            collector.tail_session('AGY', log, st)
+            self.assertEqual(st.error_lines, [])
+            self.assertIsNone(st.tool_events[0]['exit'])
+            self.assertEqual(st.tool_events[0].get('result'), 'lines 350-520/983')
+            self.assertEqual(collector.collect_facts(None, st)['claim_checks'], '')
+
+    def test_modified_after_last_test_recognizes_local_tests_and_ignores_docs_scratch_meta(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'agy_mod.jsonl'
+            rows = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>改代码跑回归</USER_REQUEST>'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'D:\\repo\\core\\app.py'}}]},
+            ]
+            log.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+            st = collector.TailState()
+            collector.tail_session('AGY', log, st)
+            self.assertTrue(collector.collect_facts(None, st)['modified_after_last_test'])
+
+            # Recognized local test commands clear modified_after_last_test
+            for cmd, expect_real in (
+                ('ai-node ui/tests/panel.cjs --flow', True),
+                ('powershell -File scripts/run_regression.ps1 -Scope Host', True),
+                ('SecondLook.v2.exe --self-test', True),
+                ('ai-witness check', False),
+            ):
+                st_t = collector.TailState()
+                t_rows = [
+                    {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>测</USER_REQUEST>'},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'D:\\repo\\core\\app.py'}}]},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': cmd}}]},
+                ]
+                tp = Path(td) / f't_{abs(hash(cmd))}.jsonl'
+                tp.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in t_rows) + '\n', encoding='utf-8')
+                collector.tail_session('AGY', tp, st_t)
+                facts_t = collector.collect_facts(None, st_t)
+                self.assertFalse(facts_t['modified_after_last_test'], cmd)
+                if expect_real:
+                    self.assertTrue(st_t.seen_real_entry, cmd)
+
+            # Report/handoff doc, scratch script, and exit_plan_mode mentioning edit_file must NOT flip modified_after_last_test
+            with log.open('a', encoding='utf-8') as f:
+                for r in (
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'powershell -File scripts/run_regression.ps1 -Scope Core'}}]},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'D:\\repo\\HANDOFF.md'}}]},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'write_file', 'args': {'Path': r'C:\Users\user\.gemini\antigravity\brain\abc\scratch\tmp.py'}}]},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'exit_plan_mode', 'args': {'plan': '使用 edit_file 修改 core/app.py 并运行 pytest'}}]},
+                ):
+                    f.write(json.dumps(r, ensure_ascii=False) + '\n')
+            prev_diffs = len(st.tool_edit_diffs)
+            collector.tail_session('AGY', log, st)
+            self.assertFalse(collector.collect_facts(None, st)['modified_after_last_test'])
+            # exit_plan_mode must not append into tool_edit_diffs (only HANDOFF.md + tmp.py did)
+            self.assertEqual(len(st.tool_edit_diffs), prev_diffs + 2)
+
+            # Editing SKILL.md (active behavior rule) MUST still flip modified_after_last_test=True
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': r'D:\demo\proj\.agents\skills\demo-skill\SKILL.md'}}]}, ensure_ascii=False) + '\n')
+            collector.tail_session('AGY', log, st)
+            self.assertTrue(collector.collect_facts(None, st)['modified_after_last_test'])
+
+    def test_exit_plan_mode_full_plan_and_planner_text_with_tool_calls_captured(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'agy_plan.jsonl'
+            tail_marker = 'END_OF_PLAN_TARGET_FILE_VERIFICATION_9876'
+            long_plan = '步骤一：先核查穿透层与 HitTest 区域。\n' + ('补充说明细节内容。' * 130) + '\n' + tail_marker
+            self.assertGreater(len(long_plan), 1100)
+            self.assertLess(len(long_plan), 1550)
+            intent_text = '准备先核查窗口穿透层再决定是否改点击区域，避免叠全局监听。'
+            rows = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>修一下按钮点不动</USER_REQUEST>'},
+            ]
+            log.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+            st = collector.TailState()
+            collector.tail_session('AGY', log, st)
+            collector.build_initial_packet(st, collector.collect_facts(None, st))
+
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({
+                    'source': 'MODEL',
+                    'type': 'PLANNER_RESPONSE',
+                    'content': intent_text,
+                    'tool_calls': [{'name': 'exit_plan_mode', 'args': {'plan': long_plan}}],
+                }, ensure_ascii=False) + '\n')
+            collector.tail_session('AGY', log, st)
+            self.assertIn(intent_text, st.assistant_stream_paras)
+            self.assertIn(tail_marker, st.tool_events[-1]['summary'])
+            delta = collector.build_delta_packet(st, collector.collect_facts(None, st))
+            self.assertIn('【主AI输出中途完整论点】', delta)
+            self.assertIn(intent_text, delta)
+            self.assertIn(tail_marker, delta)
+
+    def test_fifo_alignment_bg_handoff_batch_reset_type_match_and_codex_orphan_call_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. AGY background handoff RUNNING pops pending slot without polluting error_lines
+            log_bg = td_p / 'agy_bg_handoff.jsonl'
+            rows_bg = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>跑任务</USER_REQUEST>'},
+                {
+                    'source': 'MODEL',
+                    'type': 'PLANNER_RESPONSE',
+                    'tool_calls': [
+                        {'name': 'update_focus', 'args': {'focus': 'running'}},
+                        {'name': 'run_command', 'args': {'CommandLine': 'python long_job.py'}},
+                        {'name': 'run_command', 'args': {'CommandLine': 'python fast_job.py'}},
+                    ],
+                },
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'content': 'OK'},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'content': 'Tool is running as a background task with task id: abc/task-1\nexit 1 hint'},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 0, 'content': 'Command exited with code 0\nall done'},
+            ]
+            log_bg.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows_bg) + '\n', encoding='utf-8')
+            st_bg = collector.TailState()
+            collector.tail_session('AGY', log_bg, st_bg)
+            self.assertIsNone(st_bg.tool_events[0]['exit'])
+            self.assertIsNone(st_bg.tool_events[1]['exit'])
+            self.assertEqual(st_bg.tool_events[1].get('result'), 'background_running')
+            self.assertEqual(st_bg.tool_events[2]['exit'], 0)
+            self.assertEqual(st_bg.error_lines, [])
+            self.assertEqual(st_bg._pending_tool_idxs, [])
+
+            # 2. AGY cross-batch leftover pending cleared on next PLANNER_RESPONSE
+            log_br = td_p / 'agy_batch_reset.jsonl'
+            rows_br = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>跨批核查</USER_REQUEST>'},
+                {
+                    'source': 'MODEL',
+                    'type': 'PLANNER_RESPONSE',
+                    'tool_calls': [
+                        {'name': 'read_file', 'args': {'Path': 'a.py'}},
+                        {'name': 'read_file', 'args': {'Path': 'b.py'}},
+                    ],
+                },
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'content': 'Showing lines 1-5 of 5\npass'},
+                {
+                    'source': 'MODEL',
+                    'type': 'PLANNER_RESPONSE',
+                    'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'python fail.py'}}],
+                },
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 1, 'content': 'Command exited with code 1\nboom'},
+            ]
+            log_br.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows_br) + '\n', encoding='utf-8')
+            st_br = collector.TailState()
+            collector.tail_session('AGY', log_br, st_br)
+            self.assertIsNone(st_br.tool_events[0]['exit'])
+            self.assertIsNone(st_br.tool_events[1]['exit'])
+            self.assertEqual(st_br.tool_events[2]['exit'], 1)
+            self.assertEqual(st_br._pending_tool_idxs, [])
+
+            # 3. AGY missing meta result inside batch resyncs by type (Showing lines -> read_file, exit_code -> run_command)
+            log_tm = td_p / 'agy_type_match.jsonl'
+            rows_tm = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>批内漏行</USER_REQUEST>'},
+                {
+                    'source': 'MODEL',
+                    'type': 'PLANNER_RESPONSE',
+                    'tool_calls': [
+                        {'name': 'update_focus', 'args': {'focus': 'check'}},
+                        {'name': 'read_file', 'args': {'Path': 'c.py'}},
+                        {'name': 'run_command', 'args': {'CommandLine': 'pytest -q'}},
+                    ],
+                },
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'content': 'Showing lines 1-10 of 20\nbody'},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 0, 'content': 'Command exited with code 0\n2 passed'},
+            ]
+            log_tm.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows_tm) + '\n', encoding='utf-8')
+            st_tm = collector.TailState()
+            collector.tail_session('AGY', log_tm, st_tm)
+            self.assertIsNone(st_tm.tool_events[0]['exit'])
+            self.assertEqual(st_tm.tool_events[0].get('result', ''), '')
+            self.assertIsNone(st_tm.tool_events[1]['exit'])
+            self.assertEqual(st_tm.tool_events[1].get('result'), 'lines 1-10/20')
+            self.assertEqual(st_tm.tool_events[2]['exit'], 0)
+            self.assertEqual(st_tm._pending_tool_idxs, [])
+
+            # 4. Codex unknown non-empty call_id must not steal pending tool slot; new turn clears leftovers
+            log_cdx = td_p / 'cdx_orphan.jsonl'
+            rows_cdx = [
+                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '第1轮'}]}},
+                {'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c1', 'name': 'shell', 'arguments': 'echo ok'}},
+                {'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'orphan_99', 'output': 'Command exited with code 1\norphan fail'}},
+                {'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c1', 'output': 'Command exited with code 0\nreal ok'}},
+                {'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': 'c_stale', 'name': 'shell', 'arguments': 'stale'}},
+                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '第2轮'}]}},
+            ]
+            log_cdx.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows_cdx) + '\n', encoding='utf-8')
+            st_cdx = collector.TailState()
+            collector.tail_session('Codex', log_cdx, st_cdx)
+            self.assertEqual(st_cdx.tool_events[0]['exit'], 0)
+            self.assertEqual(st_cdx._pending_tool_idxs, [])
+            self.assertEqual(st_cdx._codex_call_idx, {})
 
 
 if __name__ == '__main__':

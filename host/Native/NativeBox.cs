@@ -54,18 +54,10 @@ internal static class NativeBox
                 var n=proc.ProcessName;
                 if(n is "ChatGPT" or "Codex" or "Antigravity"){
                     var path=proc.MainModule?.FileName??"";
-                    var customAgy = Environment.GetEnvironmentVariable("SECONDLOOK_AGY_EXE");
-                    var defaultAgy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        @"Programs\antigravity\Antigravity.exe");
-                    var customCodexDir = Environment.GetEnvironmentVariable("SECONDLOOK_CODEX_DIR");
-                    var defaultCodexDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                        @"WindowsApps\OpenAI.Codex_");
-                    if(n=="Antigravity" && (
-                        (!string.IsNullOrWhiteSpace(customAgy) && path.Equals(customAgy.Trim(),StringComparison.OrdinalIgnoreCase))
-                        || path.Equals(defaultAgy,StringComparison.OrdinalIgnoreCase)))result="AGY";
-                    else if((n=="ChatGPT"||n=="Codex") && (
-                        (!string.IsNullOrWhiteSpace(customCodexDir) && path.StartsWith(customCodexDir.Trim(),StringComparison.OrdinalIgnoreCase))
-                        || path.StartsWith(defaultCodexDir,StringComparison.OrdinalIgnoreCase)))result="Codex";
+                    if(n=="Antigravity" && path.Equals(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        @"Programs\antigravity\Antigravity.exe"),StringComparison.OrdinalIgnoreCase))result="AGY";
+                    else if((n=="ChatGPT"||n=="Codex") && path.StartsWith(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                        @"WindowsApps\OpenAI.Codex_"),StringComparison.OrdinalIgnoreCase))result="Codex";
                 }
             }
             System.Threading.Volatile.Write(ref platformCache,new PlatformEntry(h,id,result,now+1000));
@@ -411,21 +403,6 @@ internal static class NativeBox
         }
         catch { return false; }
     }
-    internal static bool EmptyDocument(IUIAutomationElement el)
-    {
-        IUIAutomationTextPattern? tp=null;
-        IUIAutomationTextRange? range=null;
-        try{
-            tp=el.GetCurrentPattern(10014) as IUIAutomationTextPattern;
-            range=tp?.DocumentRange;
-            if(range==null)return false;
-            if(range.CompareEndpoints(TextPatternRangeEndpoint.TextPatternRangeEndpoint_Start,
-                range,TextPatternRangeEndpoint.TextPatternRangeEndpoint_End)==0)return true;
-            var txt=range.GetText(16);
-            return string.IsNullOrWhiteSpace(txt?.Replace("\u200b","").Replace("\uFEFF",""));
-        }catch{return false;}
-        finally{ReleaseCom(range);ReleaseCom(tp);}
-    }
     [StructLayout(LayoutKind.Sequential)] struct LastInput {public uint size,tick;}
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
     internal readonly record struct InputMark(uint Tick,int X,int Y){
@@ -438,13 +415,6 @@ internal static class NativeBox
     internal static InputMark? Activity(){
         var info=new LastInput{size=(uint)Marshal.SizeOf<LastInput>()};
         return GetLastInputInfo(ref info) && GetCursorPos(out var pt)?new InputMark(info.tick,pt.x,pt.y):null;
-    }
-    internal static Anchor? BeforeBind(IntPtr h,out InputMark? idleMarker){
-        var box=Resolve(h,false,true,true,null,out var el);
-        try{
-            idleMarker=box?.Page!=null && el!=null && EmptyDocument(el)?Activity():null;
-            return box;
-        }finally{ReleaseCom(el);}
     }
     internal static string CleanComposerText(string s) => s.ReplaceLineEndings("\n").TrimEnd('\r', '\n', '\u200b', '\uFEFF');
     internal static string SelectComposerText(string? docText, string? valueText, string? elementName = null)

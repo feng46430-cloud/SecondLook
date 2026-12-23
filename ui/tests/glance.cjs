@@ -97,6 +97,14 @@ module.exports=async function glance(page,packet){
  for(const [width,height] of [[320,480],[320,340],[390,540],[400,680]]){
   await page.setViewportSize({width,height});
   await state([many,extra,rain],'stress','核对船票上的出发港是否与周末临时公告一致。'.repeat(5));
+  if(await el('#focusRest').isVisible()){
+   const fixed=await el('#headline').evaluate(e=>e.getBoundingClientRect().top);
+   await page.waitForFunction(()=>{
+    const p=document.querySelector('#passage'),r=document.querySelector('#tip .phrase').getClientRects()[0];
+    return p.scrollTop>0&&r.bottom<=p.getBoundingClientRect().bottom-6
+   },null,{timeout:13000});
+   assert.equal(await el('#headline').evaluate(e=>e.getBoundingClientRect().top),fixed)
+  }
   await hit();assert.deepEqual(await summaries(),[extra.summary,rain.summary]);
   assert.equal(await el('#tip').textContent(),many.draft_phrasing)
  }

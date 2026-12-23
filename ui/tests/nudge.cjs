@@ -73,12 +73,12 @@ module.exports = async function checkNudges(page,packet) {
   const long = {...first,summary:'需要逐项核对的记录。'.repeat(12)};
   await state([long,next],'D');
   await state([{...long,nudge_status:{phase:'sent',revision:'r1'}},next],'D');
-  assert.ok(await page.locator('#overview').evaluate(r=>r.scrollHeight>r.clientHeight));
+  assert.ok(await page.locator('#passage').evaluate(r=>r.scrollHeight>r.clientHeight));
   await page.waitForTimeout(6800);
   await line(long.summary);
   await page.waitForFunction(()=>{
     const header=document.querySelector('#overview'),body=document.querySelector('#passage');
-    return header.scrollTop>0&&[header,body].every(r=>r.scrollHeight-r.scrollTop-r.clientHeight<=1);
+    return header.scrollTop===0&&body.scrollTop>0&&body.scrollHeight-body.scrollTop-body.clientHeight<=1;
   },null,{timeout:25000});
   await line(long.summary);
   await waitFor('#flow','已向主 AI 发出轻拍',8500);
