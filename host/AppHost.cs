@@ -75,12 +75,42 @@ internal sealed class AppHost : System.Windows.Application
     private bool _lastImeState;
     private string _lastBoundPlatform = "";
     private string _lastBoundTitle = "";
+    private string _lastBoundSessionId = "";
     private string _lastShownTheme = "";
     private int _lastOverlayVisibleState = -1;
     private sealed record UndoEntry(DraftBridge.Change Change, string SessionId, string OpinionId);
 
+    private sealed record VerifiedReturnLanding(
+        string SessionId,
+        string ClientReqId,
+        string ReceiptId,
+        string DraftVersion,
+        string AfterDisplayText,
+        IntPtr TargetWindow,
+        DateTime VerifiedAtUtc);
+
+    private sealed class QuoteMarkEntry
+    {
+        public required string OpinionId { get; init; }
+        public required string SessionId { get; init; }
+        public string TurnId { get; init; } = "";
+        public string Revision { get; init; } = "";
+        public string BindGen { get; init; } = "";
+        public required string Quote { get; init; }
+        public string Accent { get; init; } = "#7867eb";
+        public bool Visible { get; set; }
+        public bool Hovered { get; set; }
+        public bool Scrolling { get; set; }
+        public bool HasShownOnce { get; set; }
+        public DateTime? HiddenByDriftAtUtc { get; set; }
+        public List<OverlayWindow.NativeRect>? PendingStableRects { get; set; }
+        public DateTime? StableSinceUtc { get; set; }
+        public List<OverlayWindow.NativeRect> Rects { get; set; } = new();
+    }
+
     private readonly DraftBridge _draftBridge = new();
     private readonly ConcurrentDictionary<string, UndoEntry> _undoMap = new();
+    private readonly ConcurrentDictionary<string, QuoteMarkEntry> _quoteMarks = new();
     private readonly ConcurrentQueue<string> _jsErrors = new();
     private readonly object _stderrLock = new();
     private volatile bool _shuttingDown;
@@ -89,11 +119,18 @@ internal sealed class AppHost : System.Windows.Application
     private Action<string>? _rawMessageSpy;
     private int _coreStateCount;
     private string _activeSessionId = "";
+    private int _adoptSeq;
+    private volatile VerifiedReturnLanding? _lastVerifiedReturn;
+    private volatile string _playingCrossKind = "";
+    private int _quoteVerifyInFlight;
+    private DateTime _lastQuoteVerifyUtc = DateTime.MinValue;
     private V2Options _options = new();
     private UiBridgeServer? _ws;
     private OverlayWindow? _overlay;
     private TaskRouteWindow? _taskRouteWin;
     private QuoteHaloWindow? _quoteHalo;
+    private QuoteMarkLayerWindow? _quoteMarkLayer;
+    private CrossWindowStageWindow? _crossStage;
     private LowLevelInputGuard? _inputGuard;
     private DispatcherTimer? _presenceTimer;
     private DispatcherTimer? _backdropTimer;
@@ -171,10 +208,20 @@ internal sealed class AppHost : System.Windows.Application
         _ws.Start();
 
         _overlay = new OverlayWindow(uiDir, _ws);
-        _overlay.JsErrorReported += msg =>
+        _overlay.JsErrorReported += detail =>
         {
-            _jsErrors.Enqueue(msg);
-            Trace("lifecycle", "ui_js_error", new { message = msg });
+            var safeMsg = OverlayWindow.SanitizeJsErrorText(detail.Message, 400);
+            var safeFile = OverlayWindow.SanitizeJsErrorFilename(detail.Filename);
+            var safeStack = OverlayWindow.SanitizeJsErrorText(detail.Stack, 400);
+            _jsErrors.Enqueue(safeMsg);
+            Trace("lifecycle", "ui_js_error", new
+            {
+                message = safeMsg,
+                filename = safeFile,
+                lineno = detail.Lineno,
+                colno = detail.Colno,
+                stack = safeStack,
+            });
         };
         _overlay.BoundsCommitted += (x, y, w, h) =>
         {
@@ -200,6 +247,10 @@ internal sealed class AppHost : System.Windows.Application
             InitTransientSurfaces();
             _overlay.QuoteHighlightRequested += HandleQuoteHighlightRequest;
             _overlay.QuoteHighlightCleared += () => ClearQuoteHighlight("ui_clear");
+            _overlay.QuoteMarkRegistered += HandleRegisterQuoteMark;
+            _overlay.QuoteMarkUnregistered += HandleUnregisterQuoteMark;
+            _overlay.CrossThreadRequested += HandlePlayCrossThread;
+            _overlay.CrossThreadCancelled += rs => Dispatcher.BeginInvoke(() => _crossStage?.Cancel(string.IsNullOrEmpty(rs) ? "ui_cancel" : rs));
             _overlay.GhostShowRequested += (oid, _, _, rev, seq) => EmitGhostStatus(_activeSessionId, oid, rev, seq, false, "superseded");
             _overlay.GhostHideRequested += () => { };
             _overlay.BackdropRefreshRequested += RequestBackdropSample;
@@ -274,9 +325,553 @@ internal sealed class AppHost : System.Windows.Application
         if (ghostOnly) return;
         bool wasHaloShowing = _quoteHalo?.IsShowing == true;
         Interlocked.Increment(ref _highlightSeq);
+        Interlocked.Increment(ref _adoptSeq);
+        _lastVerifiedReturn = null;
+        _playingCrossKind = "";
         if (wasHaloShowing)
             Trace("halo", "halo_cleared", new { reason = haloReason });
         _quoteHalo?.HideImmediately();
+        _crossStage?.Cancel(haloReason);
+        HideAllQuoteMarks(haloReason, remove: haloReason is "session_switch" or "session_retired");
+    }
+
+    private static System.Windows.Media.Color ParseHexAccent(string? hex)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(hex))
+            {
+                var obj = System.Windows.Media.ColorConverter.ConvertFromString(hex.Trim());
+                if (obj is System.Windows.Media.Color c) return c;
+            }
+        }
+        catch { }
+        return System.Windows.Media.Color.FromRgb(0x78, 0x67, 0xeb);
+    }
+
+    private void PushQuoteMarkPresence(QuoteMarkEntry entry, bool reverified, string reason)
+    {
+        if (_overlay == null) return;
+        var (sx, _) = _overlay.GetCurrentDpiScale();
+        var rects = entry.Visible
+            ? entry.Rects.Select(r => new { left = r.Left, top = r.Top, right = r.Right, bottom = r.Bottom }).ToArray()
+            : Array.Empty<object>();
+        var payload = new
+        {
+            session_id = entry.SessionId,
+            turn_id = entry.TurnId,
+            opinion_id = entry.OpinionId,
+            revision = entry.Revision,
+            bind_gen = entry.BindGen,
+            visible = entry.Visible,
+            hovered = entry.Visible && entry.Hovered,
+            scrolling = entry.Scrolling,
+            reverified,
+            reason,
+            rects,
+            dpi_scale = sx,
+        };
+        if (Dispatcher.CheckAccess())
+            _overlay.PushQuotePresence(payload);
+        else
+            _ = Dispatcher.BeginInvoke(() => _overlay?.PushQuotePresence(payload));
+    }
+
+    private void RefreshQuoteMarkLayer()
+    {
+        if (_quoteMarkLayer == null || _overlay == null) return;
+        var merged = new List<OverlayWindow.NativeRect>();
+        string? accentHex = null;
+        foreach (var entry in _quoteMarks.Values)
+        {
+            if (!entry.Visible || entry.Rects.Count == 0) continue;
+            accentHex ??= entry.Accent;
+            merged.AddRange(entry.Rects);
+        }
+        var (sx, sy) = _overlay.GetCurrentDpiScale();
+        if (Dispatcher.CheckAccess())
+        {
+            if (merged.Count > 0) _quoteMarkLayer.ShowMarks(merged, ParseHexAccent(accentHex), sx, sy);
+            else _quoteMarkLayer.HideImmediately();
+        }
+        else
+        {
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (merged.Count > 0) _quoteMarkLayer?.ShowMarks(merged, ParseHexAccent(accentHex), sx, sy);
+                else _quoteMarkLayer?.HideImmediately();
+            });
+        }
+    }
+
+    private void HideAllQuoteMarks(string reason, bool remove, string? onlySessionId = null)
+    {
+        bool changed = false;
+        foreach (var kv in _quoteMarks.ToArray())
+        {
+            var entry = kv.Value;
+            if (onlySessionId != null && !string.Equals(entry.SessionId, onlySessionId, StringComparison.Ordinal))
+                continue;
+            if (remove)
+            {
+                _quoteMarks.TryRemove(kv.Key, out _);
+                changed = true;
+            }
+            if (entry.Visible || entry.Hovered || remove)
+            {
+                entry.Visible = false;
+                entry.Hovered = false;
+                entry.Scrolling = reason is "scroll_or_relayout" or "wheel";
+                if (entry.Scrolling) entry.HiddenByDriftAtUtc = DateTime.UtcNow;
+                PushQuoteMarkPresence(entry, reverified: false, reason: reason);
+                changed = true;
+            }
+        }
+        if (changed)
+            RefreshQuoteMarkLayer();
+    }
+
+    private void HandleRegisterQuoteMark(JsonElement spec)
+    {
+        string oid = spec.TryGetProperty("opinion_id", out var op) ? (op.GetString() ?? "") : "";
+        string sid = spec.TryGetProperty("session_id", out var sp) ? (sp.GetString() ?? "") : _activeSessionId;
+        string tid = spec.TryGetProperty("turn_id", out var tp) ? (tp.GetString() ?? "") : "";
+        string rev = spec.TryGetProperty("revision", out var rp) ? (rp.GetString() ?? "") : "";
+        string bgen = spec.TryGetProperty("bind_gen", out var bp) ? (bp.ValueKind == JsonValueKind.String ? (bp.GetString() ?? "") : bp.ToString()) : "";
+        string accent = spec.TryGetProperty("accent", out var ap) && ap.ValueKind == JsonValueKind.String ? (ap.GetString() ?? "#7867eb") : "#7867eb";
+        string quote = spec.TryGetProperty("quote", out var qp) && qp.ValueKind == JsonValueKind.String ? (qp.GetString() ?? "") : "";
+        if (string.IsNullOrWhiteSpace(quote) && spec.TryGetProperty("quotes", out var qArr) && qArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var it in qArr.EnumerateArray())
+            {
+                if (it.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(it.GetString()))
+                {
+                    quote = it.GetString()!;
+                    break;
+                }
+            }
+        }
+        if (string.IsNullOrWhiteSpace(oid) || string.IsNullOrWhiteSpace(quote)) return;
+        if (!string.IsNullOrEmpty(sid) && !string.Equals(sid, _activeSessionId, StringComparison.Ordinal)) return;
+
+        bool playOutgoing = spec.TryGetProperty("play_outgoing", out var po) && po.ValueKind == JsonValueKind.True;
+        double? panelCx = null, panelCy = null;
+        if (playOutgoing && spec.TryGetProperty("panel_contact", out var pc) && pc.ValueKind == JsonValueKind.Object)
+        {
+            if (pc.TryGetProperty("x", out var px) && px.ValueKind == JsonValueKind.Number) panelCx = px.GetDouble();
+            if (pc.TryGetProperty("y", out var py) && py.ValueKind == JsonValueKind.Number) panelCy = py.GetDouble();
+        }
+
+        // Preserve HasShownOnce when updating the same opinion_id + revision so UI does not replay flight.
+        bool prevShown = _quoteMarks.TryGetValue(oid, out var prev)
+            && string.Equals(prev.SessionId, sid, StringComparison.Ordinal)
+            && string.Equals(prev.Revision, rev, StringComparison.Ordinal)
+            && prev.HasShownOnce;
+        var entry = new QuoteMarkEntry
+        {
+            OpinionId = oid,
+            SessionId = sid,
+            TurnId = tid,
+            Revision = rev,
+            BindGen = bgen,
+            Quote = quote.Trim(),
+            Accent = accent,
+            HasShownOnce = prevShown,
+        };
+        _quoteMarks[oid] = entry;
+        VerifySingleQuoteMarkAsync(entry, isReverify: prevShown, playOutgoing: playOutgoing && !prevShown, panelCx: panelCx, panelCy: panelCy);
+    }
+
+    private void HandleUnregisterQuoteMark(JsonElement spec)
+    {
+        string oid = spec.TryGetProperty("opinion_id", out var op) && op.ValueKind == JsonValueKind.String ? (op.GetString() ?? "") : "";
+        string sid = spec.TryGetProperty("session_id", out var sp) && sp.ValueKind == JsonValueKind.String ? (sp.GetString() ?? "") : "";
+        string reason = spec.TryGetProperty("reason", out var rp) && rp.ValueKind == JsonValueKind.String ? (rp.GetString() ?? "unregistered") : "unregistered";
+        if (!string.IsNullOrEmpty(oid))
+        {
+            if (_quoteMarks.TryRemove(oid, out var removed))
+            {
+                removed.Visible = false;
+                removed.Hovered = false;
+                PushQuoteMarkPresence(removed, reverified: false, reason: reason);
+                RefreshQuoteMarkLayer();
+                _crossStage?.Cancel(reason);
+            }
+            return;
+        }
+        HideAllQuoteMarks(reason, remove: true, onlySessionId: string.IsNullOrEmpty(sid) ? null : sid);
+        _crossStage?.Cancel(reason);
+    }
+
+    private void VerifySingleQuoteMarkAsync(QuoteMarkEntry entry, bool isReverify, bool playOutgoing = false, double? panelCx = null, double? panelCy = null)
+    {
+        var target = _activeTargetHwnd;
+        if (target == IntPtr.Zero || _overlay?.IsPanelVisible != true || _lastImeState)
+        {
+            entry.PendingStableRects = null;
+            entry.StableSinceUtc = null;
+            entry.HiddenByDriftAtUtc = DateTime.UtcNow;
+            entry.HasShownOnce = true; // Subsequent recovery after initial deferral must report reverified=true.
+            if (entry.Visible)
+            {
+                entry.Visible = false;
+                entry.Hovered = false;
+                PushQuoteMarkPresence(entry, reverified: false, reason: _lastImeState ? "ime_composing" : "panel_hidden");
+                RefreshQuoteMarkLayer();
+            }
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            bool found = DesktopSense.TryFindQuoteLineRects(target, entry.Quote, out var rects, out _, out var failReason);
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (!_quoteMarks.TryGetValue(entry.OpinionId, out var cur) || !ReferenceEquals(cur, entry)) return;
+                if (!string.Equals(entry.SessionId, _activeSessionId, StringComparison.Ordinal) || target != _activeTargetHwnd || _overlay?.IsPanelVisible != true || _lastImeState)
+                {
+                    entry.PendingStableRects = null;
+                    entry.StableSinceUtc = null;
+                    entry.HiddenByDriftAtUtc = DateTime.UtcNow;
+                    if (entry.Visible)
+                    {
+                        entry.Visible = false;
+                        entry.Hovered = false;
+                        PushQuoteMarkPresence(entry, reverified: false, reason: "context_changed");
+                        RefreshQuoteMarkLayer();
+                        _crossStage?.Cancel("context_changed");
+                    }
+                    return;
+                }
+                if (!found)
+                {
+                    entry.PendingStableRects = null;
+                    entry.StableSinceUtc = null;
+                    entry.HiddenByDriftAtUtc = DateTime.UtcNow;
+                    entry.Scrolling = failReason == "offscreen";
+                    if (!isReverify)
+                        Trace("halo", "quote_mark_missed", new { opinion_id = entry.OpinionId, quote_len = entry.Quote.Length, reason = failReason }, sessionId: entry.SessionId);
+                    if (entry.Visible)
+                    {
+                        entry.Visible = false;
+                        entry.Hovered = false;
+                        PushQuoteMarkPresence(entry, reverified: false, reason: failReason);
+                        RefreshQuoteMarkLayer();
+                        _crossStage?.Cancel(failReason);
+                    }
+                    return;
+                }
+                bool drifted = entry.Visible && DesktopSense.HaveLineRectsDrifted(entry.Rects, rects, 4);
+                if (drifted)
+                {
+                    entry.Visible = false;
+                    entry.Hovered = false;
+                    entry.Scrolling = true;
+                    entry.HiddenByDriftAtUtc = DateTime.UtcNow;
+                    entry.PendingStableRects = rects;
+                    entry.StableSinceUtc = DateTime.UtcNow;
+                    entry.Rects = rects;
+                    PushQuoteMarkPresence(entry, reverified: false, reason: "scroll_or_relayout");
+                    RefreshQuoteMarkLayer();
+                    _crossStage?.Cancel("scroll_drift");
+                    return;
+                }
+                bool wasVisible = entry.Visible;
+                entry.Rects = rects;
+                entry.Visible = true;
+                entry.Scrolling = false;
+                entry.HiddenByDriftAtUtc = null;
+                entry.PendingStableRects = null;
+                entry.StableSinceUtc = null;
+                bool emitReverified = isReverify || entry.HasShownOnce;
+                entry.HasShownOnce = true;
+                RefreshQuoteMarkLayer();
+                if (!wasVisible)
+                {
+                    Trace("halo", "quote_mark_shown", new { opinion_id = entry.OpinionId, quote_len = entry.Quote.Length, line_count = rects.Count, reverified = emitReverified }, sessionId: entry.SessionId);
+                    PushQuoteMarkPresence(entry, reverified: emitReverified, reason: emitReverified ? "reverified" : "located");
+                }
+                if (playOutgoing && !emitReverified && panelCx.HasValue && panelCy.HasValue && _overlay.TryGetWindowRect(out var ovRc))
+                {
+                    var lastLine = rects[^1];
+                    var fromPhys = new System.Windows.Point(lastLine.Right - Math.Min(44, (lastLine.Right - lastLine.Left) * 0.5), lastLine.Bottom + 4);
+                    var (sx, sy) = _overlay.GetCurrentDpiScale();
+                    var toPhys = CrossWindowStageWindow.ConvertPanelCssToScreenPhys(ovRc, sx, sy, panelCx.Value, panelCy.Value);
+                    _crossStage?.Play("outgoing", fromPhys, toPhys, sx, sy);
+                }
+            });
+        });
+    }
+
+    internal static bool StepHiddenQuoteStability(
+        bool found,
+        IReadOnlyList<OverlayWindow.NativeRect>? sampledRects,
+        ref List<OverlayWindow.NativeRect>? pendingRects,
+        ref DateTime? stableSinceUtc,
+        DateTime nowUtc,
+        double settleMs = 380.0,
+        int tolerancePx = 4)
+    {
+        if (!found || sampledRects == null || sampledRects.Count == 0)
+        {
+            pendingRects = null;
+            stableSinceUtc = null;
+            return false;
+        }
+        if (pendingRects == null || stableSinceUtc == null || DesktopSense.HaveLineRectsDrifted(pendingRects, sampledRects, tolerancePx))
+        {
+            pendingRects = new List<OverlayWindow.NativeRect>(sampledRects);
+            stableSinceUtc = nowUtc;
+            return false;
+        }
+        return (nowUtc - stableSinceUtc.Value).TotalMilliseconds >= settleMs;
+    }
+
+    private void PollQuoteMarks()
+    {
+        if (_quoteMarks.IsEmpty || _overlay == null || !_overlay.IsPanelVisible || _activeTargetHwnd == IntPtr.Zero) return;
+        if (_lastImeState)
+        {
+            HideAllQuoteMarks("ime_composing", remove: false);
+            _crossStage?.Cancel("ime_composing");
+            return;
+        }
+        // 1. Cheap cursor hover hit-test against cached physical line rects.
+        if (GetCursorPos(out var cursor))
+        {
+            foreach (var entry in _quoteMarks.Values)
+            {
+                if (!entry.Visible || entry.Rects.Count == 0) continue;
+                bool over = false;
+                foreach (var r in entry.Rects)
+                {
+                    if (cursor.X >= r.Left - 4 && cursor.X <= r.Right + 4 && cursor.Y >= r.Top - 4 && cursor.Y <= r.Bottom + 4)
+                    {
+                        over = true;
+                        break;
+                    }
+                }
+                if (over != entry.Hovered)
+                {
+                    entry.Hovered = over;
+                    PushQuoteMarkPresence(entry, reverified: true, reason: over ? "hover_enter" : "hover_leave");
+                }
+            }
+        }
+        // 2. Throttled UIA re-verification (~320ms visible & continuous hidden sampling; restore only after 380ms continuous stability).
+        // No permanent low-level hooks.
+        var now = DateTime.UtcNow;
+        if ((now - _lastQuoteVerifyUtc).TotalMilliseconds < 320) return;
+        if (Interlocked.CompareExchange(ref _quoteVerifyInFlight, 1, 0) != 0) return;
+        _lastQuoteVerifyUtc = now;
+        var snapshot = _quoteMarks.Values.ToArray();
+        var target = _activeTargetHwnd;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                foreach (var entry in snapshot)
+                {
+                    if (!_quoteMarks.TryGetValue(entry.OpinionId, out var cur) || !ReferenceEquals(cur, entry)) continue;
+                    bool ok = DesktopSense.TryFindQuoteLineRects(target, entry.Quote, out var rects, out _, out var failReason);
+                    var sampleUtc = DateTime.UtcNow;
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!_quoteMarks.TryGetValue(entry.OpinionId, out var live) || !ReferenceEquals(live, entry)) return;
+                        if (_lastImeState || target != _activeTargetHwnd || _overlay?.IsPanelVisible != true) return;
+                        if (!ok)
+                        {
+                            live.PendingStableRects = null;
+                            live.StableSinceUtc = null;
+                            live.HiddenByDriftAtUtc ??= sampleUtc;
+                            if (live.Visible)
+                            {
+                                live.Visible = false;
+                                live.Hovered = false;
+                                live.Scrolling = true;
+                                PushQuoteMarkPresence(live, reverified: false, reason: failReason);
+                                RefreshQuoteMarkLayer();
+                                _crossStage?.Cancel(failReason);
+                            }
+                        }
+                        else if (live.Visible)
+                        {
+                            if (DesktopSense.HaveLineRectsDrifted(live.Rects, rects, 4))
+                            {
+                                live.Visible = false;
+                                live.Hovered = false;
+                                live.Scrolling = true;
+                                live.HiddenByDriftAtUtc = sampleUtc;
+                                live.PendingStableRects = new List<OverlayWindow.NativeRect>(rects);
+                                live.StableSinceUtc = sampleUtc;
+                                live.Rects = rects;
+                                PushQuoteMarkPresence(live, reverified: false, reason: "scroll_or_relayout");
+                                RefreshQuoteMarkLayer();
+                                _crossStage?.Cancel("scroll_drift");
+                            }
+                        }
+                        else
+                        {
+                            var pending = live.PendingStableRects;
+                            var since = live.StableSinceUtc;
+                            bool settled = StepHiddenQuoteStability(true, rects, ref pending, ref since, sampleUtc, 380.0, 4);
+                            live.PendingStableRects = pending;
+                            live.StableSinceUtc = since;
+                            if (settled)
+                            {
+                                live.Rects = rects;
+                                live.Visible = true;
+                                live.Scrolling = false;
+                                live.HiddenByDriftAtUtc = null;
+                                live.PendingStableRects = null;
+                                live.StableSinceUtc = null;
+                                live.HasShownOnce = true;
+                                RefreshQuoteMarkLayer();
+                                Trace("halo", "quote_mark_reverified", new { opinion_id = live.OpinionId, line_count = live.Rects.Count }, sessionId: live.SessionId);
+                                PushQuoteMarkPresence(live, reverified: true, reason: "reverified");
+                            }
+                        }
+                    });
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _quoteVerifyInFlight, 0);
+            }
+        });
+    }
+
+    internal static bool ShouldAllowCrossThreadPlay(
+        string kind,
+        bool shuttingDown,
+        bool panelVisible,
+        bool hasTargetHwnd,
+        bool imeComposing,
+        bool foregroundAllowed,
+        string activeSessionId,
+        string reqSessionId,
+        bool markExists = false,
+        bool markVisible = false,
+        bool markHasRects = false,
+        string markSessionId = "",
+        string markRevision = "",
+        string reqRevision = "",
+        string markBindGen = "",
+        string reqBindGen = "",
+        bool hasVerifiedReturn = false,
+        string retSessionId = "",
+        string retClientReqId = "",
+        string reqClientReqId = "",
+        bool retStillUndoable = false,
+        double retAgeMs = double.MaxValue)
+    {
+        if (shuttingDown || !panelVisible || !hasTargetHwnd || imeComposing || !foregroundAllowed)
+            return false;
+        if (!string.IsNullOrEmpty(reqSessionId) && !string.Equals(reqSessionId, activeSessionId, StringComparison.Ordinal))
+            return false;
+        if (string.Equals(kind, "outgoing", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!markExists || !markVisible || !markHasRects) return false;
+            if (!string.Equals(markSessionId, activeSessionId, StringComparison.Ordinal)) return false;
+            if (!string.IsNullOrEmpty(reqRevision) && !string.Equals(reqRevision, markRevision, StringComparison.Ordinal)) return false;
+            if (!string.IsNullOrEmpty(reqBindGen) && !string.Equals(reqBindGen, markBindGen, StringComparison.Ordinal)) return false;
+            return true;
+        }
+        if (string.Equals(kind, "return", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!hasVerifiedReturn || !retStillUndoable || retAgeMs > 2500.0) return false;
+            if (!string.Equals(retSessionId, activeSessionId, StringComparison.Ordinal)) return false;
+            if (!string.IsNullOrEmpty(reqClientReqId) && !string.Equals(reqClientReqId, retClientReqId, StringComparison.Ordinal)) return false;
+            return true;
+        }
+        return false;
+    }
+
+    private void HandlePlayCrossThread(JsonElement spec)
+    {
+        if (_crossStage == null || _overlay == null) return;
+        string kind = spec.TryGetProperty("kind", out var kp) && kp.ValueKind == JsonValueKind.String ? (kp.GetString() ?? "outgoing") : "outgoing";
+        string reqSid = spec.TryGetProperty("session_id", out var sidEl) && sidEl.ValueKind == JsonValueKind.String ? (sidEl.GetString() ?? "") : "";
+        string reqOid = spec.TryGetProperty("opinion_id", out var oidEl) && oidEl.ValueKind == JsonValueKind.String ? (oidEl.GetString() ?? "") : "";
+        string reqRev = spec.TryGetProperty("revision", out var revEl) && revEl.ValueKind == JsonValueKind.String ? (revEl.GetString() ?? "") : "";
+        string reqBgen = spec.TryGetProperty("bind_gen", out var bgEl) ? (bgEl.ValueKind == JsonValueKind.String ? (bgEl.GetString() ?? "") : bgEl.ToString()) : "";
+        string reqClientId = spec.TryGetProperty("client_req_id", out var crEl) && crEl.ValueKind == JsonValueKind.String ? (crEl.GetString() ?? "") : "";
+        bool reduced = spec.TryGetProperty("reduced_motion", out var rm) && rm.ValueKind == JsonValueKind.True;
+        double? dur = spec.TryGetProperty("duration_ms", out var dm) && dm.ValueKind == JsonValueKind.Number ? dm.GetDouble() : null;
+        if (!_overlay.TryGetWindowRect(out var ovRc)) return;
+        var (sx, sy) = _overlay.GetCurrentDpiScale();
+
+        System.Windows.Point? ParsePoint(string screenKey, string cssKey)
+        {
+            if (spec.TryGetProperty(screenKey, out var sp) && sp.ValueKind == JsonValueKind.Object
+                && sp.TryGetProperty("x", out var sxp) && sp.TryGetProperty("y", out var syp)
+                && sxp.ValueKind == JsonValueKind.Number && syp.ValueKind == JsonValueKind.Number)
+                return new System.Windows.Point(sxp.GetDouble(), syp.GetDouble());
+            if (spec.TryGetProperty(cssKey, out var cp) && cp.ValueKind == JsonValueKind.Object
+                && cp.TryGetProperty("x", out var cxp) && cp.TryGetProperty("y", out var cyp)
+                && cxp.ValueKind == JsonValueKind.Number && cyp.ValueKind == JsonValueKind.Number)
+                return CrossWindowStageWindow.ConvertPanelCssToScreenPhys(ovRc, sx, sy, cxp.GetDouble(), cyp.GetDouble());
+            return null;
+        }
+
+        var fromPhys = ParsePoint("from_screen", "from_panel_css");
+        var toPhys = ParsePoint("to_screen", "to_panel_css");
+        if (fromPhys == null || toPhys == null) return;
+
+        System.Windows.Media.Color[]? palette = null;
+        if (spec.TryGetProperty("colors", out var cols) && cols.ValueKind == JsonValueKind.Array)
+        {
+            var list = new List<System.Windows.Media.Color>();
+            foreach (var c in cols.EnumerateArray())
+            {
+                if (c.ValueKind == JsonValueKind.String)
+                    list.Add(ParseHexAccent(c.GetString()));
+            }
+            if (list.Count > 0) palette = list.ToArray();
+        }
+        Dispatcher.BeginInvoke(() =>
+        {
+            var target = _activeTargetHwnd;
+            var fg = NativeBox.GetForegroundWindow();
+            bool imeNow = _lastImeState || (target != IntPtr.Zero && NativeBox.IsImeComposing(target));
+            bool fgOk = target != IntPtr.Zero && (fg == target || IsOwnOrOverlayWindow(fg));
+            bool markExists = !string.IsNullOrEmpty(reqOid) && _quoteMarks.TryGetValue(reqOid, out _);
+            QuoteMarkEntry? mark = null;
+            if (markExists) _quoteMarks.TryGetValue(reqOid, out mark);
+            var vr = _lastVerifiedReturn;
+            bool retUndoOk = vr != null && _undoMap.ContainsKey(vr.ReceiptId);
+            double retAgeMs = vr != null ? (DateTime.UtcNow - vr.VerifiedAtUtc).TotalMilliseconds : double.MaxValue;
+
+            bool allowed = ShouldAllowCrossThreadPlay(
+                kind,
+                _shuttingDown,
+                _overlay?.IsPanelVisible == true,
+                target != IntPtr.Zero,
+                imeNow,
+                fgOk,
+                _activeSessionId,
+                reqSid,
+                markExists: mark != null,
+                markVisible: mark?.Visible == true,
+                markHasRects: mark?.Rects.Count > 0,
+                markSessionId: mark?.SessionId ?? "",
+                markRevision: mark?.Revision ?? "",
+                reqRevision: reqRev,
+                markBindGen: mark?.BindGen ?? "",
+                reqBindGen: reqBgen,
+                hasVerifiedReturn: vr != null,
+                retSessionId: vr?.SessionId ?? "",
+                retClientReqId: vr?.ClientReqId ?? "",
+                reqClientReqId: reqClientId,
+                retStillUndoable: retUndoOk,
+                retAgeMs: retAgeMs);
+            if (!allowed)
+            {
+                Trace("halo", "cross_thread_rejected", new { kind, session_id = reqSid, opinion_id = reqOid, revision = reqRev, bind_gen = reqBgen, client_req_id = reqClientId, ime = imeNow, fg_ok = fgOk });
+                return;
+            }
+            _playingCrossKind = kind;
+            _crossStage?.Play(kind, fromPhys.Value, toPhys.Value, sx, sy, dur, palette, reduced);
+        });
     }
 
     private int ClearQuoteHighlight(string reason = "ui_clear")
@@ -309,6 +904,8 @@ internal sealed class AppHost : System.Windows.Application
     private void InitTransientSurfaces()
     {
         _quoteHalo = new QuoteHaloWindow();
+        _quoteMarkLayer = new QuoteMarkLayerWindow();
+        _crossStage = new CrossWindowStageWindow();
         _inputGuard = new LowLevelInputGuard(
             shouldConsumeTab: () => false,
             onTabAccepted: () => { },
@@ -365,26 +962,39 @@ internal sealed class AppHost : System.Windows.Application
         });
     }
 
-    private void SyncImeSnapshotToCore(IntPtr hwnd, bool ime)
+    private void SendSnapshotToCoreIfChanged(
+        IntPtr hwnd,
+        string platform,
+        string title,
+        string sessionId,
+        string text,
+        string profile,
+        bool ime)
     {
-        if (hwnd == IntPtr.Zero) return;
-        var box = _lastAnchor;
-        if (box == null || box.Window != hwnd) return;
-        string profile = box.Platform == "Codex" ? (WindowProfile.Resolve(box.Window) ?? ".codex") : "";
-        string title = box.Page ?? "";
-        string sig = $"{box.Platform}|{box.Window}|{title}|{box.Text}|{profile}|{ime}";
+        string sig = $"{platform}|{hwnd}|{title}|{sessionId}|{text}|{profile}|{ime}";
         if (sig == _lastSnapSig) return;
         _lastSnapSig = sig;
         SendToCore(new
         {
             type = "snapshot",
-            hwnd = box.Window.ToInt64(),
-            platform = box.Platform,
+            hwnd = hwnd.ToInt64(),
+            platform,
             title,
-            text = box.Text ?? "",
+            session_id = string.IsNullOrEmpty(sessionId) ? null : sessionId,
+            text,
             ime_composing = ime,
             codex_profile = string.IsNullOrEmpty(profile) ? null : profile,
         });
+    }
+
+    private void SyncImeSnapshotToCore(IntPtr hwnd, bool ime)
+    {
+        if (hwnd == IntPtr.Zero || hwnd != _activeTargetHwnd || !_lastBoundState) return;
+        string platform = _lastBoundPlatform;
+        if (string.IsNullOrEmpty(platform)) return;
+        string profile = platform == "Codex" ? (WindowProfile.Resolve(hwnd) ?? ".codex") : "";
+        string text = _lastAnchor != null && _lastAnchor.Window == hwnd ? (_lastAnchor.Text ?? "") : "";
+        SendSnapshotToCoreIfChanged(hwnd, platform, _lastBoundTitle, _lastBoundSessionId, text, profile, ime);
     }
 
     private void TriggerReviewDraft()
@@ -711,6 +1321,16 @@ internal sealed class AppHost : System.Windows.Application
         var (sx, sy) = _overlay.GetCurrentDpiScale();
         var snap = DesktopSense.ComputePresence(ovRect, tgtRect, cursor, sx, sy);
         _overlay.PushPresence(snap, ime);
+        if (_crossStage?.IsPlaying == true)
+        {
+            var fgNow = NativeBox.GetForegroundWindow();
+            if (ime || (fgNow != _activeTargetHwnd && !IsOwnOrOverlayWindow(fgNow)))
+            {
+                _playingCrossKind = "";
+                _crossStage.Cancel("foreground_or_ime");
+            }
+        }
+        PollQuoteMarks();
     }
 
     private string? ResolveRepoRelativePath(params string[] subParts)
@@ -898,22 +1518,8 @@ internal sealed class AppHost : System.Windows.Application
         var envPy = Environment.GetEnvironmentVariable("SECONDLOOK_PYTHON");
         if (!string.IsNullOrWhiteSpace(envPy) && File.Exists(envPy.Trim()))
             return envPy.Trim();
-        var pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            try
-            {
-                var trimmed = dir.Trim();
-                foreach (var exe in new[] { "python.exe", "python3.exe" })
-                {
-                    var cand = Path.Combine(trimmed, exe);
-                    if (File.Exists(cand) && !cand.Contains(@"\Microsoft\WindowsApps\", StringComparison.OrdinalIgnoreCase))
-                        return cand;
-                }
-            }
-            catch { }
-        }
-        return "python";
+        string rt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "ai-runtime", "venv", "Scripts", "python.exe");
+        return File.Exists(rt) ? rt : "python";
     }
 
     private void SendToCore(object payload)
@@ -956,8 +1562,23 @@ internal sealed class AppHost : System.Windows.Application
                     _latestStateJson = line;
                     _ws?.Broadcast(line);
                 }
-                else if (type == "stream" || type == "receipt")
+                else if (type == "stream" || type == "receipt" || type == "session_retired")
                 {
+                    if (type == "session_retired" && doc.RootElement.TryGetProperty("session_id", out var rsidProp))
+                    {
+                        var rsid = rsidProp.GetString() ?? "";
+                        if (!string.IsNullOrEmpty(rsid))
+                        {
+                            if (_lastVerifiedReturn is { } vr && string.Equals(vr.SessionId, rsid, StringComparison.Ordinal))
+                                _lastVerifiedReturn = null;
+                            _ = Dispatcher.BeginInvoke(() =>
+                            {
+                                _playingCrossKind = "";
+                                _crossStage?.Cancel("session_retired");
+                                HideAllQuoteMarks("session_retired", remove: true, onlySessionId: rsid);
+                            });
+                        }
+                    }
                     _ws?.Broadcast(line);
                 }
                 else if (type == "exec_adopt")
@@ -1003,21 +1624,44 @@ internal sealed class AppHost : System.Windows.Application
             var type = root.TryGetProperty("type", out var t) ? t.GetString() : null;
             if (type == "control")
             {
+                bool optionsChanged = false;
                 if (root.TryGetProperty("paused", out var p) && p.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                    _options.Paused = p.GetBoolean();
+                {
+                    bool nv = p.GetBoolean();
+                    if (_options.Paused != nv) { _options.Paused = nv; optionsChanged = true; }
+                }
                 if (root.TryGetProperty("quiet", out var q) && q.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                    _options.Quiet = q.GetBoolean();
+                {
+                    bool nv = q.GetBoolean();
+                    if (_options.Quiet != nv) { _options.Quiet = nv; optionsChanged = true; }
+                }
                 if (root.TryGetProperty("agy_model", out var am) && am.ValueKind == JsonValueKind.String)
-                    _options.AgyModel = NormalizeOptionValue(am.GetString());
+                {
+                    var nv = NormalizeOptionValue(am.GetString());
+                    if (_options.AgyModel != nv) { _options.AgyModel = nv; optionsChanged = true; }
+                }
                 if (root.TryGetProperty("agy_effort", out var ae) && ae.ValueKind == JsonValueKind.String)
-                    _options.AgyEffort = NormalizeOptionValue(ae.GetString(), lowercase: true);
+                {
+                    var nv = NormalizeOptionValue(ae.GetString(), lowercase: true);
+                    if (_options.AgyEffort != nv) { _options.AgyEffort = nv; optionsChanged = true; }
+                }
                 if (root.TryGetProperty("codex_model", out var cm) && cm.ValueKind == JsonValueKind.String)
-                    _options.CodexModel = NormalizeOptionValue(cm.GetString());
+                {
+                    var nv = NormalizeOptionValue(cm.GetString());
+                    if (_options.CodexModel != nv) { _options.CodexModel = nv; optionsChanged = true; }
+                }
                 if (root.TryGetProperty("codex_effort", out var ce) && ce.ValueKind == JsonValueKind.String)
-                    _options.CodexEffort = NormalizeOptionValue(ce.GetString(), lowercase: true);
+                {
+                    var nv = NormalizeOptionValue(ce.GetString(), lowercase: true);
+                    if (_options.CodexEffort != nv) { _options.CodexEffort = nv; optionsChanged = true; }
+                }
                 if (root.TryGetProperty("task_routes", out var trEl) && trEl.ValueKind == JsonValueKind.Object)
+                {
                     ApplyTaskRoutesJson(trEl);
-                SaveOptions();
+                    optionsChanged = true;
+                }
+                if (ShouldSaveOptionsOnControl(optionsChanged))
+                    SaveOptions();
                 Trace("ui", "ui_message", new
                 {
                     msg_type = "control",
@@ -1029,6 +1673,9 @@ internal sealed class AppHost : System.Windows.Application
                     codex_model = _options.CodexModel,
                     codex_effort = _options.CodexEffort,
                     dismiss_opinion_id = root.TryGetProperty("dismiss_opinion_id", out var dop) ? dop.GetString() : null,
+                    clear_discussions = root.TryGetProperty("clear_discussions", out var cd) && cd.ValueKind == JsonValueKind.True,
+                    request_id = root.TryGetProperty("request_id", out var crid) && crid.ValueKind == JsonValueKind.String ? crid.GetString() : null,
+                    session_id = root.TryGetProperty("session_id", out var csid) && csid.ValueKind == JsonValueKind.String ? csid.GetString() : null,
                 });
                 SendToCore(JsonSerializer.Deserialize<object>(json)!);
             }
@@ -1068,6 +1715,14 @@ internal sealed class AppHost : System.Windows.Application
         catch { }
     }
 
+    internal static bool ShouldSaveOptionsOnControl(bool mutatedOptionField) => mutatedOptionField;
+
+    private static string ComputeShortSha256(string text)
+    {
+        var bytes = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text ?? ""));
+        return Convert.ToHexString(bytes)[..12];
+    }
+
     private void ExecuteAdopt(JsonElement el)
     {
         string rid = el.GetProperty("receipt_id").GetString() ?? Guid.NewGuid().ToString("N");
@@ -1075,29 +1730,46 @@ internal sealed class AppHost : System.Windows.Application
         string text = el.GetProperty("text").GetString() ?? "";
         string mode = el.TryGetProperty("mode", out var m) ? (m.GetString() ?? "append") : "append";
         string source = el.TryGetProperty("source", out var srcProp) ? (srcProp.GetString() ?? "opinion") : "opinion";
+        string expectedSid = el.TryGetProperty("session_id", out var sidP) && sidP.ValueKind == JsonValueKind.String ? (sidP.GetString() ?? "") : "";
+        string revision = el.TryGetProperty("revision", out var revP) && revP.ValueKind == JsonValueKind.String ? (revP.GetString() ?? "") : "";
+        string clientReqId = el.TryGetProperty("client_req_id", out var crP) && crP.ValueKind == JsonValueKind.String ? (crP.GetString() ?? "") : "";
         string adoptSid = _activeSessionId;
+        int mySeq = Interlocked.Increment(ref _adoptSeq);
+        _lastVerifiedReturn = null;
+        Dispatcher.BeginInvoke(() =>
+        {
+            _playingCrossKind = "";
+            _crossStage?.Cancel("new_adopt");
+        });
+
+        if (!string.IsNullOrEmpty(expectedSid) && !string.Equals(expectedSid, adoptSid, StringComparison.Ordinal))
+        {
+            EmitReceipt(rid, oid, "adopt", false, false, "当前已切换会话，保留原稿未写入", expectedSid, source, reason: "session_switched", clientReqId: clientReqId, revision: revision);
+            return;
+        }
+
         var swAdopt = Stopwatch.StartNew();
-        Trace("adopt", "adopt_start", new { receipt_id = rid, mode, source, text_len = text.Length, text }, sessionId: adoptSid, opinionId: oid);
+        Trace("adopt", "adopt_start", new { receipt_id = rid, mode, source, text_len = text.Length, text, client_req_id = clientReqId, revision }, sessionId: adoptSid, opinionId: oid);
         Anchor? anchor = _lastAnchor;
         var panel = _overlay?.Handle ?? IntPtr.Zero;
         if (anchor == null)
         {
             Trace("adopt", "adopt_result", new { receipt_id = rid, mode, ok = false, can_undo = false, via_paste = false, rich = false, elapsed_ms = swAdopt.ElapsedMilliseconds, reason = "no_anchor", message = "未定位到目标输入框", text }, sessionId: adoptSid, opinionId: oid);
-            EmitReceipt(rid, oid, "adopt", false, false, "未定位到目标输入框", adoptSid, source);
+            EmitReceipt(rid, oid, "adopt", false, false, "未定位到目标输入框", adoptSid, source, reason: "no_anchor", clientReqId: clientReqId, revision: revision);
             return;
         }
         var fg = NativeBox.GetForegroundWindow();
         if (fg != anchor.Window && !IsOwnOrOverlayWindow(fg))
         {
             Trace("adopt", "adopt_result", new { receipt_id = rid, mode, source, ok = false, can_undo = false, via_paste = false, rich = false, elapsed_ms = swAdopt.ElapsedMilliseconds, reason = "left_window", message = "当前已离开原对话窗口，保留原稿未写入", text }, sessionId: adoptSid, opinionId: oid);
-            EmitReceipt(rid, oid, "adopt", false, false, "当前已离开原对话窗口，保留原稿未写入", adoptSid, source);
+            EmitReceipt(rid, oid, "adopt", false, false, "当前已离开原对话窗口，保留原稿未写入", adoptSid, source, reason: "left_window", clientReqId: clientReqId, revision: revision);
             return;
         }
         if (NativeBox.IsImeComposing(anchor.Window))
         {
             const string imeMsg = "正在输入拼音/选字，请确认上屏后再采纳";
             Trace("adopt", "adopt_result", new { receipt_id = rid, mode, source, ok = false, can_undo = false, via_paste = false, rich = false, elapsed_ms = swAdopt.ElapsedMilliseconds, reason = "ime_composing", message = imeMsg, text }, sessionId: adoptSid, opinionId: oid);
-            EmitReceipt(rid, oid, "adopt", false, false, imeMsg, adoptSid, source, reason: "ime_composing");
+            EmitReceipt(rid, oid, "adopt", false, false, imeMsg, adoptSid, source, reason: "ime_composing", clientReqId: clientReqId, revision: revision);
             return;
         }
         Task.Run(() =>
@@ -1106,7 +1778,7 @@ internal sealed class AppHost : System.Windows.Application
             {
                 const string imeMsg = "正在输入拼音/选字，请确认上屏后再采纳";
                 Trace("adopt", "adopt_result", new { receipt_id = rid, mode, source, ok = false, can_undo = false, via_paste = false, rich = false, elapsed_ms = swAdopt.ElapsedMilliseconds, reason = "ime_composing", message = imeMsg, text }, sessionId: adoptSid, opinionId: oid);
-                EmitReceipt(rid, oid, "adopt", false, false, imeMsg, adoptSid, source, reason: "ime_composing");
+                EmitReceipt(rid, oid, "adopt", false, false, imeMsg, adoptSid, source, reason: "ime_composing", clientReqId: clientReqId, revision: revision);
                 return;
             }
             string reason = "";
@@ -1115,15 +1787,113 @@ internal sealed class AppHost : System.Windows.Application
             {
                 _undoMap[rid] = new UndoEntry(change, adoptSid, oid);
                 string okMsg = mode == "replace" ? "已改写并可撤回" : (source == "completion" ? "已补写并可撤回" : "已追加并可撤回");
+                string draftVer = ComputeShortSha256(change.After);
+                int appStart = Math.Min(change.Before.Length, change.After.Length);
+                int appLen = Math.Max(0, change.After.Length - appStart);
                 Trace("adopt", "adopt_result", new
                 {
                     receipt_id = rid, mode, source, ok = true, can_undo = true,
                     via_paste = change.ViaPaste, rich = change.Rich,
                     elapsed_ms = swAdopt.ElapsedMilliseconds, reason = "", message = okMsg,
                     before = change.Before, after = change.After, text,
+                    client_req_id = clientReqId, revision, draft_version = draftVer,
                 }, sessionId: adoptSid, opinionId: oid);
-                EmitReceipt(rid, oid, "adopt", true, true, okMsg, adoptSid, source);
+                // Synchronous immediate receipt — never blocked on landing locator or animations.
+                EmitReceipt(rid, oid, "adopt", true, true, okMsg, adoptSid, source,
+                    clientReqId: clientReqId, revision: revision, draftVersion: draftVer,
+                    appendedStart: appStart, appendedLength: appLen);
                 Dispatcher.BeginInvoke(() => _overlay?.SetFocusMode(false));
+
+                // Asynchronous graded landing probe (M2). Frontend triggers playCrossThread itself after receiving both events.
+                _ = Task.Run(() =>
+                {
+                    var composerRect = new OverlayWindow.NativeRect
+                    {
+                        Left = change.Next.X,
+                        Top = change.Next.Y,
+                        Right = change.Next.Right,
+                        Bottom = change.Next.Bottom,
+                    };
+                    bool hasComposer = composerRect.Right > composerRect.Left && composerRect.Bottom > composerRect.Top;
+                    bool staleOrCancelled = false;
+                    string cancelReason = "";
+                    if (mySeq != Volatile.Read(ref _adoptSeq) || !string.Equals(adoptSid, _activeSessionId, StringComparison.Ordinal))
+                    {
+                        staleOrCancelled = true;
+                        cancelReason = "superseded";
+                    }
+                    else if (NativeBox.IsImeComposing(change.Next.Window))
+                    {
+                        staleOrCancelled = true;
+                        cancelReason = "ime_composing";
+                    }
+                    else
+                    {
+                        var curFg = NativeBox.GetForegroundWindow();
+                        if (curFg != change.Next.Window && !IsOwnOrOverlayWindow(curFg))
+                        {
+                            staleOrCancelled = true;
+                            cancelReason = "foreground_changed";
+                        }
+                        else
+                        {
+                            var recheck = NativeBox.Resolve(change.Next.Window, read: true, sidebar: true, focused: false, expected: change.Next, out _);
+                            if (recheck == null || !DraftEdit.Same(recheck.Text ?? "", change.Next.Text ?? ""))
+                            {
+                                staleOrCancelled = true;
+                                cancelReason = "draft_edited";
+                            }
+                        }
+                    }
+
+                    List<OverlayWindow.NativeRect> lineRects = new();
+                    bool hasLines = false;
+                    if (!staleOrCancelled)
+                    {
+                        hasLines = DesktopSense.TryFindAppendedLineRects(change.Next.Window, composerRect, text, out lineRects, expectedAnchor: change.Next);
+                    }
+                    var (precision, cancelled, landReason) = CrossWindowStageWindow.ClassifyAdoptLanding(
+                        staleOrCancelled, swAdopt.ElapsedMilliseconds, hasLines, hasComposer);
+                    if (staleOrCancelled && !string.IsNullOrEmpty(cancelReason))
+                        landReason = cancelReason;
+                    if (!cancelled && precision != "none" && mySeq == Volatile.Read(ref _adoptSeq))
+                    {
+                        _lastVerifiedReturn = new VerifiedReturnLanding(
+                            adoptSid, clientReqId, rid, draftVer, change.Next.Text ?? "", change.Next.Window, DateTime.UtcNow);
+                    }
+                    else
+                    {
+                        if (mySeq == Volatile.Read(ref _adoptSeq))
+                            _lastVerifiedReturn = null;
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (string.Equals(_playingCrossKind, "return", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _playingCrossKind = "";
+                                _crossStage?.Cancel(landReason);
+                            }
+                        });
+                    }
+                    double dpiSx = 1.0;
+                    try { Dispatcher.Invoke(() => { if (_overlay != null) dpiSx = _overlay.GetCurrentDpiScale().ScaleX; }); } catch { }
+                    var landingObj = new
+                    {
+                        type = "adopt_landing",
+                        session_id = adoptSid,
+                        opinion_id = oid,
+                        revision,
+                        receipt_id = rid,
+                        client_req_id = clientReqId,
+                        draft_version = draftVer,
+                        precision,
+                        cancelled,
+                        reason = landReason,
+                        composer_rect = hasComposer ? new { left = composerRect.Left, top = composerRect.Top, right = composerRect.Right, bottom = composerRect.Bottom } : null,
+                        line_rects = hasLines ? lineRects.Select(r => new { left = r.Left, top = r.Top, right = r.Right, bottom = r.Bottom }).ToArray() : Array.Empty<object>(),
+                        dpi_scale = dpiSx,
+                    };
+                    _ws?.Broadcast(JsonSerializer.Serialize(landingObj));
+                });
             }
             else
             {
@@ -1133,8 +1903,9 @@ internal sealed class AppHost : System.Windows.Application
                     receipt_id = rid, mode, source, ok = false, can_undo = false,
                     via_paste = false, rich = false,
                     elapsed_ms = swAdopt.ElapsedMilliseconds, reason, message = failMsg, text,
+                    client_req_id = clientReqId, revision,
                 }, sessionId: adoptSid, opinionId: oid);
-                EmitReceipt(rid, oid, "adopt", false, false, failMsg, adoptSid, source);
+                EmitReceipt(rid, oid, "adopt", false, false, failMsg, adoptSid, source, reason: reason, clientReqId: clientReqId, revision: revision);
             }
         });
     }
@@ -1143,6 +1914,15 @@ internal sealed class AppHost : System.Windows.Application
     {
         string rid = el.GetProperty("receipt_id").GetString() ?? "";
         string oid = el.TryGetProperty("opinion_id", out var o) ? (o.GetString() ?? "") : "";
+        _lastVerifiedReturn = null;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (string.Equals(_playingCrossKind, "return", StringComparison.OrdinalIgnoreCase))
+            {
+                _playingCrossKind = "";
+                _crossStage?.Cancel("undo");
+            }
+        });
         var swUndo = Stopwatch.StartNew();
         Trace("adopt", "undo_start", new { receipt_id = rid }, opinionId: oid);
         if (!_undoMap.TryGetValue(rid, out var entry))
@@ -1222,7 +2002,21 @@ internal sealed class AppHost : System.Windows.Application
         });
     }
 
-    private void EmitReceipt(string receiptId, string opinionId, string action, bool ok, bool canUndo, string message, string? sessionId = null, string? source = null, string? reason = null)
+    private void EmitReceipt(
+        string receiptId,
+        string opinionId,
+        string action,
+        bool ok,
+        bool canUndo,
+        string message,
+        string? sessionId = null,
+        string? source = null,
+        string? reason = null,
+        string? clientReqId = null,
+        string? revision = null,
+        string? draftVersion = null,
+        int? appendedStart = null,
+        int? appendedLength = null)
     {
         string sid = sessionId ?? _activeSessionId ?? "";
         if (!_selfTest)
@@ -1239,18 +2033,27 @@ internal sealed class AppHost : System.Windows.Application
                 catch { }
             }
         }
-        object obj;
-        if (!string.IsNullOrEmpty(source) && !string.IsNullOrEmpty(reason))
-            obj = new { type = "receipt", session_id = sid, receipt_id = receiptId, opinion_id = opinionId, action, ok, can_undo = canUndo, message, source, reason };
-        else if (!string.IsNullOrEmpty(source))
-            obj = new { type = "receipt", session_id = sid, receipt_id = receiptId, opinion_id = opinionId, action, ok, can_undo = canUndo, message, source };
-        else if (!string.IsNullOrEmpty(reason))
-            obj = new { type = "receipt", session_id = sid, receipt_id = receiptId, opinion_id = opinionId, action, ok, can_undo = canUndo, message, reason };
-        else
-            obj = new { type = "receipt", session_id = sid, receipt_id = receiptId, opinion_id = opinionId, action, ok, can_undo = canUndo, message };
-        var json = JsonSerializer.Serialize(obj);
+        var dict = new Dictionary<string, object?>
+        {
+            ["type"] = "receipt",
+            ["session_id"] = sid,
+            ["receipt_id"] = receiptId,
+            ["opinion_id"] = opinionId,
+            ["action"] = action,
+            ["ok"] = ok,
+            ["can_undo"] = canUndo,
+            ["message"] = message,
+        };
+        if (!string.IsNullOrEmpty(source)) dict["source"] = source;
+        if (!string.IsNullOrEmpty(reason)) dict["reason"] = reason;
+        if (!string.IsNullOrEmpty(clientReqId)) dict["client_req_id"] = clientReqId;
+        if (!string.IsNullOrEmpty(revision)) dict["revision"] = revision;
+        if (!string.IsNullOrEmpty(draftVersion)) dict["draft_version"] = draftVersion;
+        if (appendedStart.HasValue && appendedLength.HasValue)
+            dict["appended_range"] = new { start = appendedStart.Value, length = appendedLength.Value };
+        var json = JsonSerializer.Serialize(dict);
         _ws?.Broadcast(json);
-        SendToCore(obj);
+        SendToCore(dict);
     }
 
     private bool IsOwnOrOverlayWindow(IntPtr hwnd)
@@ -1317,9 +2120,9 @@ internal sealed class AppHost : System.Windows.Application
         if (_overlay?.IsDragging == true) return;
         var fg = NativeBox.GetForegroundWindow();
         if (fg == IntPtr.Zero || IsOwnOrOverlayWindow(fg)) return;
-        // Pass expected=null so switching windows, platforms, or chats binds cleanly instead of failing against old anchor.
-        var box = NativeBox.Resolve(fg, true, true, false, null, out _);
-        if (box == null)
+        // Decouple window/session binding from composer count so split subagent panes or composer-less views never stall binding.
+        var snap = NativeBox.InspectWindow(fg);
+        if (snap == null)
         {
             bool hostAlive = IsHostWindowPresent(_activeTargetHwnd);
             bool sameTargetFg = fg == _activeTargetHwnd && _activeTargetHwnd != IntPtr.Zero;
@@ -1355,6 +2158,7 @@ internal sealed class AppHost : System.Windows.Application
                 _lastBoundState = false;
                 _lastBoundPlatform = "";
                 _lastBoundTitle = "";
+                _lastBoundSessionId = "";
                 Trace("binding", "window_lost", new { fg = fg.ToInt64() });
             }
             if (_lastImeState)
@@ -1369,52 +2173,55 @@ internal sealed class AppHost : System.Windows.Application
             return;
         }
         _sameTargetEmptySinceUtc = null;
-        bool targetChanged = box.Window != _activeTargetHwnd;
-        _activeTargetHwnd = box.Window;
+        var box = snap.Composer;
+        if (_lastVerifiedReturn is { } vr && (snap.Window != vr.TargetWindow || box == null || !DraftEdit.Same(box.Text ?? "", vr.AfterDisplayText)))
+        {
+            _lastVerifiedReturn = null;
+            if (string.Equals(_playingCrossKind, "return", StringComparison.OrdinalIgnoreCase))
+            {
+                _playingCrossKind = "";
+                Dispatcher.BeginInvoke(() => _crossStage?.Cancel("draft_edited"));
+            }
+        }
+        bool targetChanged = snap.Window != _activeTargetHwnd;
+        _activeTargetHwnd = snap.Window;
         if (targetChanged)
             InvalidateTransientSurfaces(ghostOnly: false, haloReason: "session_switch");
         _lastAnchor = box;
-        if (box.Window != _watchedHwnd)
+        if (snap.Window != _watchedHwnd)
         {
-            _watchedHwnd = box.Window;
-            GetWindowThreadProcessId(box.Window, out uint pid);
-            if (pid != 0) _inputWatcher?.Watch(box.Window, pid);
+            _watchedHwnd = snap.Window;
+            GetWindowThreadProcessId(snap.Window, out uint pid);
+            if (pid != 0) _inputWatcher?.Watch(snap.Window, pid);
         }
         bool wasHidden = _overlay?.IsPanelVisible == false;
         _overlay?.SetPanelVisible(true);
-        _overlay?.TrackTargetWindow(box.Window);
+        _overlay?.TrackTargetWindow(snap.Window);
         if (targetChanged || wasHidden)
             RequestBackdropSample();
 
-        string profile = box.Platform == "Codex" ? (WindowProfile.Resolve(box.Window) ?? ".codex") : "";
-        bool ime = NativeBox.IsImeComposing(box.Window);
-        string title = box.Page ?? "";
-        if (!_lastBoundState || targetChanged || !string.Equals(box.Platform, _lastBoundPlatform, StringComparison.Ordinal) || !string.Equals(title, _lastBoundTitle, StringComparison.Ordinal))
+        string profile = snap.Platform == "Codex" ? (WindowProfile.Resolve(snap.Window) ?? ".codex") : "";
+        bool ime = NativeBox.IsImeComposing(snap.Window);
+        string title = snap.Page ?? "";
+        string sessionId = snap.SessionId ?? "";
+        if (!_lastBoundState || targetChanged
+            || !string.Equals(snap.Platform, _lastBoundPlatform, StringComparison.Ordinal)
+            || !string.Equals(title, _lastBoundTitle, StringComparison.Ordinal)
+            || !string.Equals(sessionId, _lastBoundSessionId, StringComparison.OrdinalIgnoreCase))
         {
             _lastBoundState = true;
-            _lastBoundPlatform = box.Platform ?? "";
+            _lastBoundPlatform = snap.Platform;
             _lastBoundTitle = title;
-            Trace("binding", "window_bound", new { hwnd = box.Window.ToInt64(), platform = box.Platform, title, profile });
+            _lastBoundSessionId = sessionId;
+            Trace("binding", "window_bound", new { hwnd = snap.Window.ToInt64(), platform = snap.Platform, title, session_id = sessionId, profile, has_composer = box != null });
         }
         if (ime != _lastImeState)
         {
             _lastImeState = ime;
-            Trace("binding", "ime_changed", new { ime_composing = ime, platform = box.Platform, hwnd = box.Window.ToInt64() });
+            Trace("binding", "ime_changed", new { ime_composing = ime, platform = snap.Platform, hwnd = snap.Window.ToInt64() });
             _overlay?.PushImeComposing(ime);
         }
-        string sig = $"{box.Platform}|{box.Window}|{title}|{box.Text}|{profile}|{ime}";
-        if (sig == _lastSnapSig) return;
-        _lastSnapSig = sig;
-        SendToCore(new
-        {
-            type = "snapshot",
-            hwnd = box.Window.ToInt64(),
-            platform = box.Platform,
-            title,
-            text = box.Text ?? "",
-            ime_composing = ime,
-            codex_profile = string.IsNullOrEmpty(profile) ? null : profile,
-        });
+        SendSnapshotToCoreIfChanged(snap.Window, snap.Platform, title, sessionId, box?.Text ?? "", profile, ime);
     }
 
     private async Task RunSelfTestAsync()
@@ -1463,8 +2270,8 @@ internal sealed class AppHost : System.Windows.Application
                 pClampRescue.X >= waPrimary.Left && pClampRescue.X + pClampRescue.Width <= waPrimary.Right &&
                 pClampRescue.Y >= waPrimary.Top && pClampRescue.Y + pClampRescue.Height <= waPrimary.Bottom;
 
-            // Verify JS host bridge exposes all v3 APIs (drag/reset/size/readingHeight + quote halo + ghost continuation)
-            var apiCheckJs = "Boolean(window.SecondLookHost && ['startDrag','resetPosition','setSize','requestReadingHeight','highlightQuote','clearHighlight','showGhost','hideGhost'].every(k => typeof window.SecondLookHost[k] === 'function'))";
+            // Verify JS host bridge exposes all v3 APIs (drag/reset/size/readingHeight + quote halo + M1/M3 quote marks & cross-thread + ghost continuation)
+            var apiCheckJs = "Boolean(window.SecondLookHost && ['startDrag','resetPosition','setSize','requestReadingHeight','highlightQuote','clearHighlight','registerQuoteMark','unregisterQuoteMark','playCrossThread','cancelCrossThread','showGhost','hideGhost'].every(k => typeof window.SecondLookHost[k] === 'function'))";
             var dragApiTask = ov.EvalScriptAsync(apiCheckJs);
             string dragApiCheck = await WaitAsync(dragApiTask, TimeSpan.FromSeconds(5)) ? dragApiTask.Result : "false";
             bool hostV3ApisOk = string.Equals(dragApiCheck.Trim(), "true", StringComparison.OrdinalIgnoreCase);
@@ -1717,8 +2524,8 @@ internal sealed class AppHost : System.Windows.Application
                         && trCdx.TryGetProperty("realtime", out _) && trCdx.TryGetProperty("handin", out _)
                         && trCdx.TryGetProperty("draft", out _) && trCdx.TryGetProperty("consult", out _)
                         && mcEl.TryGetProperty("effective_routes", out var erEl) && erEl.ValueKind == JsonValueKind.Object
-                        && catEl.TryGetProperty("AGY", out var agyCat) && agyCat.ValueKind == JsonValueKind.Array
-                        && catEl.TryGetProperty("Codex", out var cdxCat) && cdxCat.ValueKind == JsonValueKind.Array)
+                        && catEl.TryGetProperty("AGY", out var agyCat) && agyCat.ValueKind == JsonValueKind.Array && agyCat.GetArrayLength() > 0
+                        && catEl.TryGetProperty("Codex", out var cdxCat) && cdxCat.ValueKind == JsonValueKind.Array && cdxCat.GetArrayLength() > 0)
                     {
                         var defaultOpt = new V2Options { PlatformTaskRoutes = CreateDefaultPlatformTaskRoutes() };
                         var rtJson = JsonSerializer.Serialize(defaultOpt);
@@ -1898,6 +2705,130 @@ internal sealed class AppHost : System.Windows.Application
             await Task.Delay(120);
             imeGuardOk = imeGuardOk && _jsErrors.Count == imeErrBefore;
 
+            // M0/M1/M2/M3 isolated math & contract assertions (zero desktop interference)
+            var multiView = new OverlayWindow.NativeRect { Left = 0, Top = 0, Right = 1000, Bottom = 800 };
+            var multiComp = new OverlayWindow.NativeRect { Left = 100, Top = 650, Right = 700, Bottom = 780 };
+            var lineCandidates = new[]
+            {
+                new OverlayWindow.NativeRect { Left = 120, Top = 200, Right = 500, Bottom = 224 },
+                new OverlayWindow.NativeRect { Left = 120, Top = 228, Right = 340, Bottom = 252 },
+                new OverlayWindow.NativeRect { Left = 120, Top = 700, Right = 340, Bottom = 724 }, // inside composer -> filtered
+                new OverlayWindow.NativeRect { Left = 120, Top = 900, Right = 340, Bottom = 924 }, // offscreen -> filtered
+            };
+            bool m1LinesOk = DesktopSense.EvaluateQuoteLineRects("测试跨行引用", "测试跨行引用", 1, lineCandidates, multiView, multiComp, out var clippedLines, out var m1Reason)
+                && clippedLines.Count == 2 && m1Reason == ""
+                && !DesktopSense.HaveLineRectsDrifted(clippedLines, new[] { lineCandidates[0], new OverlayWindow.NativeRect { Left = 122, Top = 229, Right = 340, Bottom = 253 } }, 4)
+                && DesktopSense.HaveLineRectsDrifted(clippedLines, new[] { lineCandidates[0], new OverlayWindow.NativeRect { Left = 120, Top = 240, Right = 340, Bottom = 264 } }, 4)
+                && !DesktopSense.EvaluateQuoteLineRects("重复引用", "重复引用", 2, new[] { lineCandidates[0] }, multiView, multiComp, out _, out var ambReason)
+                && ambReason == "ambiguous";
+            var vDesk = new OverlayWindow.NativeRect { Left = 0, Top = 0, Right = 3840, Bottom = 1080 };
+            var stageBox = CrossWindowStageWindow.ComputeMinimalBounds(new System.Windows.Point(200, 300), new System.Windows.Point(900, 420), 56, vDesk);
+            var mappedPhys = CrossWindowStageWindow.ConvertPanelCssToScreenPhys(new OverlayWindow.NativeRect { Left = 1000, Top = 100, Right = 1600, Bottom = 900 }, 1.5, 1.5, 80, 40);
+            bool m3MathOk =
+                stageBox.Left == 144 && stageBox.Top == 244 && stageBox.Right == 956 && stageBox.Bottom == 476
+                && Math.Abs(mappedPhys.X - 1120.0) < 0.01 && Math.Abs(mappedPhys.Y - 160.0) < 0.01
+                && CrossWindowStageWindow.ClassifyAdoptLanding(false, 200, true, true).Precision == "lines"
+                && CrossWindowStageWindow.ClassifyAdoptLanding(false, 200, false, true).Precision == "composer"
+                && CrossWindowStageWindow.ClassifyAdoptLanding(false, 200, false, false).Precision == "none"
+                && CrossWindowStageWindow.ClassifyAdoptLanding(false, 1300, true, true).Cancelled
+                && CrossWindowStageWindow.ClassifyAdoptLanding(true, 100, true, true).Cancelled;
+            bool m0ControlNoWriteOk = !ShouldSaveOptionsOnControl(false) && ShouldSaveOptionsOnControl(true);
+            bool crossGateOk =
+                ShouldAllowCrossThreadPlay("outgoing", false, true, true, false, true, "s1", "s1", markExists: true, markVisible: true, markHasRects: true, markSessionId: "s1", markRevision: "r1", reqRevision: "r1", markBindGen: "bg1", reqBindGen: "bg1")
+                && !ShouldAllowCrossThreadPlay("outgoing", false, true, true, false, true, "s1", "s1", markExists: true, markVisible: true, markHasRects: true, markSessionId: "s1", markRevision: "r1", reqRevision: "r2", markBindGen: "bg1", reqBindGen: "bg1")
+                && !ShouldAllowCrossThreadPlay("outgoing", false, true, true, false, true, "s1", "s1", markExists: true, markVisible: true, markHasRects: true, markSessionId: "s1", markRevision: "r1", reqRevision: "r1", markBindGen: "bg1", reqBindGen: "bg2")
+                && !ShouldAllowCrossThreadPlay("outgoing", false, true, true, true, true, "s1", "s1", markExists: true, markVisible: true, markHasRects: true, markSessionId: "s1", markRevision: "r1", reqRevision: "r1", markBindGen: "bg1", reqBindGen: "bg1")
+                && !ShouldAllowCrossThreadPlay("outgoing", false, true, true, false, false, "s1", "s1", markExists: true, markVisible: true, markHasRects: true, markSessionId: "s1", markRevision: "r1", reqRevision: "r1", markBindGen: "bg1", reqBindGen: "bg1")
+                && ShouldAllowCrossThreadPlay("return", false, true, true, false, true, "s1", "s1", hasVerifiedReturn: true, retSessionId: "s1", retClientReqId: "cr1", reqClientReqId: "cr1", retStillUndoable: true, retAgeMs: 120)
+                && !ShouldAllowCrossThreadPlay("return", false, true, true, false, true, "s1", "s1", hasVerifiedReturn: true, retSessionId: "s1", retClientReqId: "cr1", reqClientReqId: "cr2", retStillUndoable: true, retAgeMs: 120)
+                && !ShouldAllowCrossThreadPlay("return", false, true, true, false, true, "s1", "s1", hasVerifiedReturn: true, retSessionId: "s1", retClientReqId: "cr1", reqClientReqId: "cr1", retStillUndoable: false, retAgeMs: 120)
+                && !ShouldAllowCrossThreadPlay("return", false, true, true, false, true, "s1", "s1", hasVerifiedReturn: true, retSessionId: "s1", retClientReqId: "cr1", reqClientReqId: "cr1", retStillUndoable: true, retAgeMs: 3000);
+            // Continuous hidden scroll stability test: drifting or missing resets timer; only continuous >=380ms settles.
+            List<OverlayWindow.NativeRect>? stPending = null;
+            DateTime? stSince = null;
+            var t0 = new DateTime(2026, 12, 23, 18, 0, 0, DateTimeKind.Utc);
+            var rA = new[] { new OverlayWindow.NativeRect { Left = 10, Top = 100, Right = 200, Bottom = 124 } };
+            var rB = new[] { new OverlayWindow.NativeRect { Left = 10, Top = 140, Right = 200, Bottom = 164 } };
+            bool scrollStableOk =
+                !StepHiddenQuoteStability(true, rA, ref stPending, ref stSince, t0)
+                && !StepHiddenQuoteStability(true, rB, ref stPending, ref stSince, t0.AddMilliseconds(350)) // drifted -> reset timer!
+                && !StepHiddenQuoteStability(true, rB, ref stPending, ref stSince, t0.AddMilliseconds(600)) // only 250ms since rB
+                && !StepHiddenQuoteStability(false, null, ref stPending, ref stSince, t0.AddMilliseconds(700)) // missing -> reset
+                && !StepHiddenQuoteStability(true, rB, ref stPending, ref stSince, t0.AddMilliseconds(800)) // restart timer
+                && StepHiddenQuoteStability(true, rB, ref stPending, ref stSince, t0.AddMilliseconds(1200)); // settled 400ms >= 380ms
+            // Zero-offset UIA Text-node fallback tests (defeats Electron/Chromium FindText offset bug safely)
+            var tnView = new OverlayWindow.NativeRect { Left = 0, Top = 0, Right = 1920, Bottom = 1032 };
+            var tnComp = new OverlayWindow.NativeRect { Left = 200, Top = 860, Right = 1200, Bottom = 1000 };
+            var tnNodesOk = new (string Name, OverlayWindow.NativeRect Rect, bool IsOffscreen)[]
+            {
+                ("随刷新自动执行一次 render 同步台账与上下文索引", new OverlayWindow.NativeRect { Left = 300, Top = 240, Right = 780, Bottom = 262 }, false),
+                ("这是输入框里同一句话", new OverlayWindow.NativeRect { Left = 300, Top = 900, Right = 620, Bottom = 922 }, false),
+                ("离屏历史段落", new OverlayWindow.NativeRect { Left = 300, Top = 1400, Right = 620, Bottom = 1422 }, false),
+                ("重复短句", new OverlayWindow.NativeRect { Left = 300, Top = 300, Right = 420, Bottom = 322 }, false),
+                ("重复短句", new OverlayWindow.NativeRect { Left = 300, Top = 420, Right = 420, Bottom = 442 }, false),
+                ("同节点出现一次短句，然后又同节点出现一次短句", new OverlayWindow.NativeRect { Left = 300, Top = 500, Right = 760, Bottom = 522 }, false),
+            };
+            bool tnFallbackOk =
+                DesktopSense.EvaluateUniqueTextNodeCandidate("随刷新自动执行一次 `render` 同步台账与上下文索引", tnNodesOk, tnView, tnComp, out var tnRects, out var tnR1)
+                && tnRects.Count == 1 && tnRects[0].Top == 240 && tnR1 == ""
+                && !DesktopSense.EvaluateUniqueTextNodeCandidate("重复短句", tnNodesOk, tnView, tnComp, out _, out var tnR2) && tnR2 == "ambiguous"
+                && !DesktopSense.EvaluateUniqueTextNodeCandidate("同节点出现一次短句", tnNodesOk, tnView, tnComp, out _, out var tnR2b) && tnR2b == "ambiguous"
+                && !DesktopSense.EvaluateUniqueTextNodeCandidate("这是输入框里同一句话", tnNodesOk, tnView, tnComp, out _, out var tnR3) && tnR3 == "in_composer"
+                && !DesktopSense.EvaluateUniqueTextNodeCandidate("离屏历史段落", tnNodesOk, tnView, tnComp, out _, out var tnR4) && tnR4 == "offscreen";
+            bool loftM0ToM3Ok = m1LinesOk && m3MathOk && m0ControlNoWriteOk && crossGateOk && scrollStableOk && tnFallbackOk;
+            result["loft_m0_m3_ok"] = loftM0ToM3Ok;
+
+            // Multi-composer binding, AGY Document URL/title fallback, and multi-composer quote exclusion assertions
+            var mainBox = new ComposerBounds(100, 900, 760, 950);
+            var subBox = new ComposerBounds(840, 900, 1500, 950);
+            var subBox2 = new ComposerBounds(1560, 900, 2100, 950);
+            var inlineEditBox = new ComposerBounds(108, 420, 752, 490);
+            bool multiComposerPickOk =
+                NativeBox.SelectPrimaryComposerIndex(Array.Empty<ComposerBounds>()) == -1
+                && NativeBox.SelectPrimaryComposerIndex(new[] { mainBox }) == 0
+                && NativeBox.SelectPrimaryComposerIndex(new[] { mainBox, subBox }) == 0
+                && NativeBox.SelectPrimaryComposerIndex(new[] { subBox, mainBox }) == 1
+                && NativeBox.SelectPrimaryComposerIndex(new[] { subBox2, subBox, mainBox }) == 2
+                && NativeBox.SelectPrimaryComposerIndex(new[] { inlineEditBox, mainBox }) == 1
+                && NativeBox.SelectPrimaryComposerIndex(new[] { subBox, inlineEditBox, mainBox }) == 2;
+            bool agyDocTitleOk =
+                NativeBox.ParseAgyConversationIdFromUrl("http://127.0.0.1:2575/c/960d4e97-90c3-428f-a60f-b2f689022898?tab=1") == "960d4e97-90c3-428f-a60f-b2f689022898"
+                && NativeBox.ParseAgyConversationIdFromUrl("http://127.0.0.1:2575/c/rc~3816e671-76ad-483f-b016-b9e86028b78e-v2~0b61eae3-f8b5-465f-b6d0-d49668ff8493") == null
+                && NativeBox.CleanAgyDocumentTitle("AI QA 武器库与游戏体验层代跑探索 - Standalone - Antigravity", "http://127.0.0.1:2575/c/rc~host~0b61eae3-f8b5-465f-b6d0-d49668ff8493") == "AI QA 武器库与游戏体验层代跑探索"
+                && NativeBox.CleanAgyDocumentTitle("本地会话 - Standalone - Antigravity", "http://127.0.0.1:2575/c/960d4e97-90c3-428f-a60f-b2f689022898") == "本地会话 - Standalone"
+                && NativeBox.CleanAgyDocumentTitle("子Agent卡死反向排查 - Antigravity", "http://127.0.0.1:2575/c/960d4e97-90c3-428f-a60f-b2f689022898") == "子Agent卡死反向排查";
+            var splitComps = new[]
+            {
+                new OverlayWindow.NativeRect { Left = 100, Top = 860, Right = 760, Bottom = 980 },
+                new OverlayWindow.NativeRect { Left = 840, Top = 860, Right = 1500, Bottom = 980 },
+            };
+            var splitNodes = new (string Name, OverlayWindow.NativeRect Rect, bool IsOffscreen)[]
+            {
+                ("主会话聊天正文句", new OverlayWindow.NativeRect { Left = 140, Top = 220, Right = 480, Bottom = 244 }, false),
+                ("主会话输入框草稿", new OverlayWindow.NativeRect { Left = 140, Top = 900, Right = 480, Bottom = 924 }, false),
+                ("子Agent输入框草稿", new OverlayWindow.NativeRect { Left = 880, Top = 900, Right = 1220, Bottom = 924 }, false),
+            };
+            bool multiComposerExcludeOk =
+                DesktopSense.EvaluateUniqueTextNodeCandidate("主会话聊天正文句", splitNodes, tnView, splitComps, out var spRects, out var spR1)
+                && spRects.Count == 1 && spR1 == ""
+                && !DesktopSense.EvaluateUniqueTextNodeCandidate("主会话输入框草稿", splitNodes, tnView, splitComps, out _, out var spR2) && spR2 == "in_composer"
+                && !DesktopSense.EvaluateUniqueTextNodeCandidate("子Agent输入框草稿", splitNodes, tnView, splitComps, out _, out var spR3) && spR3 == "in_composer";
+            bool multiComposerBindingOk = multiComposerPickOk && agyDocTitleOk && multiComposerExcludeOk;
+            result["multi_composer_binding_ok"] = multiComposerBindingOk;
+
+            string dirtyUrl = "https://secondlook.local/index.html?port=51234&token=SECRET_TOK_XYZ";
+            string sFile = OverlayWindow.SanitizeJsErrorFilename(dirtyUrl);
+            string sStack = OverlayWindow.SanitizeJsErrorText($"TypeError: boom\n    at drawSilk ({dirtyUrl}:4161:11)");
+            string sMsg = OverlayWindow.SanitizeJsErrorText($"Failed to load {dirtyUrl} and token=RAW_TOK");
+            bool jsErrSanitizeOk =
+                sFile == "index.html"
+                && !sStack.Contains("SECRET_TOK_XYZ", StringComparison.Ordinal)
+                && !sStack.Contains("port=51234", StringComparison.Ordinal)
+                && sStack.Contains("index.html:4161:11", StringComparison.Ordinal)
+                && !sMsg.Contains("SECRET_TOK_XYZ", StringComparison.Ordinal)
+                && !sMsg.Contains("RAW_TOK", StringComparison.Ordinal);
+            result["js_error_sanitized_ok"] = jsErrSanitizeOk;
+
             var jsErrList = _jsErrors.ToArray();
             bool migratedExists = File.Exists(_optionsV2Path);
             result["ws_connected"] = wsOk;
@@ -1989,7 +2920,7 @@ internal sealed class AppHost : System.Windows.Application
                 && backdropMathOk && backdropLiveToneOk
                 && rotOk && token1 != token2
                 && reconnOk && reg2Ok && badToken403 && badOrigin403 && largeOk
-                && statePreservedAfterReload && draftProofOk && placeholderEmptyOk && imeGuardOk && quoteMatchSafetyOk && v2ModelConfigOk && taskRouteConfigOk && receiptSessionIdOk && traceLogOk
+                && statePreservedAfterReload && draftProofOk && placeholderEmptyOk && imeGuardOk && quoteMatchSafetyOk && loftM0ToM3Ok && multiComposerBindingOk && jsErrSanitizeOk && v2ModelConfigOk && taskRouteConfigOk && receiptSessionIdOk && traceLogOk
                 && migratedExists && jsErrList.Length == 0;
             result["all_ok"] = allOk;
             exitCode = allOk ? 0 : 1;
@@ -2204,6 +3135,8 @@ internal sealed class AppHost : System.Windows.Application
         _inputGuard?.Dispose();
         _inputGuard = null;
         try { _quoteHalo?.Close(); } catch { }
+        try { _quoteMarkLayer?.Close(); } catch { }
+        try { _crossStage?.Close(); } catch { }
         _inputWatcher?.Dispose();
         _inputWatcher = null;
         if (!_selfTest && _overlay?.Handle is { } h && h != IntPtr.Zero)

@@ -896,6 +896,21 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side #historyMark{transition:transform .26s var(--ease)}
 .host #stage #side #turnHome{background:none;cursor:default}
 .host #stage #side #turnHome:is(:hover,:focus-visible) b{color:var(--accent);text-shadow:0 0 7px var(--trace)}
+.host #stage #side .by #clearDiscussion{
+ flex:none;align-self:flex-start;padding:0 2px;min-height:24px;min-width:7.5em;
+ color:var(--quiet-ink);font-size:12px;line-height:1.6;white-space:nowrap;
+ text-align:right;background:none;opacity:0;pointer-events:none;transition:opacity .2s,color .18s
+}
+.host #stage #side .by #clearDiscussion[hidden]{display:none}
+.host #stage #side .by:is(:hover,:focus-within) #clearDiscussion,
+.host #stage #side .by #clearDiscussion:is(.glimpse,.confirming,.pending){
+ opacity:1;pointer-events:auto
+}
+.host #stage #side .by #clearDiscussion:is(:hover,:focus-visible){color:var(--accent)}
+.host #stage #side .by #clearDiscussion.confirming{color:color-mix(in srgb,#e26349 75%,var(--body))}
+.host #stage #side .by #clearDiscussion:disabled{color:var(--muted);cursor:default}
+.host #stage #side .by #discussionResult{font-size:12px;line-height:24px;color:var(--quiet-ink);white-space:nowrap}
+.host #discussionResult:empty,.host body:not(.talking) #discussionResult{display:none}
 .host #stage #side #reading #headline[aria-controls]{cursor:auto}
 .host #stage #side #reading #headline[aria-controls]:is(:hover,:focus-visible){text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 36%,transparent);text-underline-offset:4px}
 .host #stage #side #reading.card #actions:has(#meta:empty):has(#other[hidden]):not(:has(>#nextSummary)){display:none}
@@ -1662,9 +1677,129 @@ function resetReading(){
  for(const el of [focusLine,headLine,prose])el.classList.remove('unfolding');
  c('rest',true);c('attentive',false);lastPoint=null
 }
+// The host owns screen geometry. Keep panel coordinates in CSS pixels and
+// never derive an editor position from the window dimensions or draft text.
+const marks=new Map();
+let flight=null,landing=null;
+const validRect=r=>r&&[r.left,r.top,r.right,r.bottom].every(Number.isFinite)&&
+ r.right>r.left&&r.bottom>r.top;
+function canFly(){
+ return !reduced.matches&&!asleep&&!ime.local&&!ime.away&&!hostComposing()&&
+  !paused&&!N.status.quiet&&N.bound&&N.connected&&typeof api?.playCrossThread==='function'
+}
+function stopFlight(reason){
+ if(!flight)return;
+ clearTimeout(flight.timer);flight=null;
+ if(attention)attention.end=performance.now();
+ api?.cancelCrossThread?.(reason)
+}
+function resetJourney(reason){
+ stopFlight(reason);landing=null;
+ if(N.pending?.action==='adopt')N.pending.cancelled=true
+}
+function playFlight(spec){
+ stopFlight('replace');
+ const run=flight={spec};
+ run.timer=setTimeout(()=>{if(flight===run){flight=null;api.cancelCrossThread?.('elapsed')}},spec.duration_ms+100);
+ api.playCrossThread({...spec,session_id:N.sessionId,colors:['#76befd','#8674f5','#baa2ff'],reduced_motion:false})
+}
+function dropMark(id,reason){
+ const mark=marks.get(id);
+ if(!mark)return;
+ marks.delete(id);
+ if(flight?.spec.kind==='outgoing'&&flight.spec.opinion_id===id)stopFlight(reason);
+ if(quoteZone?.id===id){clearTimeout(quoteHover);quoteZone=null;dimSource()}
+ api.unregisterQuoteMark({opinion_id:id,session_id:mark.spec.session_id,reason})
+}
+function clearMarks(reason){
+ for(const id of marks.keys())dropMark(id,reason)
+}
+function syncMarks(freshId){
+ if(!api?.registerQuoteMark||!api.unregisterQuoteMark)return;
+ if(!N.sessionId||!N.bound||paused||N.status.quiet||asleep||hostComposing()||ime.away||ime.local){
+  clearMarks('inactive');resetJourney('inactive');return
+ }
+ const active=new Map();
+ for(const item of ranked()){
+  if(item.origin!=='main'||item.archived||!item.opinion_id||!item.revision||!Array.isArray(item.quotes))continue;
+  const quotes=item.quotes.filter(q=>typeof q==='string'&&q.trim());
+  if(!quotes.length)continue;
+  const spec={platform:N.platform,session_id:N.sessionId,turn_id:item.turn_id||'',
+   opinion_id:item.opinion_id,revision:item.revision,quote:quotes[0],quotes,play_outgoing:false};
+  active.set(item.opinion_id,{spec,key:JSON.stringify(spec)})
+ }
+ for(const [id,entry] of marks)if(active.get(id)?.key!==entry.key)dropMark(id,'invalidated');
+ for(const [id,entry] of active){
+  if(marks.has(id))continue;
+  entry.spec.bind_gen=crypto.randomUUID();
+  entry.flyUntil=id===freshId&&canFly()&&!has('talking')&&tapLog.hidden?performance.now()+1600:0;
+  marks.set(id,entry);api.registerQuoteMark(entry.spec)
+ }
+}
+function markPresence(info){
+ const mark=marks.get(info.opinion_id);
+ if(!mark||info.session_id!==N.sessionId||info.revision!==mark.spec.revision||
+    (info.turn_id&&info.turn_id!==mark.spec.turn_id))return false;
+ if(info.bind_gen!==mark.spec.bind_gen)return false;
+ const fly=mark.flyUntil>performance.now();
+ mark.flyUntil=0;
+ if(!info.visible||info.scrolling){
+  if(flight?.spec.kind==='outgoing'&&flight.spec.opinion_id===info.opinion_id)stopFlight('source_hidden');
+  return true
+ }
+ const line=info.rects?.at(-1);
+ if(!fly||info.reverified||!validRect(line)||!canFly()||!silkPose||!tapLog.hidden||
+    has('talking')||s.folded||tap||flight?.spec.kind==='return')return true;
+ const {cx,cy,scaleX,scaleY}=silkPose,box=$('#silk').getBoundingClientRect();
+ const left=motion.dx<=0,dir=left?-1:1;
+ const inset=Math.min(44*(info.dpi_scale||1),.8*(line.right-line.left));
+ const to_panel_css={x:box.left+cx+dir*scaleX*1.12,y:box.top+cy+.18*scaleY};
+ const from_screen={x:left?line.right-inset:line.left+inset,y:line.bottom};
+ playFlight({kind:'outgoing',opinion_id:info.opinion_id,revision:info.revision,
+  bind_gen:mark.spec.bind_gen,from_screen,to_panel_css,duration_ms:1750});
+ attention={t:performance.now()-280,direction:left?Math.PI:0,weight:1};
+ wake(2350);
+ return true
+}
+function clickOrigin(slot,point){
+ const rows=Array.from(slot.querySelector('.phrase')?.getClientRects()||[]).filter(validRect);
+ const r=rows.find(r=>point&&point.y>=r.top&&point.y<=r.bottom)||rows.at(-1);
+ if(!r)return point;
+ return {x:point?.x??(r.left+r.right)/2,y:point?.y??(r.top+r.bottom)/2,
+  row_left:r.left,row_top:r.top,row_right:r.right,row_bottom:r.bottom}
+}
+function receiveLanding(p){
+ const pending=N.pending;
+ if(pending?.req&&pending.req===p.client_req_id&&p.session_id===N.sessionId&&
+    pending.id===p.opinion_id&&pending.revision===p.revision){
+  if(p.cancelled)pending.cancelled=true;
+  else pending.early=p;
+  return
+ }
+ const w=landing;
+ if(!w||p.session_id!==N.sessionId||p.client_req_id!==w.req||p.opinion_id!==w.id||
+    p.revision!==w.revision||p.receipt_id!==w.rid||p.draft_version!==w.version)return;
+ if(p.cancelled){
+  if(flight?.spec.client_req_id===w.req)stopFlight('landing_cancelled');
+  landing=null;return
+ }
+ if(w.played||!canFly()||performance.now()-w.at>1200)return;
+ w.played=true;
+ // End on the first verified row of newly written text. With no row,
+ // stop at a verified composer edge. A missing target never starts a flight.
+ const r=p.precision==='lines'?p.line_rects?.[0]:p.precision==='composer'?p.composer_rect:null;
+ if(!validRect(r))return;
+ const to_screen=p.precision==='lines'?
+  {x:r.left+Math.min((r.right-r.left)*.44,38*(p.dpi_scale||1)),y:r.bottom}:
+  {x:motion.dx>0?r.left:r.right,y:(r.top+r.bottom)/2};
+ playFlight({kind:'return',client_req_id:w.req,opinion_id:w.id,revision:w.revision,
+  from_panel_css:{x:w.origin.x,y:w.origin.y},to_screen,duration_ms:940})
+}
 let quoteZone=null,quoteHover=0,originDwell=0;
 function setQuotePresence(info){
- if(!live||!info||!N.bound||asleep||!tapLog.hidden||tap?.passing)return;
+ if(!live||!info||!N.bound||asleep)return;
+ if(api?.registerQuoteMark&&!markPresence(info))return;
+ if(!tapLog.hidden||tap?.passing||has('talking')||s.folded)return;
  if(info.session_id&&info.session_id!==JSON.parse(N.key)[1])return;
  if(holdingTap()){
   if(quoteZone?.id===info.opinion_id&&(!info.hovered||info.scrolling||!info.visible)){
@@ -1677,8 +1812,9 @@ function setQuotePresence(info){
  const same=quoteZone?.id===record.opinion_id&&quoteZone?.revision===record.revision;
  const visible=!!info.visible&&!info.scrolling,hovered=visible&&!!info.hovered;
  if(same&&quoteZone.visible===visible&&quoteZone.hovered===hovered)return;
- if(record.opinion_id!==N.item?.opinion_id&&!hovered)return;
+ if(record.opinion_id!==N.item?.opinion_id&&!hovered&&!same)return;
  clearTimeout(quoteHover);quoteZone={id:record.opinion_id,revision:record.revision,visible,hovered};
+ paceJudgments();
  if(!visible){
   dimSource();clearQuote();cancelDwell();if(has('expanded')&&!reading.matches(':hover'))retreat();
   wake();return
@@ -1690,9 +1826,10 @@ function setQuotePresence(info){
    const item=ranked().find(o=>o.opinion_id===record.opinion_id&&o.revision===record.revision);
    if(!item)return;
    if(N.item?.opinion_id!==item.opinion_id){
-    N.chosen=item.opinion_id;N.item=item;clearQuote();liveRender()
+    N.chosen=item.opinion_id;N.item=item;clearQuote();handover()
    }
-   if(!quoteKey)requestQuote()
+   if(api?.registerQuoteMark)shine();
+   else if(!quoteKey)requestQuote()
   },300)
  }else{
   if(same&&N.item?.opinion_id===record.opinion_id&&!N.status.editor_has_text&&!quoteKey)requestQuote(true);
@@ -1953,6 +2090,7 @@ window.addEventListener('blur',()=>{cancelDwell();spring.tx=spring.ty=0;clearGho
 document.onkeydown=e=>{
  if(e.isComposing||ime.local||composing||e.keyCode===229)return;
  if(e.key==='Escape'){
+  if(live&&clearConfirm){cancelClearConfirm();return}
   cancelDwell();cancelPreview();
   if(live){if(!tapLog.hidden)openTapLog(false);else if(has('talking'))liveClose();else if(has('expanded'))setDetail(false);else{s.folded=!s.folded;liveRender()}return}
   if(!$('#platformMenu').hidden)$('#platform').click();
@@ -2013,6 +2151,7 @@ function hostComposing(){return ime.presence??ime.snapshot}
 function restoreImePanel(){
  clearTimeout(ime.returnTimer);
  ime.returnTimer=0;ime.away=false;c('imeAway',false);
+ syncMarks();
  showReviewNotice();reportBounds();layoutReading();paintTap();wake(520)
 }
 function syncIme(){
@@ -2041,11 +2180,11 @@ function resetIme(){
 function bindIme(){
  const start=()=>{
   if(ime.local||!has('talking'))return;
-  ime.local=true;syncIme();updateComposer()
+  ime.local=true;syncIme();syncMarks();updateComposer()
  };
  const end=()=>{
   if(!ime.local)return;
-  ime.local=false;syncIme();updateComposer();
+  ime.local=false;syncIme();syncMarks();updateComposer();
   requestAnimationFrame(()=>{
    if(!ime.local&&has('talking')){grow(question);renderConsult();layoutReading();report()}
   })
@@ -2131,6 +2270,7 @@ function settleConversation(){
 }
 function engageConversation(){
  stopLeave();conversation.peek=conversation.away=false;
+ syncClearDiscussion();
  $('#turnHome').setAttribute('aria-label','返回实时观察');
  api?.focus(true);question.focus({preventScroll:true});motion.glowFor=140;wake()
 }
@@ -2828,6 +2968,9 @@ other.addEventListener('pointerleave',()=>{clearTimeout(swapDelay);swapLock=fals
 other.onpointerdown=()=>clearTimeout(swapDelay);
 other.onclick=()=>{clearTimeout(swapDelay);cycleItem()};
 function liveReset(keepFocus=false,key=''){
+ clearMarks('session_reset');resetJourney('session_reset');attention=null;
+ if(pendingClear()?.accepted)finishClear(N.key);
+ resetClearDiscussion();
  stopInk();cancelPhrase();
  for(const a of viewMotion)a.cancel();viewMotion=[];$('#turnHome').setAttribute('aria-expanded','false');$('#turnHome').setAttribute('aria-label','和另想讨论');
  resetSequence(key);
@@ -2836,7 +2979,7 @@ function liveReset(keepFocus=false,key=''){
  reviewTop=null;
  clearTimeout(quoteHover);quoteZone=null;
  clearQuote();ambientRisk=false;
- if(N.key)hostDrafts.set(N.key,{text:question.value,thread:N.thread});
+ if(N.key)hostDrafts.set(N.key,{text:question.value,thread:N.thread,hadHistory:hasDiscussions()});
  if(has('talking')&&!keepFocus&&!conversation.peek&&!conversation.away)api?.focus(false);
  stopLeave();stopJoin();conversation.away=conversation.peek=false;
  $('#threadOrigin').replaceChildren();$('#threadTitle').replaceChildren();
@@ -2892,8 +3035,17 @@ function liveAdopt(token,point,slot){
     t.text!==token.text||slot.textContent!==t.text){
   notice('建议已更新，请重新核对');return
  }
- if(sendLive({type:'adopt',mode:'append',opinion_id:t.id,expected_revision:t.revision,expected_text:t.text})){
-  N.pending={action:'adopt',key:t.key,id:t.id,revision:t.revision};liveMeta();sendInk(point)
+ const msg={type:'adopt',mode:'append',opinion_id:t.id,expected_revision:t.revision,expected_text:t.text};
+ if(api?.playCrossThread){
+  msg.client_req_id=crypto.randomUUID();
+  msg.origin_click=clickOrigin(slot,point)
+ }
+ if(sendLive(msg)){
+  resetJourney('adopt');
+  N.pending={action:'adopt',key:t.key,id:t.id,revision:t.revision,req:msg.client_req_id,
+   origin:msg.origin_click,at:performance.now(),cancelled:!canFly()};
+  liveMeta();
+  if(!msg.client_req_id)sendInk(point)
  }
 }
 // Commit on release. A drag, long press or changed suggestion is never an adoption.
@@ -2940,6 +3092,7 @@ const draftResult=$('#draftResult');
 function liveUndo(last){
  if(N.pending||hostComposing()||last!==N.writes.at(-1)||!last.canUndo)return;
  if(sendLive({type:'undo',receipt_id:last.rid,opinion_id:last.id})){
+  resetJourney('undo');
   N.pending={action:'undo',id:last.id,key:N.key,rid:last.rid};liveMeta()
  }
 }
@@ -3083,6 +3236,128 @@ function formatReply(el,text,streaming){
  el.replaceChildren(out)
 }
 let submittedQuestion=null,consultPosition=null,cardPosition=null;
+// Clear belongs to an explicitly opened discussion. Reading a preview never arms it.
+const clearDiscussion=document.createElement('button');
+const discussionResult=document.createElement('span');
+// A receipt can be broadcast after a WebView reload. Session identity alone
+// cannot distinguish that operation from a retry in the new document.
+const clearing=new Map();
+let clearConfirm=null,confirmTimer=0,glimpseTimer=0,resultTimer=0;
+function pendingClear(){return clearing.get(N.key)}
+function finishClear(key){
+ clearTimeout(clearing.get(key)?.timer);
+ clearing.delete(key)
+}
+function hasDiscussions(){return N.discussions.some(t=>t.messages?.length)}
+function cancelClearConfirm(){
+ clearTimeout(confirmTimer);
+ if(!clearConfirm)return;
+ clearConfirm=null;syncClearDiscussion()
+}
+function resetClearDiscussion(){
+ clearTimeout(resultTimer);discussionResult.textContent='';
+ clearTimeout(glimpseTimer);clearTimeout(confirmTimer);
+ clearConfirm=null;
+ clearDiscussion.hidden=true;clearDiscussion.className=''
+}
+function syncClearDiscussion(){
+ const clearPending=pendingClear();
+ question.setAttribute('aria-busy',String(consultBusy()||!!clearPending));
+ const show=has('talking')&&!conversation.peek&&N.bound&&hasDiscussions()&&!!N.sessionId;
+ const busy=!!clearPending||[...clearing.values()].some(r=>r.session===N.sessionId)||
+  !N.connected||ime.local||hostComposing()||ime.away||asleep||
+  !!submittedQuestion||N.active.size>0||N.thinking;
+ if(clearConfirm&&(!show||busy||clearConfirm.key!==N.key||clearConfirm.history!==JSON.stringify(N.discussions))){
+  clearTimeout(confirmTimer);clearConfirm=null
+ }
+ const glimpse=show&&clearDiscussion.hidden;
+ clearDiscussion.hidden=!show;
+ if(show||!has('talking'))discussionResult.textContent='';
+ if(!show)return;
+ if(glimpse){
+  clearTimeout(glimpseTimer);clearDiscussion.classList.add('glimpse');
+  glimpseTimer=setTimeout(()=>clearDiscussion.classList.remove('glimpse'),2600)
+ }
+ clearDiscussion.disabled=busy;
+ clearDiscussion.classList.toggle('confirming',!!clearConfirm);
+ clearDiscussion.classList.toggle('pending',!!clearPending);
+ const label=clearPending?.slow?'等待清空结果…':clearPending?'正在清空…':clearConfirm?'确认清空？':'清空本会话讨论';
+ if(clearDiscussion.textContent!==label)clearDiscussion.textContent=label;
+ clearDiscussion.setAttribute('aria-label',clearConfirm?'确认清空本会话讨论':label)
+}
+function bindClearDiscussion(){
+ const button=clearDiscussion;
+ button.type='button';button.id='clearDiscussion';button.hidden=true;
+ discussionResult.id='discussionResult';discussionResult.setAttribute('role','status');
+ byline.append(button,discussionResult);
+ button.onmousedown=e=>e.preventDefault();
+ button.onkeydown=e=>{if(e.repeat)e.preventDefault()};
+ button.onclick=e=>{
+  if(e.detail>1||e.button||e.ctrlKey||e.metaKey||e.altKey||e.shiftKey)return;
+  syncClearDiscussion();
+  if(button.hidden||button.disabled||selectingText())return;
+  if(!clearConfirm){
+   clearConfirm={key:N.key,session:N.sessionId,history:JSON.stringify(N.discussions)};
+   confirmTimer=setTimeout(cancelClearConfirm,4500);
+   syncClearDiscussion();return
+  }
+  const target=clearConfirm;
+  cancelClearConfirm();
+  const request={session:target.session,id:crypto.randomUUID()};
+  if(!sendLive({type:'control',clear_discussions:true,session_id:request.session,request_id:request.id})){
+   notice('未能发送清空请求');return
+  }
+  clearing.set(target.key,request);syncClearDiscussion();
+  request.timer=setTimeout(()=>{
+   request.slow=true;
+   if(pendingClear()===request)syncClearDiscussion()
+  },10000)
+ };
+ document.addEventListener('pointerdown',e=>{if(e.target!==button)cancelClearConfirm()},true);
+ document.addEventListener('focusin',e=>{if(e.target!==button)cancelClearConfirm()});
+ question.addEventListener('input',cancelClearConfirm);
+ window.addEventListener('blur',cancelClearConfirm);
+ document.addEventListener('visibilitychange',cancelClearConfirm)
+}
+function clearDiscussionReceipt(packet){
+ const match=[...clearing].find(([,request])=>request.session===packet.session_id&&request.id===packet.request_id);
+ if(!match)return;
+ const [key,request]=match;
+ if(key!==N.key){finishClear(key);syncClearDiscussion();return}
+ // Only the authoritative state may remove messages or rotate the thread.
+ if(request.accepted)return;
+ if(packet.ok){request.accepted=true;return}
+ finishClear(key);syncClearDiscussion();
+ notice(packet.message||'讨论未清空，请稍后重试')
+}
+function clearedHistory(){
+ const requested=pendingClear()?.accepted;
+ finishClear(N.key);
+ resetClearDiscussion();
+ submittedQuestion=null;consultPosition=null;lastReadout='';N.active.clear();N.selected=null;
+ N.thread=has('talking')?crypto.randomUUID():'';
+ hostDrafts.delete(N.key);
+ $('#messages').replaceChildren();
+ if(has('talking')){
+  stopReading();manualReading=false;passage.scrollTop=0;
+  if(document.activeElement===clearDiscussion)question.focus({preventScroll:true})
+ }
+ if(requested&&has('talking')){
+  discussionResult.textContent='讨论已清空';
+  resultTimer=setTimeout(()=>{discussionResult.textContent=''},2000)
+ }
+}
+function retireSession(packet){
+ if(!packet.session_id||!packet.platform||packet.reason!=='idle_timeout')return;
+ const key=JSON.stringify([packet.platform,packet.session_id]);
+ if(key===N.key)return; // The foreground binding cannot be retired by an idle event.
+ finishClear(key);
+ for(const cache of [tapBooks,finishedBySession,visits])cache.delete(key);
+ // An unsent edit belongs to the user. Detach it from the retired thread.
+ const draft=hostDrafts.get(key)?.text;
+ if(draft)hostDrafts.set(key,{text:draft,thread:''});
+ else hostDrafts.delete(key)
+}
 function currentDiscussion(){
  return N.discussions.find(t=>t.thread_id===N.thread)?.messages||[]
 }
@@ -3090,7 +3365,7 @@ function consultBusy(){
  return !!submittedQuestion||N.active.has(N.thread)||(N.thinking&&currentDiscussion().at(-1)?.role==='user')
 }
 function updateComposer(){
- question.setAttribute('aria-busy',String(consultBusy()))
+ syncClearDiscussion()
 }
 function startLatestTurn(){
  const start=$$('#messages .bubble').at(-1);
@@ -3172,9 +3447,12 @@ function liveState(msg){
   if(!asleep)rememberVisible();returnRoom();liveReset(!!msg.status?.ime_composing,key);N.key=key;bindTapBook(key);hostTone='';
   const saved=hostDrafts.get(key);paintTone();question.value=s.q=saved?.text||'';N.thread=saved?.thread||''
  }
+ N.platform=session.platform;N.sessionId=typeof session.id==='string'?session.id.trim():'';
  N.bound=!!key;N.status=msg.status||{};readEnvironment(N.status);readEnvironment(msg);paused=!!N.status.paused;N.thinking=!!N.status.thinking;
  ime.snapshot=!!N.status.ime_composing;syncIme();
+ const hadHistory=changed?hostDrafts.get(key)?.hadHistory:hasDiscussions();
  N.records=N.bound?msg.opinions||[]:[];N.discussions=N.bound?msg.discussions||[]:[];
+ if((hadHistory||pendingClear())&&Array.isArray(msg.discussions)&&!hasDiscussions())clearedHistory();
  if(submittedQuestion&&currentDiscussion().slice(submittedQuestion.after).some(
     m=>m.role==='user'&&m.content===submittedQuestion.text))submittedQuestion=null;
  const event=msg.last_event,eventKey=JSON.stringify(event||null);
@@ -3195,6 +3473,7 @@ function liveState(msg){
  N.lastEvent=eventKey;
  for(const [id,r] of N.thoughts)if(r.done||!N.thinking)N.thoughts.delete(id);
  for(const [id,r] of N.active)if(r.done||!N.thinking)N.active.delete(id);
+ syncClearDiscussion();
  readTaps(changed);
  const available=new Set(ranked().map(versionKey));
  if(!available.has(sequence.pin)||event?.priority==='risk')sequence.pin='';
@@ -3202,6 +3481,7 @@ function liveState(msg){
   cancelTap();if(!tapLog.hidden)openTapLog(false)
  }
  selectLiveItem();
+ syncMarks(fresh?event.opinion_id:null);
  if(hostComposing()||N.status.quiet||paused||!N.item||quoteKey&&!quoteKey.includes(JSON.stringify(N.item.revision)))clearQuote();
  // Preserve the expanded evidence and scroll offset through candidate selection.
  if(fresh&&event.opinion_id===N.item?.opinion_id&&!streamed&&!paused&&!N.status.quiet&&!has('talking'))discovery();
@@ -3267,6 +3547,7 @@ function changeView(talking){
 function liveConsult(peek=false){
  stopJoin();peek=peek===true;
  if(hostComposing()||ime.local)return;
+ clearTimeout(quoteHover);quoteZone=null;
  if(ime.away)resetIme();
  if(!N.bound||paused){notice(paused?'另想已暂停':'请先绑定会话');api?.focus(false);return}
  if(!tapLog.hidden)openTapLog(false);
@@ -3293,6 +3574,7 @@ function liveConsult(peek=false){
  layoutReading();reportBounds();if(!peek)engageConversation()
 }
 function liveClose(passive=false){
+ cancelClearConfirm();
  stopLeave();stopJoin();
  const release=!passive&&!conversation.peek&&!conversation.away;
  conversation.peek=conversation.away=false;
@@ -3300,6 +3582,7 @@ function liveClose(passive=false){
  if(has('talking'))consultPosition={top:passage.scrollTop,tag:lastReadout,manual:manualReading};
  stopReading();manualReading=false;passage.removeAttribute('tabindex');
  if(has('talking'))changeView(false);
+ syncClearDiscussion();
  N.selected=null;if(release)api?.focus(false);reading.scrollTop=passage.scrollTop=0;liveRender();
  // Only restore a surviving revision. Never override a newer decision or request a new highlight.
  if(cardPosition&&cardPosition.key===readingKey&&reading.classList.contains('card')&&!isLight(N.item)){
@@ -3309,7 +3592,7 @@ function liveClose(passive=false){
  cardPosition=null;reportBounds()
 }
 function liveAsk(){
- if(ime.local||hostComposing())return;
+ if(ime.local||hostComposing()||pendingClear())return;
  const prompt=question.value.trim();
  if(!prompt||!N.bound||paused||!has('talking')||!N.thread||consultBusy())return;
  const angle='free';
@@ -3320,9 +3603,12 @@ function liveAsk(){
 }
 function receive(packet){
  if(packet.type==='state')liveState(packet);
+ else if(packet.type==='session_retired')retireSession(packet);
+ else if(packet.type==='adopt_landing')receiveLanding(packet);
  else if(packet.type==='stream')liveDelta(packet);
  else if(packet.type==='receipt'){
-  if(packet.action==='review_draft')reviewNotice(packet);
+  if(packet.action==='clear_discussions')clearDiscussionReceipt(packet);
+  else if(packet.action==='review_draft')reviewNotice(packet);
   else if(packet.action==='adopt'||packet.action==='undo')receiveWrite(packet)
  }
 }
@@ -3335,6 +3621,7 @@ function receiveWrite(packet){
   if(!packet.session_id||packet.reason==='completion_removed')return
  }else{
   if(!pending||pending.key!==N.key||pending.id!==id||pending.action!==packet.action)return;
+  if(pending.req&&packet.client_req_id!==pending.req)return;
   if(pending.action==='undo'&&pending.rid!==rid)return
  }
  if(packet.action==='adopt'&&rid&&N.received.has(rid))return;
@@ -3348,7 +3635,13 @@ function receiveWrite(packet){
     canUndo:!!rid&&packet.can_undo===true});
    if(N.writes.length>12)N.writes.shift();
    const label=completion?'已补写':'已追加到草稿';
-   receivedDraft(label);
+   if(!completion&&pending.req&&pending.origin&&!pending.cancelled&&rid&&packet.draft_version&&
+      packet.revision===pending.revision&&canFly()){
+    landing={...pending,rid,version:packet.draft_version};
+    if(pending.early)receiveLanding(pending.early)
+   }
+   if(!completion&&pending.req)$('#receiptStatus').textContent=label;
+   else receivedDraft(label);
    if(!N.writes.at(-1).canUndo)notice(packet.message||label)
   }else{
    N.writes=N.writes.filter(w=>w.rid!==rid);
@@ -3373,7 +3666,7 @@ function connectHost(){
  $('#titleRest').onclick=()=>{if(!has('talking')&&tap?.ai&&holdingTap())openTapLog(true,tap.row)};
  $('#messages').insertAdjacentHTML('beforebegin','<div id="threadOrigin"></div>');
  question.placeholder=' ';question.setAttribute('aria-description','回车发送，Shift 加回车换行');
- bindConversation();
+ bindConversation();bindClearDiscussion();
  document.addEventListener('selectionchange',()=>{
   if(has('talking')&&!selectingText())renderConsult()
  });
@@ -3385,7 +3678,14 @@ function connectHost(){
  for(const node of [reading,draftResult,silkZone,$('#askBox'),$('#notice')])regions.observe(node,{box:'border-box'});
  const layout=new ResizeObserver(()=>{layoutReading();paintTap()});
  for(const node of [reading,overview,passage,focusLine,headLine,lead,tip,meta,other,$('#threadTitle'),$('#messages')])layout.observe(node);
- new ResizeObserver(arrangeFocus).observe(byline);
+ // Changing the row's display mode while delivering its own size notification
+ // causes an undelivered ResizeObserver update. Only width affects wrapping.
+ let bylineWidth=-1,focusFrame=0;
+ new ResizeObserver(([entry])=>{
+  if(entry.contentRect.width===bylineWidth)return;
+  bylineWidth=entry.contentRect.width;
+  if(!focusFrame)focusFrame=requestAnimationFrame(()=>{focusFrame=0;arrangeFocus()})
+ }).observe(byline);
  reading.addEventListener('scroll',softenEdges,{passive:true,capture:true});
  for(const event of ['wheel','touchstart','keydown'])reading.addEventListener(event,manualRead,{passive:true});
  // Pause for active reading, then resume even if the cursor remains parked on the panel.
@@ -3445,6 +3745,7 @@ function connectHost(){
  ws.onmessage=e=>{let msg;try{msg=JSON.parse(e.data)}catch{return}receive(msg)};
  ws.onclose=()=>{
   if(ws!==N.socket)return;
+  for(const key of clearing.keys())finishClear(key);
   liveReset();N.key='';bindTapBook('');N.bound=N.connected=false;paused=false;liveRender();statusText('连接已断开');report()
  }
 }
@@ -3488,7 +3789,7 @@ function setPresence(p){
  if(typeof p?.ime_composing==='boolean'&&p.ime_composing!==ime.presence){
   const was=hostComposing();ime.presence=p.ime_composing;
   if(was!==hostComposing()){
-   syncIme();c('typing',hostComposing());liveMeta();
+   syncIme();syncMarks();c('typing',hostComposing());liveMeta();
    if(has('talking'))updateComposer()
   }
  }
@@ -3530,6 +3831,7 @@ function clearQuote(){
  quoteKey=''
 }
 function requestQuote(auto=false){
+ if(api?.registerQuoteMark)return;
  if(!live||ime.away||asleep||!tapLog.hidden||tap)return;
  clearTimeout(pendingQuote);
  if(!N.bound||hostComposing()||N.status.quiet||paused||s.folded||has('talking'))return;
@@ -3570,7 +3872,8 @@ function paintSky(){
 }
 const dust=Array.from({length:134},()=>[rand()*TAU,.89+rand()*.74,rand()*TAU,rand()]);
 const silkSegments=144,silkLayers=150,silkFringe=8;
-const silkPath=Array.from({length:silkSegments+1},()=>[0,0,0,0,0,0,0,0,new Float64Array(6),new Float64Array(6)]);
+const silkPath=Array.from({length:silkSegments+1},()=>[0,0]);
+const weavePaths=Array.from({length:2},()=>Array.from({length:silkSegments+1},()=>new Float64Array(6)));
 const silkVertices=new Float64Array((silkLayers+1+2*silkFringe)*(silkSegments+1)*2);
 // Ease into a limit rather than stopping abruptly at the edge.
 function fitSilk(value,lo,hi){
@@ -3606,7 +3909,74 @@ function echoRing(g){
  gleam.addColorStop(0,'#e8fbff');gleam.addColorStop(1,'#bcdbff00');
  g.fillStyle=gleam;g.globalAlpha=amp*.6;g.fillRect(radius-.7,-.7,1.4,1.4);g.restore()
 }
+let attention=null,silkPose=null;
+// Pick a continuous fold once, then keep its material coordinates while the
+// original animation runs. No resets of the oscillator or of the touch spring.
+const strandIndex=(j,i)=>2*((j+silkFringe)*(silkSegments+1)+i);
+function receivingFold(c,a){
+ let best=-Infinity,fold=null;
+ for(let j=6;j<=silkLayers-6;j+=3){
+  for(let i=0;i<silkSegments;i++){
+   if(j>69&&j<82)continue;const k=strandIndex(j,i),x=silkVertices[k],y=silkVertices[k+1];
+   const left=y*a-x*c,high=x*a+y*c+.10;
+   const score=left-2.1*high*high-.00025*(j-(j<76?37:113))**2-2.45*Math.max(0,-x-1.72);
+   if(score>best){
+    const next=strandIndex(j,i+1);
+    fold={row:j,index:i,dir:((silkVertices[next]-x)*a+(silkVertices[next+1]-y)*c)>0?1:-1};
+    best=score
+   }
+  }
+ }
+ return fold
+}
+function carryFold(elapsed,now,c,a){
+ if(!attention||elapsed<1090||elapsed>=2500)return;
+ if(!attention.fold){
+  if(attention.end||elapsed>1750)return;
+  attention.fold=receivingFold(c,a)
+ }
+ const fold=attention.fold;
+ const release=(1-smooth((elapsed-2390)/110))*(attention.end?1-smooth((now-attention.end)/340):1);
+ if(!release)return;
+ // Local reach, then a travelling crest under the contact. Nothing changes
+ // the whole mesh's bounds, translation, phase, opacity or rate of breathing.
+ const t=elapsed-1470;
+ const ring=1-smooth((t-550)/470);
+ for(let j=-silkFringe;j<=silkLayers+silkFringe;j++){
+  if((j>=76)!==(fold.row>=76))continue;const band=(j-fold.row)/15;
+  if(Math.abs(band)>3.5)continue;
+  const near=Math.exp(-.68*band*band),wide=Math.exp(-.24*band*band);
+  const local=t-64*(Math.sqrt(band*band+.09)-.3);
+  const reach=smooth((local+380)/380)*(1-smooth(local/362));
+  const pull=smooth(local/342)*(1-smooth((local-342)/428));
+  for(let i=0;i<=silkSegments;i++){
+   const along=fold.dir*((i-fold.index+1.5*silkSegments)%silkSegments-silkSegments/2);
+   if(Math.abs(along)>54)continue;
+   const d=along-.55*band-1.55*smooth((t-32)/270);
+   const tip=near*Math.exp(-.5*(d/6.9)**2);
+   const curl=wide*Math.exp(-.5*((d-5)/8)**2);
+   const delay=20*Math.hypot(d,3*band);
+   const p=(t-delay)/220;
+   const wave=p>0&&p<3?sin(p*2.76)*smooth(p/.54)*(1-smooth((p-1)/2))*ring*
+     wide*Math.exp(-.5*(d/22)**2):0;
+   const dx=release*(-.32*reach*tip+.088*pull*curl+.070*wave);
+   const dy=release*(-.084*reach*tip+.126*pull*curl+.052*wave);
+   const k=strandIndex(j,i);
+   silkVertices[k]+=dx*c+dy*a;
+   silkVertices[k+1]+=dy*c-dx*a
+  }
+ }
+}
+// Bend just the outer fibres inside the native clipping region. Uniform scale,
+// the centre of the weave and the spring clock stay independent of the edge.
+function silkEdge(v,lo,hi,band){
+ const over=v-(hi-band),under=(lo+band)-v;
+ if(over>0)return hi-band*band/(band+over);
+ if(under>0)return lo+band*band/(band+under);
+ return v
+}
 function drawSilk(ms){
+ if(!Number.isFinite(ms))return; // Preserve the last frame on an invalid timestamp.
  const el=$('#silk'),w=el.clientWidth,h=el.clientHeight;
  lastW=w;lastH=h;
  const g=canvas(el,w,h),r=Math.min(w/5.16,h/4.12,live?61:79),t=ms*.00032;
@@ -3621,50 +3991,89 @@ function drawSilk(ms){
  let cx=w*.498+r*(.17*spring.x+.45*m.side+.115*m.near*m.px)*reach;
  let cy=h*(.602-.03*m.found-(live?.054:.102)*m.read)+r*(.09*spring.y+.17*m.lift+.062*m.near*m.py-.048*breathe);
  const scaleX=r*swell*(1+.093*Math.abs(m.side)),scaleY=r*swell*(1-.049*m.tension);
- const angle=-.22+.12*sin(t*.68)+spring.x*.24+spring.twirl*.52+tilt+.32*m.tension;
+ const angle=-.095+.12*sin(t*.68)+spring.x*.24+spring.twirl*.52+tilt+.32*m.tension;
  const n=silkLayers,k=silkSegments;
- // Split the same family of threads into two interlocking, counter-propagating currents.
- const pts=silkPath,split=m.divide;
- for(let i=0;i<=k;i++){
-  const a=i/k*TAU,ca=cos(a),sa=sin(a),twist=2*a+.78*sin(t*.82)+.56+spring.x*.84+spring.y*.5+spring.twirl*.9+.9*m.tension+.24*m.near*m.px,phase=3*a-t*.74+spring.y*.8+spring.twirl;
-  const R=.827-.115*m.tension+.116*cos(phase)+.056*sin(2*a+t);
-  const sx=.88*spring.x+.33*m.near*m.px,sy=.88*spring.y+.33*m.near*m.py;
-  const pull=Math.pow(Math.max(0,Math.min(1,ca*sx+sa*sy)),2.35);
-  const x=(1.16-.12*m.tension)*R*ca+.09*sin(3*a+t)+.225*m.side*ca*ca+.29*pull*sx;
-  const y=.82*R*sa+.16*cos(2*a+t*.87)+.21*pull*sy;
-  const dx=.42*ca*cos(twist)-.23*sa*sin(twist),dy=.48*sa*cos(twist)+.37*ca*sin(twist);
-  const point=pts[i];
-  if(split>.0001)for(const dir of [-1,1]){
-   const wave=2*a+dir*t*2.42+.58*sin(t*.69),u=dir*.52*(1+.25*sin(2.35*t)),swirl=sin(wave),cosw=cos(wave);
-   const radius=.704+.104*swirl;
-   const ax=u+radius*ca+.08*sin(3*a-dir*t)+pull*.2*sx;
-   const ay=.84*radius*sa+.26*dir*ca+.099*cosw+.16*pull*sy;
-   const bx=.28*ca*cosw-.18*sa*swirl,by=.31*sa*cosw+.24*ca*swirl;
-   const ring=point[dir<0?8:9];ring[0]=ax;ring[1]=ay;ring[2]=bx;ring[3]=by;ring[4]=.19*ca*swirl;ring[5]=.21*sa*swirl
-  }
-  point[0]=x;point[1]=y;point[2]=dx;point[3]=dy;point[4]=.27*ca*sin(twist);point[5]=.29*sa*sin(twist);point[6]=.11*sin(phase);point[7]=.115*cos(phase)
- }
-
- // Project the actual strands once. The centre can move, but the curves, scale and timing stay intact.
- const sinA=sin(angle),cosA=cos(angle);
- let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity,index=0;
- for(let j=-silkFringe;j<=n+silkFringe;j++){
-  const f=j/n,b=2*f-1,wave=sin(f*Math.PI),p=sin(f*TAU+.43*sin(t));
-  const side=b<0?8:9,off=2*Math.abs(b)-1,z=sin(off*Math.PI);
+ const now=performance.now(),elapsed=attention?now-attention.t:0;
+ if(attention&&(elapsed>2530||attention.end&&now-attention.end>=400))attention=null;
+ const intensity=attention?attention.weight*smooth((elapsed-350)/1070)*(1-smooth((elapsed-1520)/960))*(attention.end?1-smooth((now-attention.end)/400):1):0;
+ const theta=(attention?.direction||0)-angle,ex=cos(theta),ey=sin(theta);
+ // Only the nearest folds open slightly, never move the centre or change the clock.
+ // The two paths share a breathing envelope. They flow at different speeds.
+ const sinA=sin(angle),cosA=cos(angle),pts=silkPath;
+ const handX=.88*spring.x+.33*m.near*m.px,handY=.88*spring.y+.33*m.near*m.py;
+ let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+ const bands=weavePaths;
+ for(let band=0;band<2;band++){
+  const dir=band?-1:1;
+  const turn=t*(band?1.74:1.93)*dir+.16*band+.57*spring.twirl;
+  const open=(band?.78:.44)+.115*sin(t*1.31+band*2.7);
+  const bank=.14*sin(t*.89+.66)+.35*spring.x;
+  const strip=bands[band];
   for(let i=0;i<=k;i++){
-   const v=pts[i];
-   let x=v[0]+b*v[2]+p*v[4]+wave*v[6],y=v[1]+b*v[3]+p*v[5]+wave*v[7];
-   if(split>.0001){
-    const a=v[side];
-    x+=split*(a[0]+off*a[2]+z*a[4]-x);
-    y+=split*(a[1]+off*a[3]+z*a[5]-y)
-   }
-   silkVertices[index++]=x;silkVertices[index++]=y;
+   const a=i/k*TAU,ca=cos(a),sa=sin(a);
+   
+   const drift=sin(2*a+turn);
+   const across=sin(3*a-turn*.71);
+   const x=(band?1.53:2.10)*ca+.108*drift+.13*sin(a+turn*.74)+dir*.042+.064*cos(3*a+turn*.62);
+   const y=open*sa+(band?.19:.28)*sin(2*a+turn*.79+band*1.2)+((band?-.28:.26)+bank)*ca+.052*across+.038*sin(3*a+turn*.52+band);
+   const phase=2*a+turn*1.16+.28*drift+spring.twirl+.51*handX+.55*handY;
+   const edge=(band?.38:.29)+.12*sin(a+turn);
+   const dx=.98*edge*ca*cos(phase)-.16*sa*sin(phase);
+   const dy=1.05*edge*sa*cos(phase)+.22*ca*sin(phase);
+   const sx=.124*ca*sin(phase)+.073*cos(2*a+turn*.42),sy=.161*sa*sin(phase)+.077*drift;
+   const pull=Math.pow(Math.max(0,Math.min(1,ca*handX+sa*handY)),2.35);
+   const px=x+.27*pull*handX,py=y+.23*pull*handY;
+   const P=strip[i];P[0]=px;P[1]=py;P[2]=dx;P[3]=dy;P[4]=sx;P[5]=sy;
+   if(!band){pts[i][0]=px;pts[i][1]=py}
+  }
+
+ }
+ for(let j=-silkFringe;j<=n+silkFringe;j++){
+  const band=j>=76?1:0;
+  const f=(j-band*76)/(band?74:75),b=f*2-1,p=sin(TAU*f+.46*sin(t));
+  const strip=bands[band];
+  let index=strandIndex(j,0);
+  // Let neighbouring fibres follow a common arc across the depth of the fold.
+  const join=.32+.15*sin(t*.93+band*1.62)+.18*b;
+  const along=(band?1:-1)*(.22+.13*cos(t*.81));
+  const step=along*k/TAU;
+  const twist=(band?1:-1)*(.57+.21*sin(t*.72+.66*band));
+  const loose=(.019+.085*b*b)*sin(1.81*j+.49*t);
+  for(let i=0;i<=k;i++){
+   const v=strip[i];
+   let x=v[0]+b*v[2]+p*v[4],y=v[1]+b*v[3]+p*v[5];
+   const arc=i/k*TAU;
+   const z=(i+step+k)%k,q=Math.floor(z),mix=z-q;
+   const twin=bands[1-band],A=twin[q],B=twin[q+1];
+   const fold=smooth(.54+.52*sin(arc+.53*t+.74*band));
+   const gather=(.15+.72*fold)*join;
+   x+=gather*(A[0]+mix*(B[0]-A[0])-v[0]);
+   y+=gather*(A[1]+mix*(B[1]-A[1])-v[1]);
+   // A little torsion through the middle, with a visible hollow behind it.
+   const spin=(twist+.27*b)*(1-smooth((x*x+.78*y*y)*.28));
+   const cs=cos(spin),sn=sin(spin),X=x;
+   x=cs*X-sn*y;
+   y=.86*sn*X+cs*y;
+   x+=loose*cos(TAU*i/k+.32*j);
+   y+=loose*sin(2*TAU*i/k+.61*j+.68*t);
+   // The hand draws out just a few fibres, with the main spring still underneath.
+   const trace=Math.max(0,(x*handX+y*handY)*.62);
+   const lift=Math.min(.3,.23*trace*trace)*smooth((f-.47)/.42);
+   x+=lift*handX;
+   y+=lift*(handY+.25*sin(arc*3+t));
    const u=x*cosA-y*sinA,projectedY=x*sinA+y*cosA;
    left=Math.min(left,u);right=Math.max(right,u);
-   top=Math.min(top,projectedY);bottom=Math.max(bottom,projectedY)
+   top=Math.min(top,projectedY);bottom=Math.max(bottom,projectedY);
+   if(intensity>0){
+    const toward=Math.max(0,x*ex+y*ey);
+    const ease=.056*intensity*Math.min(1.12,toward*toward)*(.78+.22*cos(f*TAU+.55));
+    x+=ease*ex;y+=ease*ey
+   }
+   silkVertices[index++]=x;silkVertices[index++]=y;
   }
  }
+ const sign=attention?.direction===0?-1:1;
+ carryFold(elapsed,now,cosA*sign,sinA*sign);
  if(live){
   const height=h/1.51,width=orbWidth(innerWidth,height);
   const span=(bottom-top)*scaleY;
@@ -3675,7 +4084,25 @@ function drawSilk(ms){
   const edge=(h-height)/2;
   const pad=Math.max(0,Math.min(7,(height+spill-span)/2));
   cy=fitSilk(cy-h*.10,edge+pad-top*scaleY,h-edge+spill-pad-bottom*scaleY);
+  // Borrow the free space above before a raised outer filament reaches the text.
+  const limit=Math.max(edge+5-top*scaleY,h-edge-10-bottom*scaleY);
+  if(cy>limit-5){
+   const excess=cy-limit;
+   cy-=excess>5?excess:(excess+5)**2/20
+  }
   cx=fitSilk(cx,(w-width)/2+6-left*scaleX,(w+width)/2-6-right*scaleX)
+  const l=((w-width)/2+4-cx)/scaleX,r=((w+width)/2-4-cx)/scaleX;
+  const up=(edge+4-cy)/scaleY,down=(h-edge-5-cy)/scaleY;
+  const band=Math.min(16,height*.12);
+  if(intensity>0||left<l+band/scaleX||right>r-band/scaleX||top<up+band/scaleY||bottom>down-band/scaleY){
+   for(let i=0;i<silkVertices.length;i+=2){
+    const x=silkVertices[i],y=silkVertices[i+1];
+    const u=silkEdge(x*cosA-y*sinA,l,r,band/scaleX);
+    const v=silkEdge(x*sinA+y*cosA,up,down,band/scaleY);
+    silkVertices[i]=u*cosA+v*sinA;
+    silkVertices[i+1]=v*cosA-u*sinA
+   }
+  }
  }
  g.translate(cx,cy);
  g.scale(scaleX,scaleY);
@@ -3685,9 +4112,6 @@ function drawSilk(ms){
  bloom(0,0,1.4,'rgba(255,255,255,'+(.86-.76*m.dark)+')');
  echoRing(g);
  g.rotate(angle);
- for(let i=0;i<3;i++){
-  g.save();g.rotate(i*.37-.4+.15*sin(t+i));g.beginPath();g.ellipse(0,0,1.56+i*.11,.66+i*.13,0,0,TAU);g.lineWidth=.65/r;g.strokeStyle=['#a29bf957','#ffffffbf','#aaa7fb3d'][i];g.stroke();g.restore()
- }
  for(let i=0;i<dust.length;i++){
   const [a,dist,ph,b]=dust[i],u=a+t*.12*(1+b),x=cos(u)*dist*(1.27+m.dissolve*.65),y=sin(u)*dist*(.91+m.dissolve*.41);
   g.fillStyle=i%3?'#ffffff':'#7e6cf2';g.globalAlpha=(.54+.36*sin(t*2+ph))*(i%3?1:.6);
@@ -3695,38 +4119,58 @@ function drawSilk(ms){
   if(i%31===4){g.save();g.translate(x,y);g.rotate(.32);g.beginPath();g.moveTo(0,-.064);g.quadraticCurveTo(.004,-.005,.046,0);g.quadraticCurveTo(.004,.005,0,.064);g.quadraticCurveTo(-.004,.005,-.046,0);g.quadraticCurveTo(-.004,-.005,0,-.064);g.fill();g.restore()}
  }
  g.globalAlpha=1;
- const ink=g.createLinearGradient(-1.22,-.6,1.06,.53);
- ['#599cf4','#3f8dfb','#5971f7','#5541e9','#663adb','#9363f9','#dd91f5'].forEach((x,i)=>ink.addColorStop(i/6,x));
- const pearl=g.createLinearGradient(-1,0,1,.4);
- ['#caffff','#a1deff','#b2a1ff','#f7dbff','#ffffff'].forEach((x,i)=>pearl.addColorStop(i/4,x));
- const blue=g.createLinearGradient(-1.55,.05,.5,-.24),iris=g.createLinearGradient(-.53,.18,1.44,-.38);
- blue.addColorStop(0,'#45bffe');blue.addColorStop(.6,'#307dfe');blue.addColorStop(1,'#7144ed');
- iris.addColorStop(0,'#4234da');iris.addColorStop(.53,'#8f49e7');iris.addColorStop(1,'#e88be6');
- index=0;
- for(let j=-silkFringe;j<=n+silkFringe;j++){
-  const f=j/n,wave=sin(f*Math.PI),fringe=j<0||j>n,side=j<n/2?8:9;
-  g.beginPath();
-  for(let i=0;i<=k;i++){
-   g.lineTo(silkVertices[index],silkVertices[index+1]);index+=2
+ let reflected=null;
+ if(intensity>0){
+  const d=1.39-1.32*smooth((elapsed-1220)/1060);
+  reflected=g.createLinearGradient(ex*(d+.55),ey*(d+.55),ex*(d-.55),ey*(d-.55));
+  ['#82cfff00','#96e8ff94','#e3faffed','#a9baff91','#ae99ff00'].forEach((v,i)=>reflected.addColorStop(i/4,v))
+ }
+ const tones=[
+  ['#76befd','#41bafa','#4284fc','#6a57eb','#beb1ff'],
+  ['#5ba5ff','#5f8cfa','#6450e3','#9758f1','#da92f1']
+ ];
+ for(let band=0;band<2;band++){
+  const dye=g.createLinearGradient(-2.25,0,2.25,0);
+  tones[band].forEach((col,i)=>dye.addColorStop(i*.25,col+(['00','f2','ff','eb','00'][i])));
+  const mist=g.createLinearGradient(-2.2,0,2.2,0);
+  ['#deffff00','#b6e7ffaa','#efe5ff','#ffeaffaa','#ffffff00'].forEach((c,i)=>mist.addColorStop(i/4,c));
+  const axis=t*(band?2.1:-2.18)+band;
+  const shine=g.createLinearGradient(-2*cos(axis),-1.22*sin(axis),2*cos(axis),1.22*sin(axis));
+  ['#b3dfff00','#a3baff32','#b4f6ffdd','#fcfafffd','#d7dbff48','#b4ddff00'].forEach((col,i)=>shine.addColorStop([0,.24,.37,.43,.58,1][i],col));
+  const first=band?76:-silkFringe,last=band?n+silkFringe:75;
+  for(let j=first;j<=last;j++){
+   const f=(j-band*76)/(band?74:75),edge=f<0||f>1;
+   const sheen=.76+.24*cos(36*f+t*(band?-2.5:2.5));
+   let q=strandIndex(j,0);
+   g.beginPath();
+   for(let i=0;i<=k;i++){g.lineTo(silkVertices[q],silkVertices[q+1]);q+=2}
+   g.closePath();
+   g.lineWidth=(j%5===0?.99:.78)/Math.max(42,r*Math.pow(swell,.67));
+   g.strokeStyle=j%5===0?mist:dye;
+   g.globalAlpha=edge?(j%4===0?.04:.012):(.123+.337*sin(Math.PI*f))*sheen*(band?1.13:.89)*(.23+.77*smooth(Math.min(f,1-f)/.19));
+   g.stroke();
+   if(j%4!==0){g.save();g.strokeStyle=shine;g.globalAlpha*=.54;g.stroke();g.restore()}
+   if(m.dark>.01&&j%3!==0){g.strokeStyle=mist;g.globalAlpha*=.48*m.dark;g.stroke()}
+   if(reflected&&j%3!==0){g.strokeStyle=reflected;g.globalAlpha*=.77*intensity;g.stroke()}
   }
-  g.closePath();
-  const sheen=sin(f*33+t*1.5+m.tension*.86+split*1.27);
-  g.globalAlpha=(fringe?(j%3?.04:.17):(.233+.132*wave+.044*sheen)*(j%5===0?1.32:1))*(1-.85*m.dissolve);
-  g.lineWidth=(j%6===0?1.02:.8)/Math.max(42,r*Math.pow(swell,.67));
-  g.strokeStyle=j%6===0?pearl:ink;
-  if(split>.001&&j%6!==0){
-   g.save();g.globalAlpha*=split;g.strokeStyle=side===8?blue:iris;g.stroke();g.restore();g.globalAlpha*=1-.92*split
-  }
-  g.stroke();
-  if(m.dark>.01&&j%3!==0){g.strokeStyle=pearl;g.globalAlpha=m.dark*(.11+.06*wave)*(1-.78*m.dissolve);g.stroke()}
  }
  g.globalAlpha=1;
+ silkPose={cx,cy,scaleX,scaleY,angle};
  reflect(m,t,pts,k,bloom);
  if(m.background>.001){
-  const edge=pts[13],breath=.5+.5*sin(t*3.1);
-  const a=edge[0]+split*(edge[9][0]-edge[0]),b=edge[1]+split*(edge[9][1]-edge[1]);
-  bloom(a,b,.41,'rgba(255,167,107,'+m.background*(.33+.28*breath)+')');
-  bloom(a,b,.135,'rgba(255,225,170,'+m.background*(.56+.24*breath)+')')
+  const [x,y]=pts[13],breath=.5+.5*sin(t*3.1);
+  bloom(x,y,.41,'rgba(255,167,107,'+m.background*(.33+.28*breath)+')');
+  bloom(x,y,.135,'rgba(255,225,170,'+m.background*(.56+.24*breath)+')')
+ }
+ if(m.divide>.001){
+  for(let band=0;band<2;band++){
+   // The reverse strand keeps travelling across sessions. JS remainder
+   // becomes negative once any fixed positive phase offset is exhausted.
+   const phase=.5+.23*sin(t*.25)+(band?1:-1)*t*.275;
+   const u=k*(phase-Math.floor(phase)),segment=Math.floor(u);
+   const i=segment%k,f=u-segment,strip=bands[band],a=strip[i],b=strip[i+1];
+   bloom(a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,.32,'rgba(238,246,255,'+m.divide*.81+')')
+  }
  }
  if(m.tension>.001)bloom(-.08,.04,.65,'rgba(97,97,255,'+m.tension*.55+')');
  if(m.light>.0001){
@@ -3741,16 +4185,7 @@ function drawSilk(ms){
   for(let a=0;a<4;a++){g.quadraticCurveTo(.014,-.019,.32,0);g.rotate(Math.PI/2)}
   g.fillStyle='white';g.shadowColor='#9486ff';g.shadowBlur=14;g.fill();g.restore()
  }
- if(split>.001){
-  for(const dir of [-1,1]){
-   const u=k*((.5+.23*sin(t*.25)+dir*t*.275+1000)%1);
-   const i=Math.floor(u),f=u-i;
-   const side=dir<0?8:9;
-   const a=pts[i][side],b=pts[i+1][side];
-   const x=a[0]+(b[0]-a[0])*f,y=a[1]+(b[1]-a[1])*f;
-   bloom(x,y,.32,'rgba(238,246,255,'+split*.81+')')
-  }
- }
+
 }
 const spring={x:0,y:0,vx:0,vy:0,tx:0,ty:0,twirl:0,spin:0};
 function play(e){
@@ -3861,6 +4296,7 @@ function syncVisible(){
  if(asleep===next)return;
  asleep=next;
  if(next){
+  if(live)syncMarks();
   returnRoom();stopInk();holdReviewNotice();cancelRecall();
   rememberVisible();
   stopMotionClock();cancelAnimationFrame(reportId);reportId=0;
@@ -3882,7 +4318,7 @@ function syncVisible(){
   prior=frameDue=0;lastW=0;touch();showReviewNotice();report();
   if(live){
    if(tap?.ai&&lightBlocked(tap.item)){cancelTap();selectLiveItem();liveRender()}
-   liveMeta();paintTap();checkReturn();queueReading()
+   syncMarks();liveMeta();paintTap();checkReturn();queueReading()
   }
  }
 }
@@ -3925,6 +4361,7 @@ function tick(now){
 }
 reduced.addEventListener('change',()=>{
  if(reduced.matches){
+  resetJourney('reduced_motion');attention=null;
   motion.glowFor=motion.releaseFor=0;
   for(const k of ['light','dissolve','near','read','rest','tension','side','lift','divide'])snap(motion,k,0);
   Object.keys(spring).forEach(k=>spring[k]=0)

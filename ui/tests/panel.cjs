@@ -210,7 +210,8 @@ async function run(suite) {
 }
 module.exports=run;
 if(require.main===module){
-  const suite = process.argv.includes('--flow') ? require('./flow.cjs') :
+ const suite = process.argv.includes('--tide') ? require('./tide.cjs') :
+    process.argv.includes('--flow') ? require('./flow.cjs') :
     process.argv.includes('--ime') ? require('./ime.cjs') :
     process.argv.includes('--quiet') ? require('./quiet.cjs') :
     process.argv.includes('--phrase') ? require('./phrase.cjs') :

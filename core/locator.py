@@ -449,11 +449,84 @@ def model_for(provider: str, uid: str, codex_profile: str | None = None) -> str:
     return model
 
 
-def match_live_thread(provider: str, page: str, codex_profile: str | None = None) -> dict | None:
-    """Uniquely match a live desktop sidebar title to a local conversation."""
-    if provider not in PROVIDERS or not isinstance(page, str) or not page.strip():
+_AGY_VIEW_TIME_RE = re.compile(r'last_user_view_time:\{seconds:(\d+)(?:\s+nanos:(\d+))?\}')
+
+
+def _agy_last_view_ts(base: Path, uid: str) -> float:
+    ann = base / 'annotations' / f'{uid}.pbtxt'
+    try:
+        if not ann.is_file():
+            return 0.0
+        txt = ann.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return 0.0
+    m = _AGY_VIEW_TIME_RE.search(txt)
+    if not m:
+        return 0.0
+    return float(int(m.group(1))) + float(int(m.group(2) or 0)) / 1e9
+
+
+def _build_agy_match(uid: str, title: str) -> dict | None:
+    if not ID_RE.fullmatch(uid):
         return None
-    target = page.strip()
+    try:
+        path, cwd, _ = find_record_path('AGY', uid)
+        model = model_for('AGY', uid)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    return dict(provider='AGY', id=uid, title=title, path=str(path), cwd=cwd, model=model, profile=None)
+
+
+def _disambiguate_exact_agy_hits(base: Path, db_path: Path, candidate_ids: list[str], title: str) -> dict | None:
+    valid: list[tuple[dict, float]] = []
+    for uid in candidate_ids:
+        built = _build_agy_match(uid, title)
+        if built is None:
+            continue
+        try:
+            mtime = Path(built['path']).stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        valid.append((built, mtime))
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0][0]
+    meta_by_id: dict[str, tuple[int, str]] = {}
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=1)) as con:
+            cols = {r[1] for r in con.execute('pragma table_info(conversation_summaries)')}
+            has_status = 'status' in cols
+            has_luit = 'last_user_input_time' in cols
+            if has_status or has_luit:
+                ph = ','.join('?' for _ in candidate_ids)
+                sel = ['conversation_id']
+                sel.append('status' if has_status else "''")
+                sel.append('last_user_input_time' if has_luit else "''")
+                for cid, st, luit in con.execute(
+                    f"select {', '.join(sel)} from conversation_summaries where conversation_id in ({ph})",
+                    tuple(candidate_ids),
+                ):
+                    meta_by_id[str(cid)] = (1 if str(st or '') == 'CASCADE_RUN_STATUS_RUNNING' else 0, str(luit or ''))
+    except sqlite3.Error:
+        pass
+    def _rank(item: tuple[dict, float]) -> tuple[float, int, str, float]:
+        built, mtime = item
+        uid = built['id']
+        running, luit = meta_by_id.get(uid, (0, ''))
+        return (_agy_last_view_ts(base, uid), running, luit, mtime)
+    best = max(valid, key=_rank)
+    return best[0]
+
+
+def match_live_thread(provider: str, page: str, codex_profile: str | None = None, session_id: str | None = None) -> dict | None:
+    """Uniquely match a live desktop sidebar title (or AGY conversation id) to a local conversation."""
+    target = page.strip() if isinstance(page, str) else ''
+    req_uid = session_id.strip().lower() if isinstance(session_id, str) else ''
+    if provider not in PROVIDERS:
+        return None
+    if not target and not (provider == 'AGY' and req_uid):
+        return None
     if provider == 'Codex' and target in NEW_CHAT:
         return None
     if provider == 'Codex':
@@ -467,32 +540,46 @@ def match_live_thread(provider: str, page: str, codex_profile: str | None = None
         except (OSError, ValueError, sqlite3.Error):
             return None
         return dict(provider='Codex', id=uid, title=target, path=str(path), cwd=cwd, model=model, profile=codex_account(codex_profile))
-    db = provider_home('AGY') / 'conversation_summaries.db'
+    base = provider_home('AGY')
+    db = base / 'conversation_summaries.db'
     if not db.is_file():
         return None
+    if req_uid:
+        if not ID_RE.fullmatch(req_uid):
+            return None
+        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=1)) as con:
+            row = con.execute(
+                """select title from conversation_summaries
+                   where conversation_id=?
+                     and coalesce(parent_conversation_id,'')='' and coalesce(nesting_depth,0)=0""",
+                (req_uid,),
+            ).fetchone()
+        if not row:
+            return None
+        db_title = str(row[0] or '').strip()
+        return _build_agy_match(req_uid, db_title or target)
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=1)) as con:
         rows = con.execute(
             """select conversation_id, title from conversation_summaries
                where coalesce(parent_conversation_id,'')='' and coalesce(nesting_depth,0)=0
                  and title is not null and trim(title)<>''"""
         ).fetchall()
-    hits = [u for u, t in rows if t == target]
-    if not hits and len(target) >= 40:
+    exact_hits = [u for u, t in rows if t == target]
+    if len(exact_hits) == 1:
+        return _build_agy_match(exact_hits[0], target)
+    if len(exact_hits) > 1:
+        return _disambiguate_exact_agy_hits(base, db, exact_hits, target)
+    hits: list[str] = []
+    if len(target) >= 40:
         prefix = target[:48]
         hits = [u for u, t in rows if t.startswith(prefix) or (len(t) >= 40 and target.startswith(t))]
     if not hits and target.endswith(('...', '…')):
         prefix = target.rstrip('.…').strip()
         if len(prefix) >= 12:
             hits = [u for u, t in rows if t.startswith(prefix)]
-    if len(hits) != 1 or not ID_RE.fullmatch(hits[0]):
+    if len(hits) != 1:
         return None
-    uid = hits[0]
-    try:
-        path, cwd, _ = find_record_path('AGY', uid)
-        model = model_for('AGY', uid)
-    except (OSError, ValueError, sqlite3.Error):
-        return None
-    return dict(provider='AGY', id=uid, title=target, path=str(path), cwd=cwd, model=model, profile=None)
+    return _build_agy_match(hits[0], target)
 
 
 def codex_profiles() -> list[str]:

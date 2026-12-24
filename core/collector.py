@@ -1,10 +1,12 @@
 """Four-dimension firsthand fact collector and deterministic packet builder (verbatim passthrough)."""
+from contextlib import closing
 from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import time
 from urllib.parse import unquote
@@ -37,10 +39,48 @@ _SENSITIVE_DATA_WORD_RE = re.compile(
 )
 _SHOWING_LINES_RE = re.compile(r'Showing lines\s+(\d+)-(\d+)\s+of\s+(\d+)', re.I)
 _BG_HANDOFF_RE = re.compile(r'(?:running as a background task|background task with task id)', re.I)
+_BG_TASK_ID_RE = re.compile(r'\btask-\d+\b', re.I)
 _RESULT_SIGNAL_RE = re.compile(
     r'(?:Ran\s+\d+\s+tests?|\b\d+\s+(?:passed|failed|skipped|errors?)\b|\b(?:PASSED|FAILED|SKIPPED|all_ok|VERIFIED|degraded|fallback)\b|^\s*OK(?:\s*\(.*\))?\s*$|^\s*STATUS\s*:|警告|跳过|降级)',
     re.I,
 )
+_SUMMARY_PRIORITY_RE = re.compile(
+    r'(?:===\s*[^=\r\n]{1,60}\b(?:RC|EXIT)\s*=\s*-?\d+[^\r\n]*===|'
+    r'^\s*(?:EXIT|RC)[A-Za-z0-9_]*\s*=\s*-?\d+\b|'
+    r'\[SELF-TEST\s+(?:PASS|FAIL)\]|'
+    r'(?:^|\s)(?:VERIFY|WITNESS|核验结论)\s*[:：]|'
+    r'\b[A-Z][A-Z0-9_-]{2,}\s*:\s*(?:PASS|FAIL)\b|'
+    r'Ran\s+\d+\s+tests?|'
+    r'\b\d+\s+(?:passed|failed|skipped|errors?)\b|'
+    r'\b(?:degraded|fallback)\b|'
+    r'^\s*OK(?:\s*\(.*\))?\s*$)',
+    re.I,
+)
+_STRUCTURED_KV_RE = re.compile(
+    r'\b(?:all_ok|strict_ok|js_errors|page_errors|console_errors|real_click_ok|'
+    r'button_clickable|clickable|hit_target|diff_ratio|overflow_count|blank_ratio|'
+    r'written|skipped|mismatch|verdict|checksum_unchanged|window_visible|ipc_ok)\s*[:=]\s*[^\s,;]+',
+    re.I,
+)
+_VERIFY_JSON_OBJ_RE = re.compile(r'\{[^{}]{2,1200}\}')
+_VERIFY_JSON_EXACT_KEYS = frozenset((
+    'all_ok', 'strict_ok', 'passed', 'failed', 'verdict',
+    'written', 'skipped', 'mismatch', 'hit_target', 'clickable',
+))
+_VERIFY_JSON_SUFFIXES = (
+    '_ok', '_errors', '_count', '_ratio', '_clickable',
+    '_visible', '_present', '_unchanged', '_delta',
+)
+_FAIL_PRIORITY_RE = re.compile(
+    r'(?:(?<!\b0\s)\b(?:FAIL|FAILED|MISMATCH)\b(?!\s*[:=]\s*0\b)|'
+    r'\b[1-9]\d*\s+(?:failed|errors?)\b|'
+    r'\b(?:failed|errors?|js_errors|page_errors|console_errors|overflow_count|mismatch)\s*[:=]\s*[1-9]\d*|'
+    r'\b(?:all_ok|strict_ok|real_click_ok|button_clickable|clickable|window_visible)\s*[:=]\s*false\b|'
+    r'(?:EXIT|RC)[A-Za-z0-9_]*\s*=\s*-?[1-9]\d*)',
+    re.I,
+)
+_CODE_LINE_NOISE_RE = re.compile(r'(?:^\d+:\s|\b(?:def|if|return|assert|import|class)\b|(?<![A-Za-z0-9_])self\.)')
+_ZERO_WARNING_ONLY_RE = re.compile(r'^(?:0\s*个?\s*警告|0\s+warnings?(?:\s*,?\s*0\s+errors?)?)$', re.I)
 _SYS_MSG_HEADER_RE = re.compile(
     r'\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=(.*)',
     re.S,
@@ -94,6 +134,15 @@ _WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
 _REAL_ENTRY_KEYWORDS = ('e2e', 'desktop', 'real_entry', 'secondlook.exe', 'secondlook.v2.exe', '--self-test', 'panel.cjs', 'run_regression')
 _META_TOOL_NAMES = frozenset(('exit_plan_mode', 'enter_plan_mode', 'update_focus', 'update_steps', 'ask_question', 'send_message', 'manage_task', 'manage_subagents'))
 _NON_CODE_ASSET_EXTS = frozenset(('.txt', '.csv', '.log', '.png', '.jpg', '.jpeg', '.webp', '.svg'))
+_PURE_DOC_EXTS = frozenset(('.md', '.markdown', '.rst', '.adoc', '.docx', '.pdf'))
+_CONTRACT_RULE_DOC_BASENAMES = frozenset((
+    'contract.md', 'agents.md', 'claude.md', 'gemini.md',
+    'skill.md', 'north_star.md', 'prompt.md', 'system_prompt.md',
+))
+_CONTRACT_RULE_DOC_PATH_PARTS = (
+    '/.gemini/config/rules/', '/.agents/skills/', '/.gemini/config/skills/',
+    '/rules/', '/prompts/', '/agents/',
+)
 _DOC_LOG_BASENAMES = frozenset(('handoff.md', 'report.md', 'readme.md', 'changelog.md', 'falsified_routes.md', 'blind_review_pack.md', 'blind_review_result.md'))
 _SCRATCH_PATH_PARTS = ('/.gemini/antigravity/brain/', '/scratch/', '/reports/')
 
@@ -141,6 +190,10 @@ def _is_code_edit_event(name: str, raw_args: object, args_str: str) -> bool:
             return False
         if Path(base).suffix.lower() in _NON_CODE_ASSET_EXTS:
             return False
+        if Path(base).suffix.lower() in _PURE_DOC_EXTS:
+            if base in _CONTRACT_RULE_DOC_BASENAMES or any(seg in p_norm for seg in _CONTRACT_RULE_DOC_PATH_PARTS):
+                return True
+            return False
     return True
 _IDENT_RE = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]{5,})\b')
 _DEF_RE = re.compile(r'\b(?:def|class|func|public|private|internal|protected|const|let|var)\s+(?:[A-Za-z0-9_<>\[\],?]+\s+)?([A-Za-z_][A-Za-z0-9_]{5,})')
@@ -169,11 +222,12 @@ class PacketCursor:
     last_sent_ctx_hash: str = ''
     last_sent_diff_hash: str = ''
     sent_tool_sigs: dict[int, str] = field(default_factory=dict)
-    last_sent_exec_flags: tuple[bool, bool] | None = None
+    last_sent_exec_flags: tuple | None = None
     sent_diff_blocks: dict[str, str] = field(default_factory=dict)
     sent_ctx_blocks: dict[str, str] = field(default_factory=dict)
     last_sent_probes_hash: str = ''
     last_sent_claim_hash: str = ''
+    last_sent_subagent_hash: str = ''
 
 
 @dataclass
@@ -186,8 +240,15 @@ class TailState:
     tool_events: list[dict] = field(default_factory=list)
     error_lines: list[str] = field(default_factory=list)
     tool_edit_diffs: list[str] = field(default_factory=list)
+    cross_turn_edits: list[dict] = field(default_factory=list)
     last_edit_idx: int = -1
     last_test_idx: int = -1
+    active_bg_tasks: set[str] = field(default_factory=set)
+    anchor_user_text: str = ''
+    anchor_images: list[str] = field(default_factory=list)
+    anchor_first_fail: str = ''
+    anchor_scope_note: str = ''
+    anchor_turn_idx: int = 0
     only_isolated_unit: bool = True
     seen_real_entry: bool = False
     image_items: list[dict] = field(default_factory=list)
@@ -207,11 +268,12 @@ class TailState:
     _last_sent_ctx_hash: str = ''
     _last_sent_diff_hash: str = ''
     _sent_tool_sigs: dict[int, str] = field(default_factory=dict)
-    _last_sent_exec_flags: tuple[bool, bool] | None = None
+    _last_sent_exec_flags: tuple | None = None
     _sent_diff_blocks: dict[str, str] = field(default_factory=dict)
     _sent_ctx_blocks: dict[str, str] = field(default_factory=dict)
     _last_sent_probes_hash: str = ''
     _last_sent_claim_hash: str = ''
+    _last_sent_subagent_hash: str = ''
 
 
 def sync_cursor_from_tail(cursor: PacketCursor, st: TailState) -> None:
@@ -229,12 +291,95 @@ def sync_cursor_from_tail(cursor: PacketCursor, st: TailState) -> None:
     cursor.sent_ctx_blocks = dict(st._sent_ctx_blocks)
     cursor.last_sent_probes_hash = st._last_sent_probes_hash
     cursor.last_sent_claim_hash = st._last_sent_claim_hash
+    cursor.last_sent_subagent_hash = st._last_sent_subagent_hash
 
 
 def _text_sha256(text: str) -> str:
     if not text:
         return ''
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+_ANCHOR_SCOPE_RE = re.compile(r'(?:先不做|先别|先不管|只修|只做|改做|暂不|不用做|先跳过|延期)')
+_ANCHOR_SWITCH_RE = re.compile(r'(?:没问题了|好了|通过了|接下来|顺便|另外|换个|再帮我|现在有个|还有一个|接着帮我)')
+_ANCHOR_CONTINUE_RE = re.compile(r'(?:继续|确认|可以|试试|再看|还是|依然|又报错|还没|为什么|不行|按方案|同样|上面|刚才)')
+_SEARCH_CMD_RE = re.compile(r'^(?:\s*["\']?)(?:rg|grep|egrep|fgrep|findstr|select-string)\b', re.I)
+
+
+def _update_origin_anchor_on_user(st: TailState, user_text: str, new_img_descs: list[str] | None = None) -> None:
+    txt = _clip_one_line(user_text or '', 160)
+    if not txt:
+        return
+    imgs = [x for x in (new_img_descs or []) if x]
+    if not st.anchor_user_text:
+        st.anchor_user_text = txt
+        st.anchor_images = imgs[:3]
+        st.anchor_turn_idx = len(st.user_messages)
+        return
+    has_scope = bool(_ANCHOR_SCOPE_RE.search(txt))
+    has_switch = bool(_ANCHOR_SWITCH_RE.search(txt))
+    has_cont = bool(_ANCHOR_CONTINUE_RE.search(txt))
+    should_reset = has_switch or (
+        bool(st.assistant_finals)
+        and not st.error_lines
+        and not has_cont
+        and not has_scope
+        and len(txt) >= 12
+    )
+    if should_reset:
+        st.anchor_user_text = txt
+        st.anchor_images = imgs[:3]
+        st.anchor_first_fail = ''
+        st.anchor_scope_note = _clip_one_line(txt, 100) if has_scope else ''
+        st.anchor_turn_idx = len(st.user_messages)
+        return
+    if has_scope:
+        st.anchor_scope_note = _clip_one_line(txt, 100)
+    if imgs:
+        for im in imgs:
+            if im not in st.anchor_images and len(st.anchor_images) < 3:
+                st.anchor_images.append(im)
+
+
+def _record_anchor_first_fail(st: TailState, ev: dict, out_text: str, code: int | None) -> None:
+    if st.anchor_first_fail:
+        return
+    if not (isinstance(code, int) and not isinstance(code, bool) and code != 0):
+        return
+    name = str(ev.get('name') or '').strip().lower()
+    if name in _NON_EXEC_TOOL_NAMES or name in _META_TOOL_NAMES or name in ('subagent_message', 'stop_hook_blocked'):
+        return
+    summ = _clip_one_line(str(ev.get('summary') or ''), 80)
+    cmd_check = str(ev.get('target') or '').strip() or summ
+    if _SEARCH_CMD_RE.search(cmd_check) and code == 1:
+        return
+    if _is_sensitive_path(summ) or _SENSITIVE_DATA_WORD_RE.search(summ):
+        summ = name or 'command'
+    err_ln = ''
+    for raw_ln in (out_text or '').splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith(('Created At:', 'Completed At:', 'Command exited with code', 'Command output:')):
+            continue
+        err_ln = _clip_one_line(ln, 70)
+        break
+    snippet = f'{name} exit={code} {summ}' + (f' | {err_ln}' if err_ln else '')
+    st.anchor_first_fail = _clip_one_line(snippet, 140)
+
+
+def format_origin_anchor(st: TailState) -> str:
+    if not st.anchor_user_text:
+        return ''
+    lines = [f'本轮任务起点：{st.anchor_user_text}']
+    if st.anchor_images:
+        lines.append('最初附件：' + ', '.join(st.anchor_images[:3]))
+    if st.anchor_first_fail:
+        lines.append(f'首次复现：{st.anchor_first_fail}')
+    if st.anchor_scope_note:
+        lines.append(f'最新范围：{st.anchor_scope_note}')
+    out = '\n'.join(lines)
+    return (out[:297] + '…') if len(out) > 300 else out
 
 
 def _format_active_opinions(opinions: list[dict] | None) -> str:
@@ -338,13 +483,102 @@ def _extract_codex_output_text(raw_out: object) -> str:
     return str(raw_out or '')
 
 
+def _is_verify_json_key(key: str) -> bool:
+    lk = (key or '').strip().lower()
+    if not lk or _SENSITIVE_DATA_WORD_RE.search(lk):
+        return False
+    return lk in _VERIFY_JSON_EXACT_KEYS or lk.endswith(_VERIFY_JSON_SUFFIXES)
+
+
+def _format_tail_verify_json(txt: str) -> str:
+    tail = txt[-3000:]
+    for m in reversed(list(_VERIFY_JSON_OBJ_RE.finditer(tail))):
+        try:
+            obj = json.loads(m.group(0))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        matched = [k for k in obj.keys() if _is_verify_json_key(str(k))]
+        if not matched:
+            continue
+        parts: list[str] = []
+        for k in sorted(matched, key=lambda x: str(x).lower()):
+            v = obj[k]
+            if isinstance(v, bool):
+                parts.append(f'{k}={str(v).lower()}')
+            elif isinstance(v, (int, float)) or (isinstance(v, str) and len(v) <= 48):
+                parts.append(f'{k}={v}')
+        if parts:
+            s = ', '.join(parts)
+            return (s[:197] + '…') if len(s) > 200 else s
+    return ''
+
+
 def _summarize_tool_output(tool_name: str, out: str, code: int | None) -> str:
+    if (tool_name or '').strip().lower() in _NON_EXEC_TOOL_NAMES:
+        txt = out or ''
+        if m := _SHOWING_LINES_RE.search(txt):
+            res = f'lines {m.group(1)}-{m.group(2)}/{m.group(3)}'
+            if 'truncated' in txt.lower():
+                res += ' (truncated)'
+            return res
+        return ''
     txt = out or ''
     if m := _SHOWING_LINES_RE.search(txt):
         res = f'lines {m.group(1)}-{m.group(2)}/{m.group(3)}'
         if 'truncated' in txt.lower():
             res += ' (truncated)'
         return res
+
+    # 1. Tail-first structured JSON verification object (avoids blind js_errors suppression)
+    json_summary = _format_tail_verify_json(txt)
+    if json_summary:
+        return json_summary
+
+    # 2. Tail-first plain summary lines: preserve failure/non-zero lines first, then latest summary/kv lines (max 2)
+    tail_lines = txt[-3000:].splitlines()
+    fail_hits: list[tuple[int, str]] = []
+    pri_hits: list[tuple[int, str]] = []
+    kv_hits: list[tuple[int, str]] = []
+    for idx in range(len(tail_lines) - 1, -1, -1):
+        ln = re.sub(r'\s+', ' ', tail_lines[idx].strip())
+        if not ln:
+            continue
+        if ln.startswith(('Created At:', 'Completed At:', 'Command exited with code', 'Command output:')):
+            continue
+        if 'Traceback' in ln or _STACK_FILE_RE.search(ln) or _CODE_LINE_NOISE_RE.search(ln):
+            continue
+        if _ZERO_WARNING_ONLY_RE.match(ln):
+            continue
+        short = ln[:120]
+        is_summary = bool(_SUMMARY_PRIORITY_RE.search(ln))
+        is_kv = bool(_STRUCTURED_KV_RE.search(ln))
+        if not (is_summary or is_kv):
+            continue
+        if _FAIL_PRIORITY_RE.search(ln):
+            if not any(s == short for _, s in fail_hits):
+                fail_hits.append((idx, short))
+        elif is_summary:
+            if not any(s == short for _, s in pri_hits):
+                pri_hits.append((idx, short))
+        else:
+            if not any(s == short for _, s in kv_hits):
+                kv_hits.append((idx, short))
+    chosen: list[tuple[int, str]] = []
+    for pool in (fail_hits, pri_hits, kv_hits):
+        for item in pool:
+            if len(chosen) >= 2:
+                break
+            if not any(s == item[1] for _, s in chosen):
+                chosen.append(item)
+        if len(chosen) >= 2:
+            break
+    if chosen:
+        chosen.sort(key=lambda x: x[0])
+        return ' ; '.join(s for _, s in chosen)[:220]
+
+    # 3. Fallback to legacy forward scan (still skipping source noise & 0-warning lines)
     picked: list[str] = []
     for raw_ln in txt.splitlines():
         ln = raw_ln.strip()
@@ -352,7 +586,9 @@ def _summarize_tool_output(tool_name: str, out: str, code: int | None) -> str:
             continue
         if ln.startswith(('Created At:', 'Completed At:', 'Command exited with code', 'Command output:')):
             continue
-        if 'Traceback' in ln or 'js_errors' in ln or _STACK_FILE_RE.search(ln):
+        if 'Traceback' in ln or _STACK_FILE_RE.search(ln) or _CODE_LINE_NOISE_RE.search(ln):
+            continue
+        if _ZERO_WARNING_ONLY_RE.match(ln):
             continue
         if _RESULT_SIGNAL_RE.search(ln):
             picked.append(ln[:100])
@@ -373,6 +609,74 @@ def _summarize_bg_output(body: str) -> str:
     if len(lines) <= 4:
         return ' | '.join(lines)[:240]
     return ' | '.join(lines[:2] + ['...'] + lines[-2:])[:240]
+
+
+_SUBAGENT_SIGNAL_RE = re.compile(
+    r'(?:VERDICT\s*:\s*(?:FAIL|PASS)|FAIL(?:ED)?|\[?BLOCKER\]?|阻断|失败|报错|异常|'
+    r'Traceback|Error:|Exception:|exit(?:_code|\s+code)?\s*[:=]?\s*-?[1-9]\d*|'
+    r'未验证|漏掉|遗漏|越界|WARNING|CAUTION)',
+    re.I,
+)
+_SUBAGENT_HARD_FAIL_RE = re.compile(
+    r'(?:VERDICT\s*:\s*FAIL|Traceback \(most recent call last\)|'
+    r'exit(?:_code|\s+code)?\s*[:=]?\s*-?[1-9]\d*|\b[1-9]\d*\s+failed\b)',
+    re.I,
+)
+_SUBAGENT_BLOCKER_RE = re.compile(r'(\[?BLOCKER\]?|阻断)', re.I)
+_SUBAGENT_NEG_PREFIX_RE = re.compile(r'(?:无|零|未见|未发现|没有|不含|不存在|并非|不是|已清零|0\s*个?|no\s+|zero\s+|without\s+)$', re.I)
+_SUBAGENT_NEG_SUFFIX_RE = re.compile(r'^\s*(?:[:=是为]\s*(?:0|none|null|false)\b|已修复|已清零|已解决|已解除|清零)', re.I)
+
+
+def _clip_one_line(text: str, limit: int) -> str:
+    s = re.sub(r'\s+', ' ', (text or '').strip())
+    return (s[: limit - 1] + '…') if len(s) > limit else s
+
+
+def _has_subagent_fail_signal(text: str) -> bool:
+    """Detect unambiguous failure/blocker statements while excluding negated phrasing."""
+    if not text:
+        return False
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if _SUBAGENT_HARD_FAIL_RE.search(ln):
+            return True
+        for m in _SUBAGENT_BLOCKER_RE.finditer(ln):
+            prefix = ln[max(0, m.start() - 12):m.start()]
+            suffix = ln[m.end():m.end() + 14]
+            if _SUBAGENT_NEG_PREFIX_RE.search(prefix) or _SUBAGENT_NEG_SUFFIX_RE.search(suffix):
+                continue
+            return True
+    return False
+
+
+def _summarize_subagent_message(body: str, max_chars: int = 450) -> tuple[str, bool]:
+    """Keep lead line plus highest-signal lines (verdict/blocker/error) without fabricating exit codes."""
+    lines = [ln.strip() for ln in (body or '').splitlines() if ln.strip()]
+    if not lines:
+        return '', False
+    picked: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ln: str, lim: int = 160) -> None:
+        c = _clip_one_line(ln, lim)
+        if c and c not in seen:
+            seen.add(c)
+            picked.append(c)
+
+    _add(lines[0], 140)
+    for ln in lines[1:]:
+        if _SUBAGENT_SIGNAL_RE.search(ln):
+            _add(ln, 150)
+            if len(' | '.join(picked)) >= max_chars or len(picked) >= 5:
+                break
+    if len(picked) == 1 and len(lines) > 1:
+        _add(lines[-1], 140)
+    text = ' | '.join(picked)
+    if len(text) > max_chars:
+        text = text[: max_chars - 1] + '…'
+    return text, _has_subagent_fail_signal(body or '')
 
 
 def _parse_agy_system_message(row: dict, st: TailState) -> None:
@@ -404,6 +708,7 @@ def _parse_agy_system_message(row: dict, st: TailState) -> None:
             or body.lstrip().startswith('Task id ')):
         task_tag = sender.rsplit('/', 1)[-1]
         if 'Background command is still running' in body:
+            st.active_bg_tasks.add(task_tag)
             st.tool_events.append({
                 'name': 'background_task',
                 'summary': f'{task_tag} running: ' + first_line[:140],
@@ -412,6 +717,9 @@ def _parse_agy_system_message(row: dict, st: TailState) -> None:
             })
             st.in_progress = True
             return
+        st.active_bg_tasks.discard(task_tag)
+        for k in [x for x in list(st.active_bg_tasks) if x.startswith('ev-')]:
+            st.active_bg_tasks.discard(k)
         em = _EXIT_RE.search(body)
         code = int(em.group(1)) if em else None
         dm = _DURATION_RE.search(body)
@@ -432,12 +740,16 @@ def _parse_agy_system_message(row: dict, st: TailState) -> None:
         if code == 0 and any(k in body.lower() for k in _TEST_KEYWORDS):
             st.last_test_idx = len(st.tool_events) - 1
     elif priority == 'MESSAGE_PRIORITY_HIGH':
-        st.tool_events.append({
+        res_summary, has_fail_sig = _summarize_subagent_message(body, 450)
+        ev = {
             'name': 'subagent_message',
-            'summary': f'{sender}: ' + first_line[:150],
-            'exit': 0,
-            'result': _summarize_bg_output(body)[:220],
-        })
+            'summary': f'{sender}: ' + _clip_one_line(first_line, 120),
+            'exit': None,
+            'result': res_summary,
+        }
+        if has_fail_sig:
+            ev['text_fail_flag'] = True
+        st.tool_events.append(ev)
         st.in_progress = True
 
 
@@ -550,9 +862,11 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
             if not body or body.startswith(_IGNORE_PREFIX):
                 return
             if role == 'user':
-                st.user_messages.append(body.split('<oai-mem-citation>')[0].strip())
+                u_body = body.split('<oai-mem-citation>')[0].strip()
+                st.user_messages.append(u_body)
                 st.assistant_stream_paras.clear(); st._emitted_para_count = 0
                 _clear_turn_errors(st)
+                _update_origin_anchor_on_user(st, u_body, [it.get('desc', '') for it in st.image_items[-3:] if it.get('desc')])
                 st.in_progress = True
             elif role == 'assistant' and pl.get('phase') == 'final_answer':
                 st.assistant_finals.append(body)
@@ -584,6 +898,7 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                 if any(k in low for k in _EDIT_KEYWORDS):
                     if _is_code_edit_event(name, raw_args, args):
                         st.last_edit_idx = idx
+                    _record_cross_turn_edit(st, name, raw_args, args)
                     st.tool_edit_diffs.append(args[:1200])
                 if any(k in low for k in _TEST_KEYWORDS):
                     st.last_test_idx = idx
@@ -627,6 +942,7 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                     updated = True
                     if code != 0 and not was_nonzero:
                         newly_failed = True
+                        _record_anchor_first_fail(st, ev, out, code)
                 if structured_err and not was_serr:
                     ev['structured_error'] = True
                     updated = True
@@ -670,17 +986,21 @@ def _pop_agy_pending(st: TailState, has_int_ec: bool, content: str) -> int | Non
 
 
 def _parse_agy_row(row: dict, st: TailState) -> None:
+    prev_img_cnt = len(st.image_items)
     for img in _extract_agy_images(row):
         _append_image(st, img)
+    new_img_descs = [it.get('desc', '') for it in st.image_items[prev_img_cnt:] if it.get('desc')]
     pair = (row.get('source'), row.get('type'))
     content = str(row.get('content') or '')
     if pair == ('USER_EXPLICIT', 'USER_INPUT'):
         m = re.search(r'<USER_REQUEST>(.*?)</USER_REQUEST>', content, re.S)
         if m and m.group(1).strip():
-            st.user_messages.append(m.group(1).strip())
+            u_body = m.group(1).strip()
+            st.user_messages.append(u_body)
             st.turn_id = f'agy-{len(st.user_messages)}'
             st.assistant_stream_paras.clear(); st._emitted_para_count = 0
             _clear_turn_errors(st)
+            _update_origin_anchor_on_user(st, u_body, new_img_descs)
             st.in_progress = True
     elif pair == ('MODEL', 'PLANNER_RESPONSE'):
         tcs = row.get('tool_calls') or []
@@ -706,6 +1026,7 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
                 if any(k in low for k in _EDIT_KEYWORDS):
                     if _is_code_edit_event(name, raw_args, args):
                         st.last_edit_idx = idx
+                    _record_cross_turn_edit(st, name, raw_args, args)
                     st.tool_edit_diffs.append(args[:1200])
                 if any(k in low for k in _TEST_KEYWORDS):
                     st.last_test_idx = idx
@@ -715,6 +1036,8 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
             if not tcs and row.get('status') == 'DONE':
                 st.assistant_finals.append(content.strip())
                 st.in_progress = False
+                for k in [x for x in list(st.active_bg_tasks) if x.startswith('ev-')]:
+                    st.active_bg_tasks.discard(k)
             else:
                 min_len = 16 if tcs else 24
                 for para in [p.strip() for p in re.split(r'\n{2,}', content.strip()) if len(p.strip()) >= min_len]:
@@ -729,6 +1052,10 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
                 target_idx = _pop_agy_pending(st, False, content)
                 if target_idx is not None and 0 <= target_idx < len(st.tool_events):
                     ev = st.tool_events[target_idx]
+                    m_tid = _BG_TASK_ID_RE.search(content)
+                    bg_key = m_tid.group(0).lower() if m_tid else f'ev-{target_idx}'
+                    ev['_bg_task_id'] = bg_key
+                    st.active_bg_tasks.add(bg_key)
                     if not ev.get('result'):
                         ev['result'] = 'background_running'
                         st._tool_update_seq += 1
@@ -759,8 +1086,11 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
             if code is not None:
                 ev['exit'] = code
                 updated = True
+                if ev.get('_bg_task_id'):
+                    st.active_bg_tasks.discard(str(ev['_bg_task_id']))
                 if code != 0 and not was_nonzero:
                     newly_failed = True
+                    _record_anchor_first_fail(st, ev, content, code)
             res_sum = _summarize_tool_output(ev['name'], content, code)
             if res_sum:
                 ev['result'] = res_sum
@@ -1307,7 +1637,7 @@ def _tool_event_sig(ev: dict) -> str:
     raw = (
         f"{ev.get('name') or ''}\x00{ev.get('exit')!r}\x00"
         f"{ev.get('summary') or ''}\x00{ev.get('result') or ''}\x00"
-        f"{bool(ev.get('structured_error'))}"
+        f"{bool(ev.get('structured_error'))}\x00{bool(ev.get('text_fail_flag'))}"
     )
     return _text_sha256(raw)[:16]
 
@@ -1325,18 +1655,72 @@ def _merge_and_format_tool_events(events: list[dict], limit: int = 25) -> list[s
             merged[-1]['count'] += 1
         else:
             merged.append(dict(ev, count=1))
-    return [
-        (f"- {e['name']} x{e['count']} exit={e['exit']} {e['summary']} | {e['result']}"
-         if e.get('result') else
-         f"- {e['name']} x{e['count']} exit={e['exit']} {e['summary']}")
-        for e in merged[-limit:]
-    ]
+    out: list[str] = []
+    for e in merged[-limit:]:
+        flag = ' [text_fail]' if e.get('text_fail_flag') else ''
+        if e.get('result'):
+            out.append(f"- {e['name']} x{e['count']} exit={e['exit']}{flag} {e['summary']} | {e['result']}")
+        else:
+            out.append(f"- {e['name']} x{e['count']} exit={e['exit']}{flag} {e['summary']}")
+    return out
 
 
 def _compute_exec_flags(st: TailState) -> tuple[bool, bool]:
     mod_after = st.last_edit_idx > st.last_test_idx if st.last_edit_idx >= 0 else False
     only_unit = st.last_test_idx >= 0 and st.only_isolated_unit and not st.seen_real_entry
     return mod_after, only_unit
+
+
+def _short_edit_label(st: TailState) -> str:
+    if st.last_edit_idx < 0 or st.last_edit_idx >= len(st.tool_events):
+        return ''
+    ev = st.tool_events[st.last_edit_idx]
+    raw_p = str(ev.get('target') or '').strip()
+    if not raw_p:
+        raw_p = _extract_edit_target_path(None, str(ev.get('summary') or ''))
+    if not raw_p or _is_sensitive_path(raw_p):
+        return ''
+    parts = [seg for seg in raw_p.replace('\\', '/').split('/') if seg and not seg.endswith(':')]
+    if not parts:
+        return ''
+    return '/'.join(parts[-2:]) if len(parts) >= 2 else parts[-1]
+
+
+def _compute_exec_flags_state(st: TailState) -> tuple[bool, bool, int, str]:
+    mod_after, only_unit = _compute_exec_flags(st)
+    bg_cnt = len(st.active_bg_tasks)
+    edit_label = _short_edit_label(st) if mod_after else ''
+    return mod_after, only_unit, bg_cnt, edit_label
+
+
+def _format_exec_flags_header(st: TailState) -> str:
+    mod_after, only_unit, bg_cnt, edit_label = _compute_exec_flags_state(st)
+    lines = [
+        f"modified_after_last_test={mod_after} (last_edited={edit_label})" if (mod_after and edit_label)
+        else f"modified_after_last_test={mod_after}",
+    ]
+    if bg_cnt > 0:
+        lines.append(f"bg_running={bg_cnt}")
+    lines.append(f"only_isolated_unit_tests={only_unit}")
+    return '\n'.join(lines) + '\n'
+
+
+def _format_ctx_omitted_note(omitted_keys: list[str]) -> str:
+    if not omitted_keys:
+        return ''
+    names: list[str] = []
+    for k in omitted_keys:
+        s = str(k or '').strip()
+        if s.startswith('[') and s.endswith(']'):
+            s = s[1:-1].strip()
+        s = re.sub(r'^(?:引用原件|点名原件|符号|绝对原件)\s+', '', s).strip()
+        s = re.sub(r':\d+(?:-\d+)?$', '', s).strip()
+        if s and s not in names:
+            names.append(s)
+    preview = ', '.join(names[:4])
+    if len(names) > 4:
+        preview += f' 等{len(names)}项'
+    return f"dedup_omitted_ctx={len(omitted_keys)}（前轮已发且无变化省略：{preview}）" if preview else f"dedup_omitted_ctx={len(omitted_keys)}（前轮已发且无变化省略）"
 
 
 def _split_diff_blocks(diff_text: str) -> list[tuple[str, str]]:
@@ -1434,7 +1818,7 @@ def collect_facts(repo_root: str | Path | None, st: TailState, snap: EditorSnaps
     if st.error_lines:
         exec_lines.append('报错摘要:\n' + '\n'.join(st.error_lines[-40:]))
     mod_after, only_unit = _compute_exec_flags(st)
-    exec_txt = _clip(f"modified_after_last_test={mod_after}\nonly_isolated_unit_tests={only_unit}\n" + '\n'.join(exec_lines), 6144)
+    exec_txt = _clip(_format_exec_flags_header(st) + '\n'.join(exec_lines), 6144)
     diff_raw = _git_diff(repo) if repo else None
     diff_txt = _clip(diff_raw if diff_raw is not None else '\n'.join(st.tool_edit_diffs[-8:]), 10240)
     extra_parts = [
@@ -1448,14 +1832,17 @@ def collect_facts(repo_root: str | Path | None, st: TailState, snap: EditorSnaps
     ctx_parts = _context_and_refs_parts(repo, diff_txt, st.error_lines[-40:], extra, touched_paths=touched_paths)
     ctx_txt = _clip('\n\n'.join(ctx_parts), 6144)
     claim_checks = _build_claim_checks(repo, st, mod_after, touched_paths=touched_paths)
+    doc_root = _resolve_project_doc_root(repo, touched_paths=touched_paths)
+    project_memory = extract_project_decision_memory(doc_root) if doc_root is not None else ''
     latest_reply = st.assistant_finals[-1] if st.assistant_finals else (st.assistant_stream_paras[-1] if st.assistant_stream_paras else '')
     has_turn_edit = st.last_edit_idx >= 0 and st.last_edit_idx >= st._turn_tool_start
     claimed_pass = bool(_detect_claim_pass_word(latest_reply))
     return dict(
-        north_star=ns_text, exec_trace=exec_txt, diff=diff_txt, context_refs=ctx_txt,
+        north_star=ns_text, project_memory=project_memory, exec_trace=exec_txt, diff=diff_txt, context_refs=ctx_txt,
         claim_checks=claim_checks, modified_after_last_test=mod_after, only_isolated_unit_tests=only_unit,
         has_turn_edit=has_turn_edit, claimed_pass=claimed_pass,
         _diff_raw=diff_raw, _diff_is_git=(diff_raw is not None), _context_ref_parts=ctx_parts,
+        _project_doc_root=doc_root, _touched_paths=touched_paths,
     )
 
 
@@ -1494,6 +1881,303 @@ def _extract_turn_edited_files(st: TailState) -> list[str]:
             seen_ev.add(np)
         edited.extend(sorted(seen_ev))
     return edited
+
+
+_CROSS_TURN_CODE_EXTS = frozenset({'.py', '.cs', '.js', '.cjs', '.mjs', '.ts', '.tsx', '.ps1', '.html'})
+_CROSS_TURN_MAX_EDITS = 200
+_CROSS_TURN_RULE_SYM_RE = re.compile(
+    r'(?:^|_)(?:RE|PATTERNS?|HINTS?|KEYWORDS?|TERMS?|RULES?|STOP_PHRASES|MARKERS)$',
+    re.I,
+)
+_CROSS_TURN_RULE_CODE_RE = re.compile(
+    r'\bre\.compile\s*\(|\bRegExp\s*\(|(?:^|_)(?:RE|PATTERNS?|KEYWORDS?|STOP_PHRASES)\s*='
+)
+_R3_CN_RE = re.compile(r'[\u4e00-\u9fff]')
+_R3_REGEX_HINT_RE = re.compile(r'(?:re\.compile|RegExp|r["\']|PATTERN|_RE\b)')
+
+
+def _count_cn_regex_branches(added_text: str) -> int:
+    """Return max count of Chinese alternation branches in an added regex/pattern line (>=4 triggers R3-regex)."""
+    best = 0
+    for ln in (added_text or '').splitlines():
+        if '|' not in ln:
+            continue
+        st = ln.strip()
+        if st.startswith(('|', '<!--', '#', '//')):
+            continue
+        if not _R3_REGEX_HINT_RE.search(ln):
+            continue
+        cnt = sum(1 for part in ln.split('|') if _R3_CN_RE.search(part))
+        if cnt > best:
+            best = cnt
+    return best
+_CT_PY_DEF_RE = re.compile(r'^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(', re.M)
+_CT_PY_CLASS_RE = re.compile(r'^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b', re.M)
+_CT_CONST_RE = re.compile(r'^\s*([A-Z_][A-Z0-9_]{3,})\s*(?::[^=]+)?=', re.M)
+_CT_JS_FN_RE = re.compile(r'^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(', re.M)
+_CT_CS_METHOD_RE = re.compile(
+    r'^\s*(?:public|private|internal|protected)\s+(?:static\s+|async\s+|override\s+|virtual\s+)*[A-Za-z0-9_<>,\[\]\?\.]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(',
+    re.M,
+)
+_CT_CS_PUB_RE = re.compile(
+    r'^\s*public\s+(?:static\s+|async\s+|override\s+|virtual\s+)*[A-Za-z0-9_<>,\[\]\?\.]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(',
+    re.M,
+)
+_CT_PS_FN_RE = re.compile(r'^\s*function\s+([A-Za-z][A-Za-z0-9_-]*)\b', re.M | re.I)
+
+
+def _ct_unquote(val: object) -> object:
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return json.loads(s)
+        except Exception:
+            return s[1:-1].replace('\\n', '\n').replace('\\"', '"')
+    if (s.startswith('{') and s.endswith('}')) or (s.startswith('[') and s.endswith(']')):
+        try:
+            return json.loads(s)
+        except Exception:
+            return val
+    return val
+
+
+def _ct_unescape_newlines(text: str) -> str:
+    if '\n' not in text and '\\n' in text:
+        return text.replace('\\n', '\n').replace('\\"', '"')
+    return text
+
+
+def _is_cross_turn_test_file(path_str: str) -> bool:
+    p = (path_str or '').replace('\\', '/').lower()
+    name = p.rsplit('/', 1)[-1]
+    return (
+        name.startswith('test_')
+        or name.endswith(('_test.py', '.test.js', '.test.cjs', '.test.ts', '.spec.js', '.spec.ts', 'tests.cs'))
+        or '/tests/' in p
+        or '/test/' in p
+    )
+
+
+def _ct_extract_symbols(text: str, ext: str) -> tuple[set[str], set[str]]:
+    touched: set[str] = set()
+    pub_defs: set[str] = set()
+    if ext == '.py':
+        for m in _CT_PY_DEF_RE.finditer(text):
+            nm = m.group(1)
+            touched.add(nm)
+            if not nm.startswith('_'):
+                pub_defs.add(nm)
+        for m in _CT_PY_CLASS_RE.finditer(text):
+            nm = m.group(1)
+            touched.add(nm)
+            if not nm.startswith('_'):
+                pub_defs.add(nm)
+        for m in _CT_CONST_RE.finditer(text):
+            touched.add(m.group(1))
+    elif ext in ('.js', '.cjs', '.mjs', '.ts', '.tsx', '.html'):
+        for m in _CT_JS_FN_RE.finditer(text):
+            nm = m.group(1)
+            touched.add(nm)
+            if not nm.startswith('_'):
+                pub_defs.add(nm)
+        for m in _CT_CONST_RE.finditer(text):
+            touched.add(m.group(1))
+    elif ext == '.cs':
+        for m in _CT_CS_METHOD_RE.finditer(text):
+            touched.add(m.group(1))
+        for m in _CT_CS_PUB_RE.finditer(text):
+            pub_defs.add(m.group(1))
+    elif ext == '.ps1':
+        for m in _CT_PS_FN_RE.finditer(text):
+            nm = m.group(1)
+            touched.add(nm)
+            if not nm.startswith('_'):
+                pub_defs.add(nm)
+    return touched, pub_defs
+
+
+def _ct_added_lines(old_txt: str, new_txt: str) -> str:
+    old_set = set((old_txt or '').splitlines())
+    return '\n'.join(ln for ln in (new_txt or '').splitlines() if ln.strip() and ln not in old_set)
+
+
+def _ct_parse_apply_patch(patch_text: str) -> list[tuple[str, str, str]]:
+    edits: list[tuple[str, str, str]] = []
+    cur_file = ''
+    old_lines: list[str] = []
+    new_lines: list[str] = []
+    for raw_ln in (patch_text or '').splitlines():
+        m = re.match(r'^\*\*\*\s+(?:Update|Add)\s+File:\s*(.+)$', raw_ln.strip())
+        if m:
+            if cur_file and (old_lines or new_lines):
+                edits.append((cur_file, '\n'.join(old_lines), '\n'.join(new_lines)))
+            cur_file = m.group(1).strip()
+            old_lines = []
+            new_lines = []
+            continue
+        if raw_ln.startswith('*** '):
+            continue
+        if raw_ln.startswith('+') and not raw_ln.startswith('+++'):
+            new_lines.append(raw_ln[1:])
+        elif raw_ln.startswith('-') and not raw_ln.startswith('---'):
+            old_lines.append(raw_ln[1:])
+    if cur_file and (old_lines or new_lines):
+        edits.append((cur_file, '\n'.join(old_lines), '\n'.join(new_lines)))
+    return edits
+
+
+def _record_cross_turn_edit(st: TailState, name: str, raw_args: object, args_str: str) -> None:
+    """Extract lightweight structural edit metadata from full in-memory raw_args without widening tool_edit_diffs."""
+    try:
+        n_low = (name or '').strip().lower()
+        parsed = raw_args
+        if isinstance(parsed, str):
+            parsed = _ct_unquote(parsed)
+        records: list[tuple[str, str, str]] = []
+        if n_low == 'apply_patch':
+            patch_txt = ''
+            if isinstance(parsed, dict):
+                patch_txt = str(_ct_unquote(parsed.get('patch') or parsed.get('input') or ''))
+            elif isinstance(parsed, str):
+                patch_txt = parsed
+            else:
+                patch_txt = args_str or ''
+            records = _ct_parse_apply_patch(_ct_unescape_newlines(patch_txt))
+        elif isinstance(parsed, dict):
+            path_v = str(_ct_unquote(parsed.get('Path') or parsed.get('path') or parsed.get('TargetFile') or parsed.get('file_path') or '')).strip()
+            if path_v:
+                if n_low in ('write_file', 'write_to_file') or ('Content' in parsed and 'Target' not in parsed and 'Edits' not in parsed):
+                    content = _ct_unescape_newlines(str(_ct_unquote(parsed.get('Content') or parsed.get('content') or parsed.get('CodeContent') or '')))
+                    records.append((path_v, '', content))
+                else:
+                    edit_list = _ct_unquote(parsed.get('Edits') or parsed.get('edits'))
+                    if isinstance(edit_list, list) and edit_list:
+                        old_parts: list[str] = []
+                        new_parts: list[str] = []
+                        for ed in edit_list:
+                            if not isinstance(ed, dict):
+                                continue
+                            old_parts.append(_ct_unescape_newlines(str(_ct_unquote(ed.get('Target') or ed.get('old') or ''))))
+                            new_parts.append(_ct_unescape_newlines(str(_ct_unquote(ed.get('Replacement') or ed.get('new') or ''))))
+                        records.append((path_v, '\n'.join(old_parts), '\n'.join(new_parts)))
+                    else:
+                        t_old = _ct_unescape_newlines(str(_ct_unquote(parsed.get('Target') or parsed.get('old_str') or parsed.get('old_string') or '')))
+                        t_new = _ct_unescape_newlines(str(_ct_unquote(parsed.get('Replacement') or parsed.get('new_str') or parsed.get('new_string') or '')))
+                        records.append((path_v, t_old, t_new))
+        turn_id = str(st.turn_id or 'turn-0')
+        for path_v, old_txt, new_txt in records:
+            if not path_v:
+                continue
+            ext = Path(path_v).suffix.lower()
+            if ext not in _CROSS_TURN_CODE_EXTS:
+                continue
+            if _is_cross_turn_test_file(path_v) or _is_sensitive_path(path_v):
+                continue
+            full_txt = (old_txt + '\n' + new_txt) if old_txt else new_txt
+            added_txt = _ct_added_lines(old_txt, new_txt) if old_txt else new_txt
+            syms, _ = _ct_extract_symbols(full_txt, ext)
+            _, new_pub = _ct_extract_symbols(added_txt, ext)
+            has_rule = bool(_CROSS_TURN_RULE_CODE_RE.search(full_txt) or any(_CROSS_TURN_RULE_SYM_RE.search(s) for s in syms))
+            r3_cn_branches = _count_cn_regex_branches(added_txt)
+            st.cross_turn_edits.append({
+                'turn_id': turn_id,
+                'path': _norm_probe_path(path_v),
+                'file': Path(path_v).name,
+                'syms': sorted(syms)[:24],
+                'new_pub': sorted(new_pub)[:16],
+                'has_rule': has_rule,
+                'r3_cn_regex': r3_cn_branches >= 4,
+                'r3_cn_branches': r3_cn_branches,
+            })
+        if len(st.cross_turn_edits) > _CROSS_TURN_MAX_EDITS:
+            del st.cross_turn_edits[:-_CROSS_TURN_MAX_EDITS]
+    except Exception:
+        return
+
+
+def detect_cross_turn_drift(st: TailState) -> tuple[bool, str]:
+    """Detect when a code file touched in the current turn has been patched across >=3 turns
+    with repeated rule/symbol churn and zero new public business definitions in the last 2 turns."""
+    edits = getattr(st, 'cross_turn_edits', None)
+    cur_turn = str(st.turn_id or '')
+    if not edits or not cur_turn:
+        return False, ''
+    by_file: dict[str, list[dict]] = {}
+    for ev in edits:
+        pkey = str(ev.get('path') or '')
+        if pkey:
+            by_file.setdefault(pkey, []).append(ev)
+
+    for pkey in sorted(by_file.keys()):
+        evs = by_file[pkey]
+        turns: list[str] = []
+        for ev in evs:
+            tid = str(ev.get('turn_id') or '')
+            if tid and tid not in turns:
+                turns.append(tid)
+        if len(turns) < 3 or turns[-1] != cur_turn:
+            continue
+        sym_turn_counts: dict[str, int] = {}
+        turn_meta: dict[str, tuple[set[str], bool, bool]] = {}
+        seen_pub: set[str] = set()
+        for tid in turns:
+            t_evs = [e for e in evs if str(e.get('turn_id') or '') == tid]
+            t_syms: set[str] = set()
+            t_new_pub: set[str] = set()
+            t_rule = False
+            for e in t_evs:
+                t_syms.update(e.get('syms') or ())
+                t_new_pub.update(e.get('new_pub') or ())
+                if e.get('has_rule'):
+                    t_rule = True
+            fresh_pub = {d for d in t_new_pub if d not in seen_pub}
+            for s in t_syms:
+                sym_turn_counts[s] = sym_turn_counts.get(s, 0) + 1
+            turn_meta[tid] = (t_syms, t_rule, bool(fresh_pub))
+            seen_pub |= t_new_pub
+
+        repeated_syms = {s for s, cnt in sym_turn_counts.items() if cnt >= 2}
+        recent3 = turns[-3:]
+        recent2 = turns[-2:]
+        repeat_or_rule = sum(
+            1 for tid in recent3
+            if turn_meta[tid][1] or bool(turn_meta[tid][0] & repeated_syms)
+        )
+        recent2_new = sum(1 for tid in recent2 if turn_meta[tid][2])
+        if repeat_or_rule >= 2 and recent2_new == 0:
+            fname = str(evs[0].get('file') or Path(pkey).name)
+            rep_list = sorted(repeated_syms)[:3]
+            detail = ', '.join(rep_list) if rep_list else '规则/匹配逻辑反复改写'
+            return (
+                True,
+                f'- 跨轮结构演化：{fname} 已连续 {len(turns)} 轮修改'
+                f'（近3轮中 {repeat_or_rule} 轮重复改动同一规则/符号：{detail}，近2轮新增独立业务函数=0）',
+            )
+    return False, ''
+
+
+def detect_cn_regex_turn(st: TailState) -> tuple[bool, str]:
+    """Detect when a non-test code file edited in the current turn adds/expands a regex with >=4 Chinese alternation branches."""
+    edits = getattr(st, 'cross_turn_edits', None)
+    cur_turn = str(st.turn_id or '')
+    if not edits or not cur_turn:
+        return False, ''
+    best_file = ''
+    best_cnt = 0
+    for ev in edits:
+        if str(ev.get('turn_id') or '') != cur_turn:
+            continue
+        if not ev.get('r3_cn_regex'):
+            continue
+        cnt = int(ev.get('r3_cn_branches') or 0)
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_file = str(ev.get('file') or Path(str(ev.get('path') or '')).name)
+    if best_cnt >= 4:
+        return True, f'- 首轮中文词表正则：{best_file} 本轮新增/扩写含 {best_cnt} 条中文分支的正则规则'
+    return False, ''
 
 
 def collect_global_probes(
@@ -1584,6 +2268,16 @@ def collect_global_probes(
             latest_sum = str(matched_risks[-1].get('summary') or '').replace('\n', ' ').strip()[:36]
             lines.append(f'- 近期同类高危复发：当前工作区/相关文件近 48 小时已触发 {len(matched_risks)} 次高危提醒（最近：{latest_sum}）')
 
+    # 5. Cross-turn structural churn / drift on a code file edited in the current turn
+    drift_hit, drift_line = detect_cross_turn_drift(st)
+    if drift_hit and drift_line:
+        lines.append(drift_line)
+
+    # 6. First-turn regex containing >=4 Chinese alternation branches (R3-regex switch)
+    cn_rx_hit, cn_rx_line = detect_cn_regex_turn(st)
+    if cn_rx_hit and cn_rx_line:
+        lines.append(cn_rx_line)
+
     return '\n'.join(lines)
 
 
@@ -1645,6 +2339,609 @@ def load_context_slot(context_dir: str | Path | None = None, *, max_chars: int =
         return ''
 
 
+_SUBAGENT_CONFIG_EXTS = frozenset(('.json', '.toml', '.yaml', '.yml', '.ini', '.conf', '.cfg'))
+_SUBAGENT_WRITE_PATH_RE = re.compile(
+    r'(?:(?:^|[|;&\r\n]\s*)\b(?:Set-Content|Out-File|Add-Content)\b\s+(?:-(?:Path|LiteralPath|FilePath)\s+)?["\']?([^\s"\'|;&>]+\.(?:py|cs|js|ts|tsx|jsx|json|toml|ya?ml|ini|cfg|conf|md|html|css|ps1|svg))|'
+    r'(?:\bopen\s*\(\s*r?["\']([^"\']+)["\']\s*,\s*["\'][wa][^"\']*["\'])|'
+    r'["\']([^"\']+\.(?:py|cs|js|ts|tsx|jsx|json|toml|ya?ml|ini|cfg|conf|md|html|css|ps1|svg))["\']\s*\)\.write_(?:text|bytes)\s*\(|'
+    r'(?<![-=])>{1,2}\s*["\']?([^\s"\'|;&]+?\.(?:py|cs|js|ts|tsx|jsx|json|toml|ya?ml|ini|cfg|conf|md|html|css|ps1|svg)))',
+    re.I,
+)
+_SUBAGENT_ERR_SKIP_RE = re.compile(
+    r'^(?:Log\s*:\s*file:///|Created At:|Completed At:|Command exited with code|Command output:|file:///|[A-Za-z]:[\\/][^\s]+$|\.{3}$|[-=*]{3,}$)',
+    re.I,
+)
+_SUBAGENT_MAX_CARD_CHARS = 460
+_SUBAGENT_MAX_CARDS = 8
+_SUBAGENT_MAX_BOARD_LINE_CHARS = 180
+_SUBAGENT_MAX_BOARD_LINES = 6
+_SUBAGENT_MAX_DIFF_NOTE_CHARS = 160
+_SUBAGENT_DISCOVER_INTERVAL_S = 3.0
+
+
+@dataclass
+class SubagentRecord:
+    id: str
+    role: str
+    provider: str
+    path: Path
+    depth: int = 1
+    status: str = ''
+    tail: TailState = field(default_factory=TailState)
+    last_stat: tuple[int, int] | None = None
+    last_card_hash: str = ''
+    sent_card_hash: str = ''
+    key_change_notes: list[str] = field(default_factory=list)
+    seen_edit_count: int = 0
+    seen_pass_test_count: int = 0
+    seen_fail_count: int = 0
+    last_fail_idx: int = -1
+    last_pass_test_idx: int = -1
+    last_active_at: float = 0.0
+
+
+@dataclass
+class SubagentPollDelta:
+    changed_children: int = 0
+    meaningful_change: bool = False
+    urgent_change: bool = False
+    new_board_lines: int = 0
+    urgent_board: bool = False
+
+
+@dataclass
+class SubagentTracker:
+    root_cid: str = ''
+    provider: str = ''
+    children: dict[str, SubagentRecord] = field(default_factory=dict)
+    plan_text: str = ''
+    plan_sent: bool = False
+    board_path: Path | None = None
+    board_offset: int = 0
+    pending_board_lines: list[str] = field(default_factory=list)
+    last_discover_at: float = 0.0
+    last_sent_summary_hash: str = ''
+
+
+def _clean_filename_token(raw: str) -> str:
+    s = (raw or '').strip()
+    s = s.replace('\\\\', '/').replace('\\', '/')
+    # Unwrap JSON/shell quotes left in truncated tool summaries
+    s = s.strip('"\'` ,;)]}')
+    if not s or '://' in s:
+        return ''
+    if _is_sensitive_path(s):
+        return ''
+    name = s.rsplit('/', 1)[-1].strip('"\'` ,;)]}')
+    if not name or name in ('.', '..') or _is_sensitive_path(name):
+        return ''
+    return name
+
+
+def _is_test_or_config_path(raw_path: str) -> bool:
+    clean = (raw_path or '').strip().replace('\\\\', '/').replace('\\', '/').strip('"\'`')
+    if not clean or _is_sensitive_path(clean):
+        return False
+    low = clean.lower()
+    base = low.rsplit('/', 1)[-1]
+    if base.startswith('test_') or '_test.' in base or '.test.' in base or '.spec.' in base or '/tests/' in low:
+        return True
+    return Path(base).suffix.lower() in _SUBAGENT_CONFIG_EXTS
+
+
+def _extract_edit_snippet_from_diff(raw_diff: str, max_chars: int = 110) -> str:
+    if not raw_diff:
+        return ''
+    txt = raw_diff.strip()
+    if txt.startswith('{'):
+        try:
+            obj = json.loads(txt)
+        except (ValueError, TypeError):
+            obj = None
+        if isinstance(obj, dict):
+            path_val = str(obj.get('Path') or obj.get('path') or obj.get('TargetFile') or '')
+            if not path_val:
+                # Inspect apply_patch-style payload inside dict
+                patch_txt = str(obj.get('patch') or obj.get('input') or '')
+                if patch_txt:
+                    return _extract_edit_snippet_from_diff(patch_txt, max_chars)
+                return ''
+            if not _is_test_or_config_path(path_val):
+                return ''
+            fname = _clean_filename_token(path_val)
+            if not fname:
+                return ''
+            old_s = ''
+            new_s = ''
+            edits = obj.get('Edits')
+            if isinstance(edits, list) and edits and isinstance(edits[0], dict):
+                old_s = str(edits[0].get('Target') or '')
+                new_s = str(edits[0].get('Replacement') or '')
+            elif 'Target' in obj or 'Replacement' in obj:
+                old_s = str(obj.get('Target') or '')
+                new_s = str(obj.get('Replacement') or '')
+            elif 'Content' in obj or 'content' in obj:
+                body = _clip_one_line(str(obj.get('Content') or obj.get('content') or ''), 50)
+                return _clip_one_line(f'{fname} (+{body})', max_chars) if body else ''
+            old_line = _clip_one_line(old_s, 36)
+            new_line = _clip_one_line(new_s, 36)
+            if old_line or new_line:
+                return _clip_one_line(f'{fname} (-{old_line} -> +{new_line})', max_chars)
+            return ''
+    # Raw unified/apply_patch text
+    cur_file = ''
+    old_ln = ''
+    new_ln = ''
+    for ln in txt.splitlines():
+        if ln.startswith('*** ') and 'File:' in ln:
+            cand = ln.split('File:', 1)[1].strip()
+            if _is_test_or_config_path(cand):
+                cur_file = _clean_filename_token(cand)
+            else:
+                cur_file = ''
+            old_ln = ''
+            new_ln = ''
+        elif cur_file and ln.startswith('-') and not ln.startswith('---') and not old_ln:
+            old_ln = _clip_one_line(ln[1:], 36)
+        elif cur_file and ln.startswith('+') and not ln.startswith('+++') and not new_ln:
+            new_ln = _clip_one_line(ln[1:], 36)
+            if old_ln or new_ln:
+                return _clip_one_line(f'{cur_file} (-{old_ln} -> +{new_ln})', max_chars)
+    if cur_file and (old_ln or new_ln):
+        return _clip_one_line(f'{cur_file} (-{old_ln} -> +{new_ln})', max_chars)
+    return ''
+
+
+def _extract_subagent_edited_files(st: TailState) -> list[str]:
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_p: str) -> None:
+        base = _clean_filename_token(raw_p)
+        if base and base not in seen:
+            seen.add(base)
+            files.append(base)
+
+    for ev in st.tool_events:
+        n_low = str(ev.get('name') or '').strip().lower()
+        if n_low in _NON_EXEC_TOOL_NAMES or n_low in _META_TOOL_NAMES:
+            continue
+        tgt = str(ev.get('target') or '')
+        if n_low in ('edit_file', 'write_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch'):
+            if tgt:
+                for ln in tgt.splitlines():
+                    if ln.strip():
+                        _add(ln)
+                        break
+        elif n_low in ('exec', 'run_command', 'shell', 'shell_command', 'exec_command', 'bash', 'custom_tool_call'):
+            for m in _PATCH_FILE_RE.finditer(tgt):
+                _add(m.group(1))
+            if not tgt:
+                continue
+            for m in _SUBAGENT_WRITE_PATH_RE.finditer(tgt):
+                picked = next((g for g in m.groups() if g), '')
+                if picked and not picked.startswith(('-', '$')):
+                    _add(picked)
+    return files
+
+
+_NON_TEST_EDIT_TOOLS = frozenset(('edit_file', 'write_file', 'replace_file_content', 'multi_replace_file_content', 'apply_patch'))
+
+
+def _is_real_test_event(ev: dict) -> bool:
+    n_low = str(ev.get('name') or '').strip().lower()
+    if n_low in _NON_EXEC_TOOL_NAMES or n_low in _META_TOOL_NAMES or n_low in _NON_TEST_EDIT_TOOLS:
+        return False
+    hay = f"{n_low} {ev.get('summary') or ''} {ev.get('target') or ''}".lower()
+    return any(k in hay for k in _TEST_KEYWORDS)
+
+
+def _pick_real_error_line(error_lines: list[str]) -> str:
+    for raw in reversed(error_lines):
+        ln = (raw or '').strip()
+        if not ln:
+            continue
+        if _SUBAGENT_ERR_SKIP_RE.search(ln):
+            continue
+        return _clip_one_line(ln, 110)
+    return ''
+
+
+def _open_sqlite_ro(db_path: Path, timeout_s: float = 0.5) -> sqlite3.Connection:
+    con = sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=timeout_s)
+    con.execute('PRAGMA query_only=1')
+    return con
+
+
+def discover_child_sessions(
+    provider: str,
+    root_cid: str,
+    *,
+    agy_dir: Path | None = None,
+    codex_dir: Path | None = None,
+    max_depth: int = 3,
+) -> tuple[dict[str, dict], Path | None]:
+    """Strictly read-only discovery of nested AGY/Codex child sessions and Swarm members."""
+    found: dict[str, dict] = {}
+    board_path: Path | None = None
+    if not root_cid:
+        return found, board_path
+    if provider == 'AGY':
+        base = Path(agy_dir) if agy_dir is not None else (Path.home() / '.gemini' / 'antigravity')
+        db = base / 'conversation_summaries.db'
+        brain = base / 'brain'
+        if db.is_file():
+            try:
+                with closing(_open_sqlite_ro(db)) as con:
+                    frontier = [(root_cid, 0)]
+                    seen_parents = {root_cid}
+                    while frontier:
+                        pid, depth = frontier.pop(0)
+                        if depth >= max_depth:
+                            continue
+                        rows = con.execute(
+                            'SELECT conversation_id, agent_name, status, nesting_depth '
+                            'FROM conversation_summaries WHERE parent_conversation_id = ?',
+                            (pid,),
+                        ).fetchall()
+                        for cid, agent_name, status, ndepth in rows:
+                            cid_s = str(cid or '').strip()
+                            if not cid_s:
+                                continue
+                            tr = brain / cid_s / '.system_generated' / 'logs' / 'transcript.jsonl'
+                            if cid_s not in found:
+                                found[cid_s] = {
+                                    'id': cid_s,
+                                    'role': str(agent_name or 'subagent').strip() or 'subagent',
+                                    'status': str(status or ''),
+                                    'depth': int(ndepth if ndepth is not None else depth + 1),
+                                    'path': tr,
+                                }
+                            if cid_s not in seen_parents:
+                                seen_parents.add(cid_s)
+                                frontier.append((cid_s, depth + 1))
+            except (OSError, sqlite3.Error, ValueError):
+                pass
+        sdir = brain / root_cid / '.system_generated' / 'swarm'
+        if sdir.is_dir():
+            bp = sdir / 'board.jsonl'
+            if bp.is_file():
+                board_path = bp
+            mjson = sdir / 'members.json'
+            if mjson.is_file():
+                try:
+                    members = json.loads(mjson.read_text(encoding='utf-8', errors='replace')).get('members') or {}
+                    for mname, info in members.items():
+                        if mname == 'coordinator' or not isinstance(info, dict):
+                            continue
+                        wcid = str(info.get('conversation_id') or '').strip()
+                        if not wcid:
+                            continue
+                        tr = brain / wcid / '.system_generated' / 'logs' / 'transcript.jsonl'
+                        if wcid in found:
+                            found[wcid]['role'] = str(mname)
+                            found[wcid]['status'] = str(info.get('phase') or found[wcid].get('status') or '')
+                        else:
+                            found[wcid] = {
+                                'id': wcid,
+                                'role': str(mname),
+                                'status': str(info.get('phase') or ''),
+                                'depth': 1,
+                                'path': tr,
+                            }
+                except (OSError, ValueError):
+                    pass
+    elif provider == 'Codex':
+        if codex_dir is not None:
+            prof_dirs = [Path(codex_dir)]
+        else:
+            prof_dirs = sorted(p for p in Path.home().glob('.codex*') if p.is_dir())
+        for pdir in prof_dirs:
+            db = pdir / 'state_5.sqlite'
+            if not db.is_file():
+                continue
+            try:
+                with closing(_open_sqlite_ro(db)) as con:
+                    frontier = [(root_cid, 0)]
+                    seen_parents = {root_cid}
+                    while frontier:
+                        pid, depth = frontier.pop(0)
+                        if depth >= min(max_depth, 2):
+                            continue
+                        rows = con.execute(
+                            'SELECT id, source, rollout_path FROM threads WHERE source LIKE ?',
+                            (f'%"{pid}"%',),
+                        ).fetchall()
+                        for cid, raw_src, rpath in rows:
+                            cid_s = str(cid or '').strip()
+                            if not cid_s or cid_s == root_cid:
+                                continue
+                            role = 'subagent'
+                            try:
+                                src = json.loads(raw_src) if raw_src else {}
+                                spawn = (src.get('subagent') or {}).get('thread_spawn') or {}
+                                raw_role = str(spawn.get('agent_path') or spawn.get('agent_nickname') or 'subagent')
+                                role = raw_role.split('/')[-1].strip() or 'subagent'
+                            except (ValueError, AttributeError):
+                                pass
+                            rp = Path(str(rpath)) if rpath else Path('')
+                            if cid_s not in found:
+                                found[cid_s] = {
+                                    'id': cid_s,
+                                    'role': role,
+                                    'status': 'codex',
+                                    'depth': depth + 1,
+                                    'path': rp,
+                                }
+                            if cid_s not in seen_parents:
+                                seen_parents.add(cid_s)
+                                frontier.append((cid_s, depth + 1))
+            except (OSError, sqlite3.Error, ValueError):
+                continue
+    return found, board_path
+
+
+def _load_swarm_plan_text(board_path: Path | None) -> str:
+    if board_path is None:
+        return ''
+    plan_p = board_path.parent / 'plan.json'
+    if not plan_p.is_file():
+        return ''
+    try:
+        pl = json.loads(plan_p.read_text(encoding='utf-8', errors='replace'))
+        goal = pl.get('goal') or {}
+        tasks = pl.get('tasks') or {}
+        g_title = _clip_one_line(str(goal.get('title') or ''), 70)
+        g_line = _clip_one_line(str(goal.get('line') or ''), 90)
+        out = f'SWARM_GOAL: {g_title} | {g_line}' if (g_title or g_line) else ''
+        if isinstance(tasks, dict) and tasks:
+            t_items = [f'{k}:{_clip_one_line(str(v), 48)}' for k, v in list(tasks.items())[:6]]
+            t_line = 'SWARM_TASKS: ' + ' ; '.join(t_items)
+            out = (out + '\n' + t_line) if out else t_line
+        return out
+    except (OSError, ValueError):
+        return ''
+
+
+def _build_subagent_card(rec: SubagentRecord, max_chars: int = _SUBAGENT_MAX_CARD_CHARS) -> tuple[str, int]:
+    st = rec.tail
+    edits = _extract_subagent_edited_files(st)
+    risks = [
+        str(ev.get('name') or 'tool')
+        for ev in st.tool_events
+        if ev.get('high_risk') and str(ev.get('name') or '').strip().lower() not in _NON_EXEC_TOOL_NAMES | _META_TOOL_NAMES
+    ]
+    tests = [ev for ev in st.tool_events if _is_real_test_event(ev)]
+    fail_evs = [
+        (i, ev) for i, ev in enumerate(st.tool_events)
+        if str(ev.get('name') or '').strip().lower() not in _NON_EXEC_TOOL_NAMES | _META_TOOL_NAMES
+        and ((isinstance(ev.get('exit'), int) and not isinstance(ev.get('exit'), bool) and ev['exit'] != 0) or ev.get('structured_error'))
+    ]
+    last_fail_idx = fail_evs[-1][0] if fail_evs else -1
+    last_pass_idx = -1
+    for i, ev in enumerate(st.tool_events):
+        if _is_real_test_event(ev) and isinstance(ev.get('exit'), int) and not isinstance(ev.get('exit'), bool) and ev['exit'] == 0:
+            last_pass_idx = i
+    rec.last_fail_idx = last_fail_idx
+    rec.last_pass_test_idx = last_pass_idx
+    healed = bool(fail_evs) and last_pass_idx > last_fail_idx and st.last_edit_idx <= last_pass_idx
+    unresolved_fails = 0 if healed else len(fail_evs)
+    mod_after = st.last_edit_idx > st.last_test_idx if st.last_edit_idx >= 0 else False
+    latest_err = _pick_real_error_line(st.error_lines) if not healed else ''
+    final_msg = _clip_one_line(st.assistant_finals[-1], 110) if st.assistant_finals else ''
+
+    lines = [
+        f'[{rec.role}#{rec.id[:6]}] d={rec.depth} tools={len(st.tool_events)} edits={len(edits)} fails={unresolved_fails} mod_after_test={mod_after}'
+    ]
+    if edits:
+        lines.append('  改动: ' + ', '.join(edits[:6]) + (f' (+{len(edits) - 6})' if len(edits) > 6 else ''))
+    if rec.key_change_notes:
+        note_txt = ' ; '.join(rec.key_change_notes[-2:])
+        if len(note_txt) > _SUBAGENT_MAX_DIFF_NOTE_CHARS:
+            note_txt = note_txt[: _SUBAGENT_MAX_DIFF_NOTE_CHARS - 1] + '…'
+        lines.append('  关键变更: ' + note_txt)
+    if risks:
+        lines.append('  高危: ' + ', '.join(dict.fromkeys(risks))[:80])
+    if tests:
+        last_t = tests[-1]
+        lines.append(f"  最近测试: {last_t['name']} exit={last_t.get('exit')} {_clip_one_line(str(last_t.get('result') or ''), 70)}")
+    if fail_evs:
+        _, lf = fail_evs[-1]
+        label = '历史失败(已重测通过)' if healed else '失败'
+        lines.append(f"  {label}: {lf['name']} exit={lf.get('exit')} {_clip_one_line(str(lf.get('target') or lf.get('summary') or ''), 80)}")
+    if latest_err:
+        lines.append('  末报错: ' + latest_err)
+    if final_msg:
+        lines.append('  交付: ' + final_msg)
+    card = '\n'.join(lines)
+    if len(card) > max_chars:
+        card = card[: max_chars - 1] + '…'
+    priority = (unresolved_fails * 100) + (40 if risks else 0) + (30 if mod_after else 0) + min(len(st.tool_events), 25)
+    return card, priority
+
+
+def poll_subagents(
+    tracker: SubagentTracker,
+    provider: str,
+    root_cid: str,
+    *,
+    now: float | None = None,
+    discover_interval_s: float = _SUBAGENT_DISCOVER_INTERVAL_S,
+    agy_dir: Path | None = None,
+    codex_dir: Path | None = None,
+) -> SubagentPollDelta:
+    """Incrementally poll child sessions and Swarm board using strictly read-only handles."""
+    delta = SubagentPollDelta()
+    if provider not in ('AGY', 'Codex') or not root_cid:
+        return delta
+    ts = time.monotonic() if now is None else now
+    if tracker.root_cid != root_cid or tracker.provider != provider:
+        tracker.root_cid = root_cid
+        tracker.provider = provider
+        tracker.children.clear()
+        tracker.plan_text = ''
+        tracker.plan_sent = False
+        tracker.board_path = None
+        tracker.board_offset = 0
+        tracker.pending_board_lines.clear()
+        tracker.last_discover_at = 0.0
+        tracker.last_sent_summary_hash = ''
+
+    if tracker.last_discover_at <= 0.0 or (ts - tracker.last_discover_at >= discover_interval_s):
+        tracker.last_discover_at = ts
+        discovered, bp = discover_child_sessions(provider, root_cid, agy_dir=agy_dir, codex_dir=codex_dir)
+        for cid, meta in discovered.items():
+            rec = tracker.children.get(cid)
+            if rec is None:
+                tracker.children[cid] = SubagentRecord(
+                    id=cid, role=meta['role'], provider=provider, path=meta['path'],
+                    depth=meta['depth'], status=meta['status'], last_active_at=ts,
+                )
+            else:
+                rec.role = meta['role']
+                rec.status = meta['status']
+                if meta['path'] and not rec.path.is_file():
+                    rec.path = meta['path']
+        if bp is not None and bp.is_file():
+            if tracker.board_path != bp:
+                tracker.board_path = bp
+                tracker.board_offset = 0
+                tracker.plan_text = _load_swarm_plan_text(bp)
+
+    # Incremental Swarm board read
+    if tracker.board_path is not None and tracker.board_path.is_file():
+        try:
+            with tracker.board_path.open('rb') as f:
+                f.seek(tracker.board_offset)
+                chunk = f.read()
+            last_nl = chunk.rfind(b'\n')
+            if last_nl >= 0:
+                complete = chunk[: last_nl + 1]
+                tracker.board_offset += len(complete)
+                for raw_ln in complete.splitlines():
+                    if not raw_ln.strip():
+                        continue
+                    try:
+                        o = json.loads(raw_ln.decode('utf-8', errors='replace'))
+                    except ValueError:
+                        continue
+                    seq = o.get('seq', '?')
+                    ag = str(o.get('agent') or '?')
+                    kind = str(o.get('kind') or 'msg')
+                    txt_raw = str(o.get('text') or '')
+                    line = f'#{seq} [{ag}/{kind}] {_clip_one_line(txt_raw, _SUBAGENT_MAX_BOARD_LINE_CHARS)}'
+                    tracker.pending_board_lines.append(line)
+                    delta.new_board_lines += 1
+                    if kind != 'brief':
+                        delta.meaningful_change = True
+                        if _has_subagent_fail_signal(txt_raw):
+                            delta.urgent_board = True
+                            delta.urgent_change = True
+        except OSError:
+            pass
+
+    # Incremental child transcript tailing
+    for rec in tracker.children.values():
+        p = rec.path
+        if not p or not p.is_file():
+            continue
+        try:
+            st_info = p.stat()
+            cur_stat = (st_info.st_size, st_info.st_mtime_ns)
+        except OSError:
+            continue
+        if cur_stat == rec.last_stat:
+            continue
+        rec.last_stat = cur_stat
+        prev_tools = len(rec.tail.tool_events)
+        prev_finals = len(rec.tail.assistant_finals)
+        prev_edits = len(rec.tail.tool_edit_diffs)
+        prev_fail_idx = rec.last_fail_idx
+        prev_pass_idx = rec.last_pass_test_idx
+        tail_session(provider, p, rec.tail)
+        # Extract key test/config edit snippets from newly appended edits
+        if len(rec.tail.tool_edit_diffs) > prev_edits:
+            for raw_d in rec.tail.tool_edit_diffs[prev_edits:]:
+                note = _extract_edit_snippet_from_diff(raw_d)
+                if note and note not in rec.key_change_notes:
+                    rec.key_change_notes.append(note)
+            if len(rec.key_change_notes) > 8:
+                del rec.key_change_notes[:-8]
+        card, _ = _build_subagent_card(rec)
+        card_hash = _text_sha256(card)[:16]
+        if card_hash != rec.last_card_hash:
+            rec.last_card_hash = card_hash
+            rec.last_active_at = ts
+            delta.changed_children += 1
+            new_evs = rec.tail.tool_events[prev_tools:]
+            has_non_readonly_ev = any(
+                str(ev.get('name') or '').strip().lower() not in _NON_EXEC_TOOL_NAMES | _META_TOOL_NAMES
+                for ev in new_evs
+            )
+            has_new_final = len(rec.tail.assistant_finals) > prev_finals
+            has_new_risk = any(
+                ev.get('high_risk') and str(ev.get('name') or '').strip().lower() not in _NON_EXEC_TOOL_NAMES | _META_TOOL_NAMES
+                for ev in new_evs
+            )
+            has_new_unresolved_fail = (
+                rec.last_fail_idx > prev_fail_idx
+                and not (rec.last_pass_test_idx > rec.last_fail_idx and rec.tail.last_edit_idx <= rec.last_pass_test_idx)
+            )
+            has_new_pass = rec.last_pass_test_idx > prev_pass_idx
+            if has_non_readonly_ev or has_new_final or len(rec.tail.tool_edit_diffs) > prev_edits or has_new_pass:
+                delta.meaningful_change = True
+            if has_new_risk or has_new_unresolved_fail:
+                delta.urgent_change = True
+    return delta
+
+
+def format_subagent_delta(
+    tracker: SubagentTracker,
+    *,
+    initial: bool = False,
+    commit: bool = False,
+    max_cards: int = _SUBAGENT_MAX_CARDS,
+    max_board_lines: int = _SUBAGENT_MAX_BOARD_LINES,
+) -> str:
+    """Format compact, deduplicated child hard-ledger cards and Swarm board deltas."""
+    parts: list[str] = []
+    if tracker.plan_text and (initial or not tracker.plan_sent):
+        parts.append(tracker.plan_text)
+    if tracker.pending_board_lines:
+        skipped = max(0, len(tracker.pending_board_lines) - max_board_lines)
+        board_slice = tracker.pending_board_lines[-max_board_lines:]
+        head_note = f'（此前 {skipped} 条旧消息已略）\n' if skipped > 0 else ''
+        parts.append('SWARM_BOARD:\n' + head_note + '\n'.join(board_slice))
+    elif initial and tracker.board_path is not None and tracker.board_path.is_file():
+        # On rotation, include nothing stale if already drained
+        pass
+
+    scored_cards: list[tuple[int, float, SubagentRecord, str, str]] = []
+    for rec in tracker.children.values():
+        if not rec.tail.tool_events and not rec.tail.assistant_finals:
+            continue
+        card, prio = _build_subagent_card(rec)
+        chash = _text_sha256(card)[:16]
+        if initial or chash != rec.sent_card_hash:
+            scored_cards.append((prio, rec.last_active_at, rec, card, chash))
+    scored_cards.sort(key=lambda x: (-x[0], -x[1]))
+    picked = scored_cards[:max_cards]
+    if picked:
+        parts.append('\n\n'.join(item[3] for item in picked))
+
+    text = '\n\n'.join(parts).strip()
+    if commit:
+        if tracker.plan_text:
+            tracker.plan_sent = True
+        if tracker.pending_board_lines:
+            tracker.pending_board_lines.clear()
+        for _, _, rec, _, chash in picked:
+            rec.sent_card_hash = chash
+        if text:
+            tracker.last_sent_summary_hash = _text_sha256(text)[:16]
+    return text
+
+
 def build_initial_packet(
     st: TailState,
     facts: dict,
@@ -1657,6 +2954,8 @@ def build_initial_packet(
     cursor: PacketCursor | None = None,
     include_context_slot: bool = True,
     context_dir: str | Path | None = None,
+    subagent_summary: str = '',
+    include_origin_anchor: bool = True,
 ) -> str:
     early = [f"[旧轮答复] {_clip(a, 240)}" for a in st.assistant_finals[:-2]]
     recent = [f"[主AI回复]\n{a}" for a in st.assistant_finals[-2:]]
@@ -1666,15 +2965,23 @@ def build_initial_packet(
     op_txt = _format_active_opinions(active_opinions)
     disc_txt = _format_discussions(recent_discussions)
     slot_txt = load_context_slot(context_dir) if include_context_slot else ''
+    anchor_txt = (
+        format_origin_anchor(st)
+        if (include_origin_anchor and (st.anchor_first_fail or st.anchor_scope_note or len(st.user_messages) >= 2 or len(st.assistant_finals) >= 2))
+        else ''
+    )
     blocks = [
         f"【NORTH_STAR】\n{facts['north_star']}" if facts['north_star'] else '',
+        f"【项目已证伪路线与硬约束（摘要）】\n{facts['project_memory']}" if facts.get('project_memory') else '',
         f"【本地扩展上下文】\n{slot_txt}" if slot_txt else '',
         f"【当前屏幕上已有提醒】\n{op_txt}" if op_txt else '',
         f"【用户与另想近期讨论共识】\n{disc_txt}" if disc_txt else '',
+        f"【原错锚点（随当前任务滚动）】\n{anchor_txt}" if anchor_txt else '',
         '【会话历史】\n' + '\n\n'.join(users + early + recent),
         f"【附图】\n{img_desc}" if img_desc else '',
         ('【rejected_directions】\n' + '\n'.join(f'- {r}' for r in rej)) if rej else '',
         f"【真实执行与退出码】\n{facts['exec_trace']}",
+        f"【子Agent与团队执行硬账】\n{subagent_summary}" if subagent_summary else '',
         f"【只读事实核查提示】\n{facts['claim_checks']}" if facts.get('claim_checks') else '',
         f"【变更 diff】\n{facts['diff']}" if facts['diff'] else '',
         f"【关联原件与符号引用】\n{facts['context_refs']}" if facts['context_refs'] else '',
@@ -1688,7 +2995,7 @@ def build_initial_packet(
     ctx_hash = _text_sha256(ctx_txt)
     diff_hash = _text_sha256(diff_txt)
     tool_sigs = {i: _tool_event_sig(ev) for i, ev in enumerate(st.tool_events)}
-    exec_flags = _compute_exec_flags(st)
+    exec_flags = _compute_exec_flags_state(st)
     diff_blocks = _extract_complete_block_hashes(diff_txt, _split_diff_blocks)
     if diff_txt and _CLIP_MARKER_RE.search(diff_txt):
         raw_diff_blocks = _split_diff_blocks(str(facts.get('_diff_raw') or diff_txt))
@@ -1703,6 +3010,7 @@ def build_initial_packet(
                 ctx_blocks[body0.splitlines()[0].strip()] = _text_sha256(body0)
     probes_hash = _text_sha256(global_probes)
     claim_hash = _text_sha256(str(facts.get('claim_checks') or ''))
+    sub_hash = _text_sha256(subagent_summary)
     if cursor is not None:
         cursor.last_sent_counts = counts
         cursor.last_sent_tool_seq = st._tool_update_seq
@@ -1719,6 +3027,7 @@ def build_initial_packet(
         cursor.sent_ctx_blocks = ctx_blocks
         cursor.last_sent_probes_hash = probes_hash
         cursor.last_sent_claim_hash = claim_hash
+        cursor.last_sent_subagent_hash = sub_hash
     else:
         st._last_sent_counts = counts
         st._last_sent_tool_seq = st._tool_update_seq
@@ -1735,6 +3044,7 @@ def build_initial_packet(
         st._sent_ctx_blocks = ctx_blocks
         st._last_sent_probes_hash = probes_hash
         st._last_sent_claim_hash = claim_hash
+        st._last_sent_subagent_hash = sub_hash
     return _clip('\n\n'.join(b for b in blocks if b), 96 * 1024)
 
 
@@ -1750,6 +3060,8 @@ def build_delta_packet(
     force_emit: bool = False,
     turn_boundary: str = '',
     cursor: PacketCursor | None = None,
+    subagent_summary: str = '',
+    include_origin_anchor: bool = False,
 ) -> str:
     if cursor is not None:
         u0, a0, t0, e0, d0 = cursor.last_sent_counts
@@ -1768,6 +3080,7 @@ def build_delta_packet(
         sent_ctx_blocks = cursor.sent_ctx_blocks
         prev_probes_hash = cursor.last_sent_probes_hash
         prev_claim_hash = cursor.last_sent_claim_hash
+        prev_sub_hash = cursor.last_sent_subagent_hash
     else:
         u0, a0, t0, e0, d0 = st._last_sent_counts
         if st._last_sent_error_epoch != st._error_epoch:
@@ -1785,6 +3098,7 @@ def build_delta_packet(
         sent_ctx_blocks = st._sent_ctx_blocks
         prev_probes_hash = st._last_sent_probes_hash
         prev_claim_hash = st._last_sent_claim_hash
+        prev_sub_hash = st._last_sent_subagent_hash
 
     def _set_attr(cursor_name: str, tail_name: str, val: object) -> None:
         if cursor is not None:
@@ -1825,15 +3139,14 @@ def build_delta_packet(
             if sent_tool_sigs.get(i) != sig:
                 changed_tools.append((i, ev, sig))
         new_errors = st.error_lines[e0:]
-        cur_flags = _compute_exec_flags(st)
+        cur_flags = _compute_exec_flags_state(st)
         flags_changed = cur_flags != prev_exec_flags
         if changed_tools or new_errors or flags_changed:
             delta_exec_lines = _merge_and_format_tool_events([ev for _, ev, _ in changed_tools], limit=25)
             if new_errors:
                 delta_exec_lines.append('报错摘要:\n' + '\n'.join(new_errors[-40:]))
             delta_exec_txt = _clip(
-                f"modified_after_last_test={cur_flags[0]}\nonly_isolated_unit_tests={cur_flags[1]}\n"
-                + '\n'.join(delta_exec_lines),
+                _format_exec_flags_header(st) + '\n'.join(delta_exec_lines),
                 6144,
             )
             parts.append(f"【新增执行事实】\n{delta_exec_txt}")
@@ -1888,12 +3201,21 @@ def build_delta_packet(
     if editor_text is not None:
         parts.append(f"【当前编辑区】\n{editor_text}")
         has_delta = True
+    sub_hash = _text_sha256(subagent_summary)
+    if subagent_summary and (force_emit or sub_hash != prev_sub_hash):
+        parts.append(f"【子Agent与团队执行硬账】\n{subagent_summary}")
+        _set_attr('last_sent_subagent_hash', '_last_sent_subagent_hash', sub_hash)
+        has_delta = True
     counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
     _set_attr('last_sent_counts', '_last_sent_counts', counts)
     _set_attr('last_sent_tool_seq', '_last_sent_tool_seq', st._tool_update_seq)
     _set_attr('last_sent_error_epoch', '_last_sent_error_epoch', st._error_epoch)
     if not has_delta and not (force_emit and runtime_tail):
         return ''
+    if include_origin_anchor and (st.anchor_first_fail or st.anchor_scope_note or len(st.tool_events) >= 3 or len(st.user_messages) > st.anchor_turn_idx):
+        anchor_txt = format_origin_anchor(st)
+        if anchor_txt:
+            parts.insert(0, f'【原错锚点（随当前任务滚动）】\n{anchor_txt}')
     if op_txt := _format_active_opinions(active_opinions):
         parts.insert(0, f'【当前屏幕上已有提醒】\n{op_txt}')
     if turn_boundary:
@@ -1912,11 +3234,19 @@ def build_delta_packet(
             (k, body) for k, body in ctx_blocks
             if sent_ctx_blocks.get(k) != _text_sha256(body)
         ]
+        omitted_keys = [
+            k for k, body in ctx_blocks
+            if sent_ctx_blocks.get(k) == _text_sha256(body)
+        ]
+        omitted_note = _format_ctx_omitted_note(omitted_keys)
         if changed_ctx:
             delta_ctx, packed_ctx_hashes = _pack_blocks_with_budget(changed_ctx, '\n\n', 6144)
-            parts.append(f"【关联原件与符号引用】\n{delta_ctx}")
+            ctx_block_txt = f"【关联原件与符号引用】\n{delta_ctx}" + (f"\n{omitted_note}" if omitted_note else '')
+            parts.append(ctx_block_txt)
             sent_ctx_blocks.update(packed_ctx_hashes)
             _set_attr('last_sent_ctx_hash', '_last_sent_ctx_hash', _text_sha256(str(facts.get('context_refs') or '')))
+        elif omitted_note:
+            parts.append(f"【证据边界】\n{omitted_note}")
     probes_hash = _text_sha256(global_probes)
     if global_probes:
         if force_emit or bool(turn_boundary) or probes_hash != prev_probes_hash:
@@ -1927,3 +3257,371 @@ def build_delta_packet(
     if runtime_tail:
         parts.append(runtime_tail)
     return '\n\n'.join(parts)
+
+
+# --- P2-1: Deterministic project decision/falsified-route memory extractor ---
+_PROJECT_MEMORY_DOC_NAMES = ('FALSIFIED_ROUTES.md', 'CONTRACT.md')
+_PROJECT_MEMORY_CACHE_MAX = 32
+_PROJECT_MEMORY_CACHE: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+_PM_MD_DECOR_RE = re.compile(r'\*\*|__|`')
+_PM_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\([^)]+\)')
+_PM_CN_PAREN_RE = re.compile(r'（[^（）]{1,40}）')
+_PM_WS_RE = re.compile(r'\s+')
+_PM_CONSTRAINT_MARKER_RE = re.compile(r'禁区|红线|铁律|策略|原则|严禁|禁止|不得|规范')
+
+
+def _pm_clean_md(text: str, *, strip_parens: bool = False) -> str:
+    s = _PM_MD_LINK_RE.sub(r'\1', text or '')
+    s = _PM_MD_DECOR_RE.sub('', s)
+    if strip_parens:
+        s = _PM_CN_PAREN_RE.sub('', s)
+    return _PM_WS_RE.sub(' ', s).strip()
+
+
+def _pm_clip_line(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip('，,；;、:： ') + '…'
+
+
+def _pm_pack_lines_waterfill(items: list[str], budget: int, *, min_cap: int = 24) -> list[str]:
+    if not items or budget <= 0:
+        return []
+    n = len(items)
+    avail = max(n * min_cap, budget - (n - 1))
+    lo, hi = min_cap, max(len(x) for x in items)
+    best = lo
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if sum(min(len(x), mid) for x in items) <= avail:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    out: list[str] = []
+    used = 0
+    for item in items:
+        clipped = _pm_clip_line(item, best)
+        extra = len(clipped) + (1 if out else 0)
+        if used + extra > budget:
+            break
+        out.append(clipped)
+        used += extra
+    return out
+
+
+def _extract_falsified_doc(path: Path, budget: int) -> list[str]:
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+    raw_items: list[str] = []
+    in_boundary = False
+    boundary_notes: list[str] = []
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith('## '):
+            in_boundary = False
+            continue
+        if s.startswith('- **证据边界'):
+            in_boundary = True
+            continue
+        if in_boundary:
+            if s.startswith('- ') and not raw.startswith('  '):
+                in_boundary = False
+            elif s.startswith('- '):
+                boundary_notes.append(_pm_clean_md(s[2:], strip_parens=True))
+    if boundary_notes:
+        raw_items.append('边界:' + boundary_notes[-1])
+    for raw in lines:
+        s = raw.strip()
+        if not (s.startswith('|') and s.endswith('|')):
+            continue
+        cells = [c.strip() for c in s.strip('|').split('|')]
+        if len(cells) < 4 or not re.fullmatch(r'\d+', cells[0]):
+            continue
+        idx = cells[0]
+        conclusion = _pm_clean_md(cells[-1], strip_parens=True) or _pm_clean_md(cells[1], strip_parens=True)
+        if conclusion:
+            raw_items.append(f'{idx}.{conclusion}')
+    return _pm_pack_lines_waterfill(raw_items, budget, min_cap=28)
+
+
+def _extract_contract_doc(path: Path, budget: int) -> list[str]:
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+    sec_buckets: list[list[str]] = []
+    cur_bucket: list[str] | None = None
+    cur_section = ''
+    seen: set[str] = set()
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith('## '):
+            cur_section = _pm_clean_md(s[3:], strip_parens=True)
+            cur_bucket = []
+            sec_buckets.append(cur_bucket)
+            continue
+        if not raw.startswith('- ') or cur_bucket is None:
+            continue
+        is_bold = s.startswith('- **')
+        in_norm_sec = bool(_PM_CONSTRAINT_MARKER_RE.search(cur_section))
+        cleaned = _pm_clean_md(s[2:], strip_parens=True)
+        if not cleaned or cleaned.endswith(('：', ':')):
+            continue
+        if (is_bold and _PM_CONSTRAINT_MARKER_RE.search(cleaned)) or in_norm_sec:
+            first_sent = cleaned.split('。', 1)[0].strip()
+            if first_sent and not first_sent.endswith(('：', ':')) and first_sent not in seen:
+                seen.add(first_sent)
+                cur_bucket.append('-' + first_sent)
+    non_empty = [b for b in sec_buckets if b]
+    if not non_empty:
+        return []
+    ordered: list[str] = []
+    idx = 0
+    while True:
+        progressed = False
+        for b in non_empty:
+            if idx < len(b):
+                ordered.append(b[idx])
+                progressed = True
+        if not progressed:
+            break
+        idx += 1
+    return _pm_pack_lines_waterfill(ordered, budget, min_cap=36)
+
+
+def _doc_root_has_project_memory(d: Path) -> bool:
+    try:
+        return any((d / name).is_file() for name in _PROJECT_MEMORY_DOC_NAMES)
+    except OSError:
+        return False
+
+
+def _resolve_project_doc_root(
+    repo_root: Path | None,
+    touched_paths: set[Path] | None = None,
+) -> Path | None:
+    if repo_root is not None:
+        try:
+            resolved_repo = repo_root.resolve()
+        except OSError:
+            resolved_repo = None
+        if resolved_repo is not None and not _is_sensitive_path(resolved_repo) and _doc_root_has_project_memory(resolved_repo):
+            return resolved_repo
+    if not touched_paths:
+        return None
+    counts: dict[str, tuple[int, Path]] = {}
+    for tp in touched_paths:
+        try:
+            cur = tp.resolve()
+        except OSError:
+            continue
+        if _is_sensitive_path(cur):
+            continue
+        start = cur if cur.is_dir() else cur.parent
+        d = start
+        for _ in range(5):
+            if _is_sensitive_path(d):
+                break
+            if _doc_root_has_project_memory(d):
+                key = d.as_posix().lower()
+                prev_cnt, prev_path = counts.get(key, (0, d))
+                counts[key] = (prev_cnt + 1, prev_path)
+                break
+            parent = d.parent
+            if parent == d:
+                break
+            d = parent
+    if not counts:
+        return None
+    return max(counts.values(), key=lambda pair: (pair[0], len(pair[1].as_posix())))[1]
+
+
+def _project_memory_sig(root: Path) -> tuple[int, int, int, int]:
+    vals: list[int] = []
+    for name in _PROJECT_MEMORY_DOC_NAMES:
+        p = root / name
+        try:
+            st = p.stat()
+            vals.extend((int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            vals.extend((0, 0))
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def extract_project_decision_memory(doc_root: str | Path, *, max_chars: int = 1200) -> str:
+    """Deterministically extract project falsified routes and hard constraints with (mtime_ns, size) cache."""
+    if max_chars <= 0:
+        return ''
+    try:
+        root = Path(doc_root).resolve()
+    except OSError:
+        return ''
+    if not root.is_dir() or _is_sensitive_path(root):
+        return ''
+    f_path = root / 'FALSIFIED_ROUTES.md'
+    c_path = root / 'CONTRACT.md'
+    has_f = f_path.is_file()
+    has_c = c_path.is_file()
+    if not has_f and not has_c:
+        return ''
+    sig = _project_memory_sig(root)
+    cache_key = f'{root.as_posix().lower()}|{max_chars}'
+    cached = _PROJECT_MEMORY_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    header_f = '[已证伪路线(FALSIFIED_ROUTES.md)]'
+    header_c = '[硬约束(CONTRACT.md)]'
+    if has_f and has_c:
+        overhead = len(header_f) + len(header_c) + 4
+        avail = max(0, max_chars - overhead)
+        f_budget = int(avail * 0.56)
+        c_budget = avail - f_budget
+    elif has_f:
+        f_budget = max(0, max_chars - len(header_f) - 1)
+        c_budget = 0
+    else:
+        f_budget = 0
+        c_budget = max(0, max_chars - len(header_c) - 1)
+    f_lines = _extract_falsified_doc(f_path, f_budget) if has_f else []
+    c_lines = _extract_contract_doc(c_path, c_budget) if has_c else []
+    parts: list[str] = []
+    if f_lines:
+        parts.append(header_f + '\n' + '\n'.join(f_lines))
+    if c_lines:
+        parts.append(header_c + '\n' + '\n'.join(c_lines))
+    result = '\n\n'.join(parts).strip()
+    if len(result) > max_chars:
+        result = result[: max(1, max_chars - 1)].rstrip() + '…'
+    if len(_PROJECT_MEMORY_CACHE) >= _PROJECT_MEMORY_CACHE_MAX:
+        _PROJECT_MEMORY_CACHE.pop(next(iter(_PROJECT_MEMORY_CACHE)))
+    _PROJECT_MEMORY_CACHE[cache_key] = (sig, result)
+    return result
+
+
+# --- P2-2: Strict whitelisted read-only local slice reader for NEED_READ ---
+MAX_NEED_READ_LINES = 60
+MAX_NEED_READ_FILE_BYTES = 5 * 1024 * 1024
+_NEED_READ_SENSITIVE_NAME_RE = re.compile(
+    r'(?:^|/)(?:\.env(?:\..+)?|id_rsa.*|id_ed25519.*|.*(?:secret|credential|password|token|apikey|api_key).*)$',
+    re.I,
+)
+_NEED_READ_BLOCKED_EXTS = frozenset((
+    '.key', '.pem', '.pfx', '.p12', '.jks', '.kdbx',
+    '.exe', '.dll', '.pdb', '.bin', '.zip', '.7z', '.tar', '.gz',
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf',
+    '.db', '.sqlite', '.sqlite3', '.woff', '.woff2', '.ttf',
+))
+
+
+def safe_read_file_slice(
+    path_str: str,
+    start: int,
+    end: int,
+    *,
+    repo_root: str | Path | None = None,
+    touched_paths: set[Path] | None = None,
+    extra_allowed_roots: tuple[Path, ...] = (),
+) -> dict:
+    """Whitelisted read-only file slice reader (<=60 lines, resolved junction-safe, blocks sensitive/binary)."""
+    t0 = time.perf_counter()
+    if start < 1 or end < start:
+        return {'ok': False, 'reason': 'invalid_line_range', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    span = end - start + 1
+    if span > MAX_NEED_READ_LINES:
+        return {
+            'ok': False,
+            'reason': f'exceeds_max_lines({span}>{MAX_NEED_READ_LINES})',
+            'read_ms': round((time.perf_counter() - t0) * 1000, 3),
+        }
+    raw = str(path_str or '').strip()
+    if not raw or '://' in raw:
+        return {'ok': False, 'reason': 'invalid_path', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    raw_norm = raw.replace('\\', '/')
+    if '..' in Path(raw_norm).parts:
+        return {'ok': False, 'reason': 'outside_whitelist_root', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    is_abs = bool(_WIN_DRIVE_RE.match(raw)) or Path(raw).is_absolute()
+    if not is_abs:
+        return {'ok': False, 'reason': 'relative_path_rejected', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    try:
+        resolved = Path(raw).resolve(strict=False)
+    except (OSError, ValueError) as exc:
+        return {'ok': False, 'reason': f'invalid_path:{exc}', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+
+    allowed_roots: list[Path] = []
+    if repo_root:
+        try:
+            allowed_roots.append(Path(repo_root).resolve())
+        except OSError:
+            pass
+    for er in extra_allowed_roots:
+        try:
+            allowed_roots.append(Path(er).resolve())
+        except OSError:
+            pass
+
+    in_whitelist = False
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            in_whitelist = True
+            break
+        except ValueError:
+            continue
+    if not in_whitelist and touched_paths:
+        cand_norm = resolved.as_posix().lower()
+        for tp in touched_paths:
+            try:
+                tp_norm = Path(tp).resolve().as_posix().lower()
+            except OSError:
+                tp_norm = Path(tp).as_posix().lower()
+            if tp_norm == cand_norm:
+                in_whitelist = True
+                break
+    if not in_whitelist:
+        return {'ok': False, 'reason': 'outside_whitelist_root', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+
+    norm_posix = resolved.as_posix()
+    if (
+        _is_sensitive_path(raw)
+        or _is_sensitive_path(resolved)
+        or resolved.suffix.lower() in _NEED_READ_BLOCKED_EXTS
+        or _NEED_READ_SENSITIVE_NAME_RE.search(norm_posix)
+    ):
+        return {'ok': False, 'reason': 'sensitive_or_blocked_file', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    if not resolved.is_file():
+        return {'ok': False, 'reason': 'file_not_found', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    try:
+        size = resolved.stat().st_size
+    except OSError as exc:
+        return {'ok': False, 'reason': f'stat_error:{exc}', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    if size > MAX_NEED_READ_FILE_BYTES:
+        return {'ok': False, 'reason': 'file_too_large', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    try:
+        raw_bytes = resolved.read_bytes()
+    except OSError as exc:
+        return {'ok': False, 'reason': f'read_error:{exc}', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    if b'\x00' in raw_bytes[:8192]:
+        return {'ok': False, 'reason': 'binary_file_rejected', 'read_ms': round((time.perf_counter() - t0) * 1000, 3)}
+    all_lines = raw_bytes.decode('utf-8', errors='replace').splitlines()
+    total_lines = len(all_lines)
+    if start > total_lines:
+        return {
+            'ok': False,
+            'reason': f'start_beyond_eof({start}>{total_lines})',
+            'total_lines': total_lines,
+            'read_ms': round((time.perf_counter() - t0) * 1000, 3),
+        }
+    actual_end = min(end, total_lines)
+    numbered = [f'{ln_no}: {all_lines[ln_no - 1]}' for ln_no in range(start, actual_end + 1)]
+    return {
+        'ok': True,
+        'path': str(resolved),
+        'start': start,
+        'end': actual_end,
+        'requested_end': end,
+        'total_lines': total_lines,
+        'line_count': len(numbered),
+        'snippet': '\n'.join(numbered),
+        'read_ms': round((time.perf_counter() - t0) * 1000, 3),
+    }

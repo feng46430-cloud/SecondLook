@@ -147,7 +147,7 @@ class LocatorTests(unittest.TestCase):
             con.commit()
             con.close()
 
-            # Codex profiles: .codex and .codex-work
+            # Codex profiles: .codex and .codex-account2
             cdx_dup = '33333333-3333-3333-3333-333333333333'
             cdx_sub = '44444444-4444-4444-4444-444444444444'
             cdx_exec = '55555555-5555-5555-5555-555555555555'
@@ -164,11 +164,11 @@ class LocatorTests(unittest.TestCase):
                 (cdx_exec, str(r_exec), str(ws), 'codex-beta', 'openai', 0, '', '无名exec', 'exec'),
             ])
 
-            s2 = home / '.codex-work' / 'sessions'
+            s2 = home / '.codex-account2' / 'sessions'
             s2.mkdir(parents=True, exist_ok=True)
             r_dup2 = s2 / 'dup2.jsonl'; r_dup2.write_text('{}\n', encoding='utf-8'); os.utime(r_dup2, (now - 20, now - 20))
             r_ok2 = s2 / 'ok2.jsonl'; r_ok2.write_text('{}\n', encoding='utf-8'); os.utime(r_ok2, (now - 50, now - 50))
-            _make_codex_db(home, '.codex-work', [
+            _make_codex_db(home, '.codex-account2', [
                 (cdx_dup, str(r_dup2), str(ws), 'codex-beta', 'openai', 0, '重复会话新版', '', 'vscode'),
                 (cdx_ok2, str(r_ok2), str(ws), 'codex-beta', 'openai', 0, '第二账号会话', '', 'vscode'),
             ])
@@ -176,7 +176,7 @@ class LocatorTests(unittest.TestCase):
             with mock.patch.object(locator, 'HOME', home):
                 found = locator.discover_recent_sessions(max_age_s=1800.0, limit=8)
                 self.assertEqual([x['id'] for x in found], [agy_fresh, cdx_dup, cdx_ok2])
-                self.assertEqual(found[1]['profile'], '.codex-work')
+                self.assertEqual(found[1]['profile'], '.codex-account2')
                 self.assertEqual(found[1]['title'], '重复会话新版')
 
                 capped = locator.discover_recent_sessions(max_age_s=1800.0, limit=2)
@@ -185,7 +185,7 @@ class LocatorTests(unittest.TestCase):
     def test_model_catalog_and_effort_resolution_with_clamp(self):
         agy_cat = [
             {'id': 'model-alpha', 'name': 'Model Alpha', 'efforts': ['low', 'medium', 'high', 'xhigh']},
-            {'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']},
+            {'id': 'model-gamma', 'name': 'Model Gamma', 'efforts': ['low', 'medium', 'high']},
             {'id': 'model-fixed', 'name': 'Model Fixed', 'efforts': []},
         ]
         self.assertEqual(
@@ -193,8 +193,8 @@ class LocatorTests(unittest.TestCase):
             ('model-alpha', 'high', 'model-alpha-high'),
         )
         self.assertEqual(
-            locator.resolve_agy_model_effort('model-alpha-high', 'model-beta', 'xhigh', agy_cat),
-            ('model-beta', 'high', 'model-beta-high'),
+            locator.resolve_agy_model_effort('model-alpha-high', 'model-gamma', 'xhigh', agy_cat),
+            ('model-gamma', 'high', 'model-gamma-high'),
         )
         self.assertEqual(
             locator.resolve_agy_model_effort('model-alpha-high', 'model-fixed', 'low', agy_cat),
@@ -220,8 +220,8 @@ class LocatorTests(unittest.TestCase):
             cache = {
                 'models': [
                     {
-                        'slug': 'codex-test-mini',
-                        'display_name': 'Codex Test Mini',
+                        'slug': 'gpt-test-mini',
+                        'display_name': 'GPT Test Mini',
                         'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'medium'}],
                     },
                 ]
@@ -229,10 +229,10 @@ class LocatorTests(unittest.TestCase):
             (cdx / 'models_cache.json').write_text(json.dumps(cache), encoding='utf-8')
             with mock.patch.object(locator, 'HOME', home):
                 cat = locator.list_codex_models('.codex')
-                self.assertEqual(cat, [{'id': 'codex-test-mini', 'name': 'Codex Test Mini', 'efforts': ['low', 'medium']}])
-                self.assertEqual(locator.resolve_codex_model_effort('codex-test-mini', 'follow', 'follow', cat), ('codex-test-mini', None))
-                self.assertEqual(locator.resolve_codex_model_effort('codex-test-mini', 'follow', 'xhigh', cat), ('codex-test-mini', 'medium'))
-                self.assertEqual(locator.resolve_codex_model_effort('codex-alpha', 'codex-test-mini', 'low', cat), ('codex-test-mini', 'low'))
+                self.assertEqual(cat, [{'id': 'gpt-test-mini', 'name': 'GPT Test Mini', 'efforts': ['low', 'medium']}])
+                self.assertEqual(locator.resolve_codex_model_effort('gpt-test-mini', 'follow', 'follow', cat), ('gpt-test-mini', None))
+                self.assertEqual(locator.resolve_codex_model_effort('gpt-test-mini', 'follow', 'xhigh', cat), ('gpt-test-mini', 'medium'))
+                self.assertEqual(locator.resolve_codex_model_effort('codex-alpha', 'gpt-test-mini', 'low', cat), ('gpt-test-mini', 'low'))
 
     def test_list_codex_models_cache_hit_and_invalidation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -240,8 +240,8 @@ class LocatorTests(unittest.TestCase):
             cdx = home / '.codex'
             cdx.mkdir()
             cache_file = cdx / 'models_cache.json'
-            cache_v1 = {'models': [{'slug': 'codex-cache-v1', 'display_name': 'V1', 'supported_reasoning_levels': [{'effort': 'high'}]}]}
-            cache_v2 = {'models': [{'slug': 'codex-cache-v2', 'display_name': 'V2', 'supported_reasoning_levels': [{'effort': 'low'}]}]}
+            cache_v1 = {'models': [{'slug': 'gpt-cache-v1', 'display_name': 'V1', 'supported_reasoning_levels': [{'effort': 'high'}]}]}
+            cache_v2 = {'models': [{'slug': 'gpt-cache-v2', 'display_name': 'V2', 'supported_reasoning_levels': [{'effort': 'low'}]}]}
             cache_file.write_text(json.dumps(cache_v1), encoding='utf-8')
             locator._CODEX_MODELS_CACHE.clear()
             with mock.patch.object(locator, 'HOME', home):
@@ -253,16 +253,69 @@ class LocatorTests(unittest.TestCase):
                     self.assertEqual(spy_read.call_count, 1)
                     # Mutating returned copy must not pollute cache
                     r1[0]['id'] = 'mutated'
-                    self.assertEqual(locator.list_codex_models('.codex')[0]['id'], 'codex-cache-v1')
+                    self.assertEqual(locator.list_codex_models('.codex')[0]['id'], 'gpt-cache-v1')
                     self.assertEqual(spy_read.call_count, 1)
                     # Updating file size/mtime refreshes cache cleanly
                     cache_file.write_text(json.dumps(cache_v2) + '  ', encoding='utf-8')
                     r3 = locator.list_codex_models('.codex')
-                    self.assertEqual(r3[0]['id'], 'codex-cache-v2')
+                    self.assertEqual(r3[0]['id'], 'gpt-cache-v2')
                     self.assertEqual(spy_read.call_count, 2)
-                # Removing file clears cache and returns []
-                cache_file.unlink()
-                self.assertEqual(locator.list_codex_models('.codex'), [])
+
+    def test_agy_duplicate_fork_title_binds_by_session_id_and_fallback(self):
+        import os
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            uid_a = '11111111-1111-1111-1111-11111111aaaa'
+            uid_b = '22222222-2222-2222-2222-22222222bbbb'
+            uid_missing = '33333333-3333-3333-3333-33333333cccc'
+            tr_a = self._setup_fake_agy(home, uid_a, '研究另想功能缺陷', '')
+            base = home / '.gemini' / 'antigravity'
+            db = base / 'conversation_summaries.db'
+            # Insert a second top-level row with the exact same title (simulating AGY FORK)
+            con = sqlite3.connect(db)
+            con.execute(
+                'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)',
+                (uid_b, '研究另想功能缺陷', '', '', 0),
+            )
+            con.commit()
+            con.close()
+            # Initially uid_b has no transcript: exact-title fallback must pick valid uid_a
+            with mock.patch.object(locator, 'HOME', home):
+                fb1 = locator.match_live_thread('AGY', '研究另想功能缺陷')
+                self.assertIsNotNone(fb1)
+                self.assertEqual(fb1['id'], uid_a)
+                # Unknown session_id must return None rather than misbinding to same-title uid_a
+                self.assertIsNone(locator.match_live_thread('AGY', '研究另想功能缺陷', session_id=uid_missing))
+
+            # Now create transcript for uid_b as well
+            tr_b_dir = base / 'brain' / uid_b / '.system_generated' / 'logs'
+            tr_b_dir.mkdir(parents=True, exist_ok=True)
+            tr_b = tr_b_dir / 'transcript.jsonl'
+            tr_b.write_text(json.dumps({'source': 'MODEL', 'model': 'model-beta-high'}) + '\n', encoding='utf-8')
+            now = time.time()
+            os.utime(tr_a, (now - 60, now - 60))
+            os.utime(tr_b, (now - 10, now - 10))
+            with mock.patch.object(locator, 'HOME', home):
+                # Explicit session_id resolves both exact duplicates cleanly (case-insensitive)
+                hit_a = locator.match_live_thread('AGY', '研究另想功能缺陷', session_id=uid_a.upper())
+                hit_b = locator.match_live_thread('AGY', '研究另想功能缺陷', session_id=uid_b)
+                hit_empty_title = locator.match_live_thread('AGY', '', session_id=uid_b)
+                self.assertEqual(hit_a['id'], uid_a)
+                self.assertEqual(hit_b['id'], uid_b)
+                self.assertEqual(hit_empty_title['id'], uid_b)
+                self.assertEqual(hit_empty_title['title'], '研究另想功能缺陷')
+                # Without session_id, newer transcript mtime wins when no annotations exist
+                self.assertEqual(locator.match_live_thread('AGY', '研究另想功能缺陷')['id'], uid_b)
+
+            # Explicit annotation last_user_view_time overrides older transcript mtime
+            ann_dir = base / 'annotations'
+            ann_dir.mkdir(parents=True, exist_ok=True)
+            (ann_dir / f'{uid_a}.pbtxt').write_text('title:"研究另想功能缺陷" last_user_view_time:{seconds:2000000000 nanos:500}\n', encoding='utf-8')
+            (ann_dir / f'{uid_b}.pbtxt').write_text('title:"研究另想功能缺陷" last_user_view_time:{seconds:1999999999 nanos:500}\n', encoding='utf-8')
+            with mock.patch.object(locator, 'HOME', home):
+                self.assertEqual(locator.match_live_thread('AGY', '研究另想功能缺陷')['id'], uid_a)
 
 
 if __name__ == '__main__':

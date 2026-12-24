@@ -3,9 +3,11 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 import uuid
 
@@ -13,9 +15,10 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 from channels import AgyChannel, CODEX_OFF, CodexChannel, OpenAICompatChannel
-import collector, locator, nudge_hook, trace_log
+import collector, locator, nudge_hook, remote_mirror, trace_log
 
 MAX_DELTA_TURNS = 16
+AGY_MAX_DELTA_TURNS = 24
 MAX_THREAD_BYTES = 180 * 1024
 MERGE_WINDOW_S = 1.5
 HANDIN_DEBOUNCE_S = MERGE_WINDOW_S
@@ -23,6 +26,12 @@ READONLY_MERGE_WINDOW_S = 8.0
 REALTIME_MIN_INTERVAL_S = 12.0
 NUDGE_COOLDOWN_S = 35.0
 SESSION_IDLE_RETIRE_S = 3600.0
+SUBAGENT_DISCOVER_INTERVAL_S = 3.0
+SUBAGENT_URGENT_MERGE_S = 3.0
+SUBAGENT_URGENT_MIN_INTERVAL_S = 15.0
+DEFAULT_DISCUSSIONS_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'SecondLook' / 'discussions'
+MAX_SAVED_DISCUSSION_MSGS = 60
+MAX_SAVED_DISCUSSION_BYTES = 128 * 1024
 TASK_ROUTE_MODES = ('realtime', 'handin', 'draft', 'consult')
 PLATFORM_BUCKETS = ('AGY', 'Codex')
 _MENTION_SEPS = '，,：:、'
@@ -32,6 +41,11 @@ _HIGH_RISK_CMD_RE = collector._HIGH_RISK_CMD_RE
 
 
 _NON_URGENT_FAIL_TOOL_NAMES = collector._NON_EXEC_TOOL_NAMES | collector._META_TOOL_NAMES | frozenset(('stop_hook_blocked',))
+_FASTLANE_PLAN_TOOLS = frozenset(('exit_plan_mode',))
+
+
+def _max_delta_turns(provider: str | None) -> int:
+    return AGY_MAX_DELTA_TURNS if str(provider or '') == 'AGY' else MAX_DELTA_TURNS
 
 
 def _is_structured_tool_failure(ev: dict) -> bool:
@@ -193,7 +207,11 @@ OBSERVE_CONTRACT = (
     '   - 结论行：一句干净核心结论（约 12~26 字人话，不堆代码符号）。即时操作风险加 RISK:，反例/替代路径加 DIVERGE:，执行中需轻拍核查加 NUDGE:，同议题或根因优先用 UPDATE <opinion_id>: 更新旧卡而非叠新卡。\n'
     '   - 空一行后给要点（默认可见）：1~3 行极短动作或判断，每行一句，只写先做什么和核心影响，不放文件路径、哈希、时间戳、进程号或日志原话。\n'
     '   - 再空一行后给详情（展开区）：集中写一手依据（路径、行号、哈希、退出码、原话）与因果分析。\n'
-    '3. 文末可选：---QUOTE--- 后原样摘录 1 句待核对短句（约 12~40 字，不改写不省略）；---PHRASING--- 仅在面向用户需转达或补入草稿时输出（以用户第一人称给一句简洁可直发的自然措辞，直击重点、不复述长背景；本次去向标为执行中轻拍时不输出）。'
+    '3. 文末可选：---QUOTE--- 后原样摘录 1 句待核对短句（约 12~40 字，不改写不省略）；---PHRASING--- 仅在面向用户需转达或补入草稿时输出（以用户第一人称给一句简洁可直发的自然措辞，直击重点、不复述长背景；本次去向标为执行中轻拍时不输出）。\n'
+    '补充只读补件协议（严禁滥用）：'
+    '仅当某个已给出绝对路径的文件截断处直接决定“是否误报”或“是否漏拦真实隐患”、且仅凭当前上下文无法定案时，'
+    '才可放弃本轮裁决并仅输出单行 `NEED_READ <绝对路径>:<起始行>-<结束行>`（单次最多 60 行，全局最多 1 次，不要附带 `FOCUS:` 或其他文字）；'
+    '若现有证据已足够判断、问题在于未跑测试/缺运行时证据、或改动清晰无歧义，严禁输出 `NEED_READ`，直接按上述格式给出最终裁决。'
 )
 CONSULT_CONTRACT = (
     '你是独立于主 AI 的第二思考者，正在与用户直接对话。所有内容原样直读，'
@@ -234,16 +252,19 @@ class ParseResult:
     stance: str = 'aligned'  # 'aligned' | 'diverge'
     focus: str = ''
     draft_phrasing: str = ''
+    need_read: dict | None = None
+    need_read_suppressed: bool = False
 
 
 class StreamParser:
     """Zero-flicker parser buffering only potential control/marker prefixes for instant short-text emission."""
     _MARKERS = ('\n---QUOTE---', '\n---PHRASING---', '\n---APPEND---')
-    _HEAD_PREFIXES = ('SILENT', 'RETRACT', 'RISK:', 'NUDGE:', 'UPDATE ', 'DIVERGE:')
+    _HEAD_PREFIXES = ('SILENT', 'RETRACT', 'NEED_READ', 'RISK:', 'NUDGE:', 'UPDATE ', 'DIVERGE:')
+    _NEED_READ_LINE_RE = re.compile(r'^NEED_READ\s+(.+?):(\d+)-(\d+)$')
     _FOCUS_LINE_RE = re.compile(r'^FOCUS\s*[:：]\s*(.+)$', re.I)
     _FOCUS_START_RE = re.compile(r'^FOCUS\s*[:：]', re.I)
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_need_read: bool = True) -> None:
         self._raw = ''
         self._focus_done = False
         self._focus = ''
@@ -253,6 +274,9 @@ class StreamParser:
         self._priority = 'normal'
         self._stance = 'aligned'
         self._nudge = False
+        self._need_read: dict | None = None
+        self._allow_need_read = bool(allow_need_read)
+        self._need_read_suppressed = False
         self._section = 'body'
         self._pending_body = ''
         self._emitted = ''
@@ -279,6 +303,20 @@ class StreamParser:
             self._action = 'silent'; return ''
         if m := re.fullmatch(r'RETRACT\s+([A-Za-z0-9_-]+)', clean):
             self._action = 'retract'; self._target_id = m.group(1); return ''
+        nr_clean = clean.strip('`*').strip()
+        if m := self._NEED_READ_LINE_RE.fullmatch(nr_clean):
+            if self._allow_need_read:
+                self._action = 'need_read'
+                self._need_read = {
+                    'path': m.group(1).strip().strip('`\'"<>'),
+                    'start': int(m.group(2)),
+                    'end': int(m.group(3)),
+                    'raw_line': first.strip(),
+                }
+            else:
+                self._action = 'silent'
+                self._need_read_suppressed = True
+            return ''
         line = first.strip()
         while True:
             if m := re.match(r'^UPDATE\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$', line):
@@ -368,7 +406,13 @@ class StreamParser:
             self._pending_body = resolved if self._action == 'opinion' else ''
         tail = self._flush(final=True)
         if self._action != 'opinion':
-            return tail, ParseResult(action=self._action, target_id=self._target_id, focus=self._focus)
+            return tail, ParseResult(
+                action=self._action,
+                target_id=self._target_id,
+                focus=self._focus,
+                need_read=self._need_read,
+                need_read_suppressed=self._need_read_suppressed,
+            )
         full = self._emitted + self._pending_body
         parts = re.split(r'\n---(QUOTE|PHRASING|APPEND)---\s*\n?', full)
         main = parts[0].strip()
@@ -603,6 +647,8 @@ class SessionSlot:
     sent_disc_total: int = 0
     seen_disc_total: int = 0
     session_gen: int = 0
+    disc_gen: int = 0
+    ask_inflight: int = 0
     last_event: dict | None = None
     mention_active: bool = False
     handin_pending: bool = False
@@ -615,14 +661,51 @@ class SessionSlot:
     last_tool_update_seq: int = 0
     last_activity_at: float = field(default_factory=time.monotonic)
     sent_nudge_meta: dict[str, dict] = field(default_factory=dict)
+    subagent_tracker: collector.SubagentTracker = field(default_factory=collector.SubagentTracker)
+    subagent_urgent: bool = False
+    subagent_urgent_since: float = 0.0
+    last_subagent_wake_at: float = 0.0
 
 
 class CompanionEngine:
     """Routes editor/session events across an uncapped pool of live sessions and independent consult tracks."""
 
-    def __init__(self, emit_fn, nudge_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        emit_fn,
+        nudge_dir: Path | None = None,
+        discussions_dir: Path | None = None,
+        *,
+        mirror_data_dir: Path | None = None,
+        enable_remote_mirror: bool | None = None,
+        mirror_client: remote_mirror.RemoteMirrorClient | None = None,
+    ) -> None:
         self.emit = emit_fn
         self.nudge_dir = nudge_dir
+        if discussions_dir is not None:
+            self.discussions_dir = Path(discussions_dir)
+        elif nudge_dir is not None:
+            self.discussions_dir = Path(nudge_dir) / '_discussions'
+        else:
+            self.discussions_dir = DEFAULT_DISCUSSIONS_DIR
+        self._mirror_data_dir: Path = (
+            Path(mirror_data_dir)
+            if mirror_data_dir is not None
+            else (Path(nudge_dir).parent if nudge_dir is not None else remote_mirror.default_data_dir())
+        )
+        self._mirror_enabled: bool = (
+            bool(enable_remote_mirror)
+            if enable_remote_mirror is not None
+            else (nudge_dir is None and not remote_mirror.RemoteMirrorClient.is_disabled())
+        )
+        self._mirror_client = mirror_client
+        self._mirror_lock = threading.Lock()
+        self._mirror_pending: list[dict] = []
+        self._mirror_view: dict | None = None
+        self._mirror_last_live_hash: str = ''
+        self._mirror_watch_sig: tuple[int, int] | None = None
+        self._loaded_disc_cids: set[str] = set()
+        self._inflight_ask_count: int = 0
         self.store = OpinionStore()
         self.paused = False
         self.quiet = False
@@ -653,6 +736,8 @@ class CompanionEngine:
             p: {m: {'provider': 'follow', 'model': 'follow', 'effort': 'follow'} for m in TASK_ROUTE_MODES}
             for p in PLATFORM_BUCKETS
         }
+        self.subagent_agy_dir: Path | None = None
+        self.subagent_codex_dir: Path | None = None
         self._agy_catalog_probed: bool = False
         if self.nudge_dir is None:
             self._load_recent_risk_history()
@@ -838,6 +923,192 @@ class CompanionEngine:
         for thread_msgs in self.discussions.get(cid, {}).values():
             msgs.extend(thread_msgs)
         return msgs
+
+    def _disc_path(self, cid: str) -> Path | None:
+        if not cid or cid == 'unbound':
+            return None
+        safe = nudge_hook._safe_name(cid)
+        return self.discussions_dir / f'{safe}.json'
+
+    def _inflight_ask_path(self) -> Path:
+        return self.discussions_dir / '.ask_inflight.json'
+
+    def _set_ask_inflight(self, delta: int, cid: str = '') -> None:
+        self._inflight_ask_count = max(0, self._inflight_ask_count + delta)
+        p = self._inflight_ask_path()
+        try:
+            if self._inflight_ask_count <= 0:
+                p.unlink(missing_ok=True)
+                return
+            self.discussions_dir.mkdir(parents=True, exist_ok=True)
+            nudge_hook._atomic_write_json(p, {
+                'pid': os.getpid(),
+                'count': self._inflight_ask_count,
+                'session_id': cid,
+                'started_at': time.time(),
+            })
+        except OSError:
+            pass
+
+    def _save_discussions(self, cid: str) -> None:
+        p = self._disc_path(cid)
+        if p is None:
+            return
+        raw_threads = self.discussions.get(cid)
+        if not raw_threads:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        threads: dict[str, list[dict]] = {
+            str(k): [dict(m) for m in v if isinstance(m, dict)]
+            for k, v in raw_threads.items()
+            if isinstance(v, list) and v
+        }
+        if not threads:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+
+        def _total_msgs() -> int:
+            return sum(len(v) for v in threads.values())
+
+        def _pop_oldest() -> None:
+            for tk in list(threads.keys()):
+                if threads[tk]:
+                    threads[tk].pop(0)
+                    if not threads[tk]:
+                        threads.pop(tk, None)
+                    return
+
+        while _total_msgs() > MAX_SAVED_DISCUSSION_MSGS:
+            _pop_oldest()
+        payload = {'session_id': cid, 'updated_at': time.time(), 'threads': threads}
+        while threads and len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) > MAX_SAVED_DISCUSSION_BYTES:
+            _pop_oldest()
+            payload['threads'] = threads
+        if not threads:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        try:
+            self.discussions_dir.mkdir(parents=True, exist_ok=True)
+            nudge_hook._atomic_write_json(p, payload)
+        except OSError:
+            pass
+
+    def _load_discussions_if_needed(self, cid: str, slot: SessionSlot | None = None) -> None:
+        if not cid or cid == 'unbound' or cid in self._loaded_disc_cids or cid in self.discussions:
+            return
+        self._loaded_disc_cids.add(cid)
+        p = self._disc_path(cid)
+        if p is None or not p.is_file():
+            return
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        raw_threads = data.get('threads')
+        if not isinstance(raw_threads, dict):
+            return
+        loaded: dict[str, list[dict]] = {}
+        for tk, msgs in raw_threads.items():
+            if not isinstance(msgs, list):
+                continue
+            clean = [
+                m for m in msgs
+                if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str)
+            ]
+            if clean:
+                loaded[str(tk)] = clean
+        if loaded:
+            self.discussions[cid] = loaded
+            target_slot = slot if slot is not None else self.slots.get(cid)
+            if target_slot is not None:
+                cnt = len(self._flat_discussions(cid))
+                target_slot.sent_disc_total = max(target_slot.sent_disc_total, cnt)
+                target_slot.seen_disc_total = max(target_slot.seen_disc_total, cnt)
+
+    def _delete_discussions_file(self, cid: str) -> tuple[bool, str]:
+        p = self._disc_path(cid)
+        if p is None:
+            return True, ''
+        try:
+            p.unlink(missing_ok=True)
+            return True, ''
+        except OSError as e:
+            return False, str(e)
+
+    def clear_session_discussions(self, cid: str) -> tuple[bool, str, bool]:
+        if not cid or cid == 'unbound':
+            return False, 'unbound', False
+        p = self._disc_path(cid)
+        had_file = bool(p and p.is_file())
+        del_ok, del_err = self._delete_discussions_file(cid)
+        if not del_ok:
+            trace_log.log_event(
+                'core', 'ask', 'discussions_clear_failed',
+                session_id=cid,
+                data={'error': del_err},
+            )
+            return False, del_err, False
+        had_mem = bool(self.discussions.pop(cid, None))
+        self._loaded_disc_cids.add(cid)
+        slot = self.slots.get(cid)
+        if slot is not None:
+            slot.disc_gen += 1
+            slot.consult_threads.clear()
+            slot.consult_meta.clear()
+            slot.sent_disc_total = 0
+            slot.seen_disc_total = 0
+            for tr in slot.route_tracks.values():
+                tr.sent_disc_total = 0
+        trace_log.log_event(
+            'core', 'ask', 'discussions_cleared',
+            session_id=cid,
+            data={'had_memory': had_mem, 'had_file': had_file},
+        )
+        return True, '', (had_mem or had_file)
+
+    def prune_expired_discussion_files(self, *, now_wall: float | None = None) -> list[str]:
+        if not self.discussions_dir.is_dir():
+            return []
+        cur = time.time() if now_wall is None else now_wall
+        active_id = str(self.session.get('id') or '') if self.session.get('bound') else ''
+        removed: list[str] = []
+        try:
+            files = list(self.discussions_dir.glob('*.json'))
+        except OSError:
+            return []
+        for f in files:
+            if f.name.startswith('.'):
+                continue
+            try:
+                age_s = cur - f.stat().st_mtime
+                if age_s < SESSION_IDLE_RETIRE_S:
+                    continue
+                data = json.loads(f.read_text(encoding='utf-8'))
+                sid = str(data.get('session_id') or '') if isinstance(data, dict) else ''
+            except (OSError, ValueError):
+                continue
+            if sid and (sid in self.slots or sid == active_id):
+                continue
+            try:
+                f.unlink(missing_ok=True)
+                if sid:
+                    self._loaded_disc_cids.discard(sid)
+                    self.discussions.pop(sid, None)
+                removed.append(f.name)
+            except OSError:
+                continue
+        return removed
 
     @staticmethod
     def extract_mention(text: str) -> str | None:
@@ -1104,13 +1375,244 @@ class CompanionEngine:
                 s.consult_threads.clear()
                 s.consult_meta.clear()
 
+    def _is_remote_mirror_active(self) -> bool:
+        return (
+            not self.session.get('bound')
+            and isinstance(self._mirror_view, dict)
+            and self._mirror_view.get('state') == 'matched'
+            and isinstance(self._mirror_view.get('session'), dict)
+        )
+
+    def _active_opinions(self, cid: str) -> list[dict]:
+        if self._is_remote_mirror_active():
+            sess = self._mirror_view.get('session') or {}
+            return list(sess.get('opinions') or [])
+        return self.store.list_sorted(cid)
+
+    def _on_mirror_event(self, ev: dict) -> None:
+        with self._mirror_lock:
+            self._mirror_pending.append(dict(ev))
+
+    def _ensure_mirror_client(self) -> remote_mirror.RemoteMirrorClient | None:
+        if not self._mirror_enabled:
+            return None
+        if self._mirror_client is None:
+            self._mirror_client = remote_mirror.RemoteMirrorClient(self._on_mirror_event)
+        return self._mirror_client
+
+    def close_mirror(self) -> None:
+        cli = self._mirror_client
+        if cli is not None:
+            try:
+                cli.close()
+            except Exception:
+                pass
+
+    def _export_mirror_live(self) -> None:
+        """Atomically export active local slot states to local-only mirror-live.json (never touches cloud sync)."""
+        if not self._mirror_data_dir:
+            return
+        sessions_out: dict[str, dict] = {}
+        for sid, s in list(self.slots.items()):
+            if not sid or not s.title:
+                continue
+            sessions_out[sid] = {
+                'id': sid,
+                'platform': s.platform or '',
+                'title': s.title,
+                'focus_label': s.focus_label or '',
+                'thinking': s.active_ops > 0,
+                'turn_id': s.tail.turn_id or '',
+                'last_event': s.last_event or '',
+                'opinions': self.store.list_sorted(sid),
+                'updated_at': round(time.time(), 3),
+            }
+        sig_payload = {
+            sid: {k: v for k, v in rec.items() if k != 'updated_at'}
+            for sid, rec in sessions_out.items()
+        }
+        sig_hash = hashlib.sha256(
+            json.dumps(sig_payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        ).hexdigest()
+        if sig_hash == self._mirror_last_live_hash:
+            return
+        self._mirror_last_live_hash = sig_hash
+        remote_mirror.atomic_write_json(
+            remote_mirror.mirror_live_path(self._mirror_data_dir),
+            {
+                'host': os.environ.get('COMPUTERNAME') or 'LOCAL',
+                'updated_at': round(time.time(), 3),
+                'sessions': sessions_out,
+            },
+        )
+
+    def _poll_mirror_watch(self) -> None:
+        """Peer-side passive attach: add a remote-viewed local session to background slots without stealing foreground."""
+        watch_p = remote_mirror.mirror_watch_path(self._mirror_data_dir)
+        try:
+            st = watch_p.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return
+        if sig == self._mirror_watch_sig:
+            return
+        self._mirror_watch_sig = sig
+        req = remote_mirror.read_json_safe(watch_p)
+        if not req:
+            return
+        ts = float(req.get('ts') or 0.0)
+        if ts > 0 and (time.time() - ts > remote_mirror.WATCH_FRESH_WINDOW_S):
+            return
+        plat = str(req.get('platform') or 'AGY').strip()
+        title = str(req.get('title') or '').strip()
+        if plat not in ('AGY', 'Codex') or not title:
+            return
+        try:
+            found = locator.match_live_thread(plat, title)
+        except Exception:
+            found = None
+        if not found:
+            return
+        sid = str(found.get('id') or '')
+        if not sid:
+            return
+        now = time.monotonic()
+        existing = self.slots.get(sid)
+        if existing is not None:
+            existing.last_activity_at = now
+            self._export_mirror_live()
+            return
+        slot = SessionSlot(
+            session_id=sid,
+            platform=plat,
+            title=str(found.get('title') or title),
+            model=found.get('model'),
+            cwd=found.get('cwd'),
+            profile=found.get('profile'),
+            record_path=found.get('path'),
+            focus_label='',
+            auto_discovered=True,
+        )
+        self._check_file_stat(slot)
+        slot.last_activity_at = now
+        if slot.record_path:
+            try:
+                collector.tail_session(plat, slot.record_path, slot.tail)
+            except OSError:
+                return
+        self.slots[sid] = slot
+        self._load_discussions_if_needed(sid, slot)
+        slot.main_dirty = True
+        self._mark_dirty(slot)
+        trace_log.log_event(
+            'core', 'binding', 'mirror_bg_attached',
+            session_id=sid,
+            data={'platform': plat, 'title': slot.title},
+        )
+        self._export_mirror_live()
+
+    def _drain_mirror_events(self) -> bool:
+        with self._mirror_lock:
+            if not self._mirror_pending:
+                return False
+            evs = list(self._mirror_pending)
+            self._mirror_pending.clear()
+        if self.session.get('bound'):
+            return False
+        cur_title = str(self.session.get('title') or '').strip()
+        cur_plat = str(self.session.get('platform') or '').strip()
+        if not cur_title or cur_plat != 'AGY':
+            return False
+        changed = False
+        for ev in evs:
+            kind = str(ev.get('kind') or '')
+            host = str(ev.get('host') or (self._mirror_view or {}).get('host') or '')
+            if kind == 'connecting':
+                if not self._mirror_view or self._mirror_view.get('state') != 'matched':
+                    self._mirror_view = {'state': 'connecting', 'host': host, 'platform': cur_plat, 'query_title': cur_title, 'session': None}
+                    changed = True
+            elif kind == 'unavailable':
+                self._mirror_view = {'state': 'unavailable', 'host': host, 'platform': cur_plat, 'query_title': cur_title, 'session': None, 'reason': str(ev.get('reason') or '')}
+                changed = True
+            elif kind == 'disconnected':
+                if self._mirror_view and self._mirror_view.get('state') != 'unavailable':
+                    self._mirror_view = {'state': 'connecting', 'host': host, 'platform': cur_plat, 'query_title': cur_title, 'session': None}
+                    changed = True
+            elif kind == 'snapshot':
+                q_title = str(ev.get('query_title') or '').strip()
+                if q_title and q_title != cur_title:
+                    continue
+                if ev.get('found') and isinstance(ev.get('session'), dict):
+                    rsess = dict(ev['session'])
+                    self._mirror_view = {
+                        'state': 'matched',
+                        'host': host,
+                        'platform': str(rsess.get('platform') or cur_plat),
+                        'query_title': cur_title,
+                        'session': rsess,
+                    }
+                    trace_log.log_event(
+                        'core', 'binding', 'mirror_synced',
+                        session_id=str(rsess.get('id') or ''),
+                        turn_id=str(rsess.get('turn_id') or ''),
+                        data={
+                            'host': host,
+                            'title': str(rsess.get('title') or cur_title),
+                            'opinions': len(rsess.get('opinions') or []),
+                            'focus': str(rsess.get('focus_label') or '')[:80],
+                        },
+                    )
+                    changed = True
+                else:
+                    self._mirror_view = {'state': 'not_found', 'host': host, 'platform': cur_plat, 'query_title': cur_title, 'session': None}
+                    changed = True
+        if changed:
+            self.emit(self.snapshot_state())
+        return changed
+
     def snapshot_state(self) -> dict:
+        self._export_mirror_live()
         cid = self._conv_id()
         disc = self.discussions.get(cid, {})
         slot = self._slot()
         if self.session.get('bound') and cid != 'unbound':
             self._mark_fg_risks_seen(cid)
-        opinions = self.store.list_sorted(cid)
+        mirror_view = None if self.session.get('bound') else self._mirror_view
+        if isinstance(mirror_view, dict) and mirror_view.get('state') == 'matched' and isinstance(mirror_view.get('session'), dict):
+            rsess = mirror_view['session']
+            rhost = str(mirror_view.get('host') or '对端')
+            rfocus = str(rsess.get('focus_label') or '').strip()
+            eff_session = {
+                'id': str(rsess.get('id') or ''),
+                'title': str(rsess.get('title') or self.session.get('title') or ''),
+                'platform': str(rsess.get('platform') or self.session.get('platform') or 'AGY'),
+                'bound': True,
+                'remote': True,
+                'remote_host': rhost,
+            }
+            eff_focus = f'远端镜像 · {rfocus}' if rfocus else f'远端镜像 · {rhost} 正在观察'
+            eff_thinking = bool(rsess.get('thinking'))
+            opinions = list(rsess.get('opinions') or [])
+            eff_turn_id = str(rsess.get('turn_id') or '')
+            eff_last_event = str(rsess.get('last_event') or '')
+            eff_discussions: list[dict] = []
+        else:
+            eff_session = self.session
+            eff_thinking = slot.active_ops > 0
+            opinions = self.store.list_sorted(cid)
+            eff_turn_id = slot.tail.turn_id if self.session.get('bound') else ''
+            eff_last_event = slot.last_event
+            eff_discussions = [{'thread_id': k, 'messages': v} for k, v in disc.items()]
+            eff_focus = slot.focus_label
+            if isinstance(mirror_view, dict):
+                mstate = mirror_view.get('state')
+                mhost = str(mirror_view.get('host') or '对端')
+                if mstate == 'connecting':
+                    eff_focus = f'远端镜像 · 正在连接 {mhost}…'
+                elif mstate == 'not_found':
+                    eff_focus = f'远端镜像 · {mhost} 暂未找到该会话'
+                elif mstate == 'unavailable':
+                    eff_focus = '非本机会话（对端离线或未启 UU 远程）'
         primary_sug = next((o.get('suggested_append', '') for o in opinions if o.get('can_adopt') and o.get('suggested_append')), '')
         bg_risks = self._collect_background_risks(cid)
         bg_risk = bool(bg_risks)
@@ -1123,19 +1625,19 @@ class CompanionEngine:
             effective_routes[m] = {'provider': ep, 'model': em or '', 'effort': ee or 'follow'}
         return {
             'type': 'state',
-            'session': self.session,
+            'session': eff_session,
             'status': {
                 'paused': self.paused,
                 'quiet': self.quiet,
-                'focus_label': slot.focus_label,
-                'thinking': slot.active_ops > 0,
+                'focus_label': eff_focus,
+                'thinking': eff_thinking,
                 'editor_has_text': bool(slot.last_editor_text.strip()),
                 'ghost_eligible': bool(primary_sug) and _is_ghost_eligible(slot.last_editor_text, self._ime_composing, primary_sug),
                 'background_risk': bg_risk,
                 'background_risks': bg_risks,
                 'ime_composing': self._ime_composing,
                 'mention_active': slot.mention_active,
-                'current_turn_id': slot.tail.turn_id if self.session.get('bound') else '',
+                'current_turn_id': eff_turn_id,
                 'model_config': {
                     'task_routes': {
                         p: {m: dict(self.task_routes[p][m]) for m in TASK_ROUTE_MODES}
@@ -1156,14 +1658,15 @@ class CompanionEngine:
                     'Custom': self._custom_catalog(),
                 },
             },
-            'last_event': slot.last_event,
+            'last_event': eff_last_event,
             'opinions': opinions,
-            'discussions': [{'thread_id': k, 'messages': v} for k, v in disc.items()],
+            'discussions': eff_discussions,
         }
 
-    def should_rotate_thread(self, turn_id: str, slot: SessionSlot | None = None) -> bool:
+    def should_rotate_thread(self, turn_id: str, slot: SessionSlot | None = None, provider: str | None = None) -> bool:
         s = slot or self._slot()
-        return s.active_tid is None or s.turn_turns >= MAX_DELTA_TURNS or s.turn_bytes >= MAX_THREAD_BYTES
+        limit = _max_delta_turns(provider)
+        return s.active_tid is None or s.turn_turns >= limit or s.turn_bytes >= MAX_THREAD_BYTES
 
     def handle_control(self, msg: dict) -> None:
         cid = self._conv_id()
@@ -1310,12 +1813,46 @@ class CompanionEngine:
                 slot.last_event = {
                     'kind': 'dismissed', 'opinion_id': dismiss_oid, 'reason': 'user_dismissed', 'ts': time.time(),
                 }
+        clear_disc = bool(msg.get('clear_discussions'))
+        req_id = str(msg.get('request_id') or '').strip()
+        if clear_disc:
+            req_sid = str(msg.get('session_id') or '').strip()
+            bound_cid = cid if (self.session.get('bound') and cid and cid != 'unbound') else ''
+            def _clear_rcpt(sid_val: str, ok_val: bool, msg_txt: str, reason_val: str = '') -> dict:
+                r: dict = {
+                    'type': 'receipt', 'session_id': sid_val, 'receipt_id': '', 'opinion_id': '',
+                    'action': 'clear_discussions', 'ok': ok_val, 'can_undo': False,
+                    'message': msg_txt,
+                }
+                if reason_val:
+                    r['reason'] = reason_val
+                if req_id:
+                    r['request_id'] = req_id
+                return r
+            if self._is_remote_mirror_active():
+                self.emit(_clear_rcpt(req_sid, False, '当前为远端只读镜像，暂不支持清空讨论', 'remote_mirror'))
+            elif not bound_cid:
+                self.emit(_clear_rcpt(req_sid, False, '当前未绑定会话，无法清空讨论', 'unbound'))
+            elif req_sid and req_sid != bound_cid:
+                self.emit(_clear_rcpt(req_sid, False, '目标会话已不是当前绑定会话，未执行清空', 'session_mismatch'))
+            else:
+                target_slot = self.slots.get(bound_cid) or slot
+                if target_slot.ask_inflight > 0:
+                    self.emit(_clear_rcpt(bound_cid, False, '另想正在生成回复，请完成后再清空本会话讨论', 'ask_in_progress'))
+                else:
+                    ok, err, _ = self.clear_session_discussions(bound_cid)
+                    if not ok:
+                        self.emit(_clear_rcpt(bound_cid, False, f'清空本地讨论存档失败：{err}', 'delete_failed'))
+                    else:
+                        self.emit(_clear_rcpt(bound_cid, True, '已清空本会话讨论'))
         trace_log.log_event(
             'core', 'lifecycle', 'control_changed',
             session_id=cid,
             data={
                 'paused': self.paused, 'quiet': self.quiet,
                 'dismiss_opinion_id': str(dismiss_oid or ''),
+                'clear_discussions': clear_disc,
+                'request_id': req_id,
                 'agy_model': self.agy_model, 'agy_effort': self.agy_effort,
                 'codex_model': self.codex_model, 'codex_effort': self.codex_effort,
                 'agy_threads_reset': agy_changed, 'codex_threads_reset': codex_changed,
@@ -1337,42 +1874,70 @@ class CompanionEngine:
         mode = 'append'
         expected_text = msg.get('expected_text')
         expected_rev = msg.get('expected_revision')
-        cid = self._conv_id()
+        client_req_id = str(msg.get('client_req_id') or '').strip()
+        origin_click = msg.get('origin_click') if isinstance(msg.get('origin_click'), dict) else None
+        cid = (
+            str((self._mirror_view.get('session') or {}).get('id') or '')
+            if self._is_remote_mirror_active()
+            else self._conv_id()
+        )
         slot = self._slot()
         if cid and cid in self.slots:
             slot.last_activity_at = time.monotonic()
         trace_log.log_event(
             'core', 'adopt', 'adopt_received',
             session_id=cid, opinion_id=oid,
-            data={'mode': mode, 'raw_mode': raw_mode, 'has_expected_text': expected_text is not None, 'has_expected_revision': expected_rev is not None},
+            data={
+                'mode': mode, 'raw_mode': raw_mode,
+                'has_expected_text': expected_text is not None,
+                'has_expected_revision': expected_rev is not None,
+                'client_req_id': client_req_id,
+            },
         )
-        rec = next((x for x in self.store.list_sorted(cid) if x['opinion_id'] == oid), None)
+        rec = next((x for x in self._active_opinions(cid) if x['opinion_id'] == oid), None)
         phrasing = str((rec or {}).get('draft_phrasing') or (rec or {}).get('suggested_append') or '')
         if not rec or not phrasing:
-            trace_log.log_event('core', 'adopt', 'adopt_rejected', session_id=cid, opinion_id=oid, data={'reason': 'missing_or_empty', 'mode': mode})
-            self.emit({
-                'type': 'receipt', 'receipt_id': '', 'opinion_id': oid,
+            trace_log.log_event('core', 'adopt', 'adopt_rejected', session_id=cid, opinion_id=oid, data={'reason': 'missing_or_empty', 'mode': mode, 'client_req_id': client_req_id})
+            fail_r: dict = {
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': oid,
                 'action': 'adopt', 'ok': False, 'can_undo': False, 'source': 'opinion',
                 'message': '该建议已更新或已失效，请重新查看',
-            })
+            }
+            if expected_rev is not None and str(expected_rev) != '':
+                fail_r['revision'] = str(expected_rev)
+            if client_req_id:
+                fail_r['client_req_id'] = client_req_id
+            self.emit(fail_r)
             return
-        if (expected_rev is not None and str(expected_rev) != '' and rec.get('revision') != str(expected_rev)) or (
+        cur_rev = str(rec.get('revision') or '')
+        if (expected_rev is not None and str(expected_rev) != '' and cur_rev != str(expected_rev)) or (
             expected_text is not None and str(expected_text) != ''
             and phrasing.replace('\r\n', '\n').strip() != str(expected_text).replace('\r\n', '\n').strip()
         ):
-            trace_log.log_event('core', 'adopt', 'adopt_rejected', session_id=cid, opinion_id=oid, data={'reason': 'stale_opinion', 'mode': mode})
-            self.emit({
-                'type': 'receipt', 'receipt_id': '', 'opinion_id': oid,
+            trace_log.log_event('core', 'adopt', 'adopt_rejected', session_id=cid, opinion_id=oid, data={'reason': 'stale_opinion', 'mode': mode, 'client_req_id': client_req_id})
+            stale_r: dict = {
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': oid,
                 'action': 'adopt', 'ok': False, 'can_undo': False, 'source': 'opinion',
-                'reason': 'stale_opinion',
+                'reason': 'stale_opinion', 'revision': cur_rev,
                 'message': '该建议刚刚更新，请核对最新内容后再采纳',
-            })
+            }
+            if client_req_id:
+                stale_r['client_req_id'] = client_req_id
+            self.emit(stale_r)
             self.emit(self.snapshot_state())
             return
         rid = uuid.uuid4().hex[:12]
         self.receipts[rid] = oid
-        trace_log.log_event('core', 'adopt', 'adopt_dispatched', session_id=cid, opinion_id=oid, data={'receipt_id': rid, 'mode': mode, 'source': 'opinion', 'text_len': len(phrasing)})
-        self.emit({'type': 'exec_adopt', 'receipt_id': rid, 'opinion_id': oid, 'text': phrasing, 'mode': mode, 'source': 'opinion'})
+        trace_log.log_event('core', 'adopt', 'adopt_dispatched', session_id=cid, opinion_id=oid, data={'receipt_id': rid, 'mode': mode, 'source': 'opinion', 'text_len': len(phrasing), 'client_req_id': client_req_id})
+        exec_msg: dict = {
+            'type': 'exec_adopt', 'session_id': cid, 'receipt_id': rid,
+            'opinion_id': oid, 'revision': cur_rev, 'text': phrasing, 'mode': mode, 'source': 'opinion',
+        }
+        if client_req_id:
+            exec_msg['client_req_id'] = client_req_id
+        if origin_click is not None:
+            exec_msg['origin_click'] = origin_click
+        self.emit(exec_msg)
 
     def handle_complete_accept(self, msg: dict) -> None:
         cid = self._conv_id()
@@ -1386,6 +1951,14 @@ class CompanionEngine:
     def handle_review_draft(self, msg: dict) -> None:
         cid = self._conv_id()
         slot = self._slot()
+        if self._is_remote_mirror_active():
+            self.emit({
+                'type': 'receipt', 'session_id': str((self._mirror_view.get('session') or {}).get('id') or ''),
+                'receipt_id': '', 'opinion_id': '',
+                'action': 'review_draft', 'ok': False, 'can_undo': False,
+                'reason': 'remote_mirror', 'message': '当前为远端只读镜像，暂不支持本地审草稿',
+            })
+            return
         if not self.session.get('bound') or cid == 'unbound':
             self.emit({
                 'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
@@ -1460,7 +2033,8 @@ class CompanionEngine:
 
     def maybe_nudge(self, conv_id: str, turn_id: str, rec: dict, should_nudge: bool, main_active: bool,
                     *, skip_reason: str = '', trace_id: str = '', origin: str = 'main', platform: str = '',
-                    enqueued_tool_count: int | None = None, observe_elapsed_ms: float | None = None) -> bool:
+                    enqueued_tool_count: int | None = None, observe_elapsed_ms: float | None = None,
+                    tools_advanced_during_observe: int | None = None) -> bool:
         oid = str((rec or {}).get('opinion_id') or '')
         rev = str((rec or {}).get('revision') or '')
         level = 'hard' if (rec or {}).get('priority') == 'risk' else 'soft'
@@ -1520,6 +2094,8 @@ class CompanionEngine:
             ev_data['enqueued_tool_count'] = int(enqueued_tool_count)
         if observe_elapsed_ms is not None:
             ev_data['observe_elapsed_ms'] = round(float(observe_elapsed_ms), 1)
+        if tools_advanced_during_observe is not None:
+            ev_data['tools_advanced_during_observe'] = int(tools_advanced_during_observe)
         trace_log.log_event(
             'core', 'nudge', 'nudge_decision',
             session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
@@ -1631,6 +2207,8 @@ class CompanionEngine:
     async def poll_tick(self) -> None:
         if self.paused:
             return
+        self._drain_mirror_events()
+        self._poll_mirror_watch()
         now = time.monotonic()
         fg = self._slot()
         if (self.session.get('bound')
@@ -1717,10 +2295,15 @@ class CompanionEngine:
                         and str(slot.tail.tool_events[idx].get('name') or '').strip().lower() not in _NON_URGENT_FAIL_TOOL_NAMES
                         for idx in new_fail_idxs
                     )
+                    has_plan_handoff = any(
+                        str(ev.get('name') or '').strip().lower() in _FASTLANE_PLAN_TOOLS
+                        for ev in new_tools
+                    )
                     is_urgent = (
                         after[1] > before[1]
                         or not slot.tail.in_progress
                         or has_exec_fail
+                        or has_plan_handoff
                         or any(_is_structured_tool_failure(ev) or _is_high_risk_tool_event(ev) for ev in new_tools)
                     )
                     is_high_signal = (
@@ -1770,6 +2353,32 @@ class CompanionEngine:
                 slot.dirty_high_signal = True
                 slot.dirty_urgent = True
                 self._mark_dirty(slot)
+            # Only-Urgent (3s/15s) subagent & Swarm board polling (normal changes ride along with main wakes)
+            if (self.subagent_agy_dir is not None
+                    or self.subagent_codex_dir is not None
+                    or bool(locator.ID_RE.fullmatch(cid_cur))):
+                sub_delta = collector.poll_subagents(
+                    slot.subagent_tracker, platform, cid_cur,
+                    now=now, discover_interval_s=SUBAGENT_DISCOVER_INTERVAL_S,
+                    agy_dir=self.subagent_agy_dir, codex_dir=self.subagent_codex_dir,
+                )
+                if sub_delta.urgent_change:
+                    if not slot.subagent_urgent:
+                        slot.subagent_urgent = True
+                        slot.subagent_urgent_since = now
+                    slot.last_activity_at = now
+                    trace_log.log_event(
+                        'core', 'collector', 'subagent_delta',
+                        session_id=cid_cur, turn_id=slot.tail.turn_id,
+                        data={
+                            'platform': platform,
+                            'changed_children': sub_delta.changed_children,
+                            'new_board_lines': sub_delta.new_board_lines,
+                            'meaningful_change': sub_delta.meaningful_change,
+                            'urgent_change': sub_delta.urgent_change,
+                            'urgent_board': sub_delta.urgent_board,
+                        },
+                    )
             merge_win = MERGE_WINDOW_S if (slot.dirty_urgent or slot.dirty_high_signal or not slot.tail.in_progress or not slot.main_dirty) else READONLY_MERGE_WINDOW_S
             interval_ok = (
                 not slot.tail.in_progress
@@ -1790,12 +2399,14 @@ class CompanionEngine:
                         or slot.active_turn_id != slot.tail.turn_id
                         or (now - slot.dirty_since >= merge_win and interval_ok)
                     )))):
-                urgent_flag = slot.dirty_urgent
+                urgent_flag = slot.dirty_urgent or slot.subagent_urgent
                 since_last = round(now - slot.last_realtime_done_at, 2) if slot.last_realtime_done_at > 0 else None
                 if slot.main_dirty:
                     slot.main_dirty = False
                     slot.dirty_high_signal = False
                     slot.dirty_urgent = False
+                    slot.subagent_urgent = False
+                    slot.subagent_urgent_since = 0.0
                     if slot.editor_dirty and slot.last_editor_text.strip():
                         slot.obs_dirty = True
                         slot.dirty_since = now
@@ -1815,8 +2426,20 @@ class CompanionEngine:
                     slot.obs_dirty = False
                     slot.dirty_since = 0.0
                     slot.dirty_urgent = False
+                    slot.subagent_urgent = False
+                    slot.subagent_urgent_since = 0.0
                     self._spawn_observe(None, slot=slot, origin='main', urgent=urgent_flag, since_last_realtime_s=since_last)
+            elif (slot.subagent_urgent
+                    and not slot.obs_running
+                    and (now - slot.subagent_urgent_since >= SUBAGENT_URGENT_MERGE_S)
+                    and (slot.last_subagent_wake_at <= 0.0 or now - slot.last_subagent_wake_at >= SUBAGENT_URGENT_MIN_INTERVAL_S)):
+                slot.subagent_urgent = False
+                slot.subagent_urgent_since = 0.0
+                slot.last_subagent_wake_at = now
+                since_last = round(now - slot.last_realtime_done_at, 2) if slot.last_realtime_done_at > 0 else None
+                self._spawn_observe(None, slot=slot, origin='main', urgent=True, since_last_realtime_s=since_last)
         self._retire_idle_sessions(now)
+        self._export_mirror_live()
 
     def _retire_idle_sessions(self, now: float | None = None) -> list[str]:
         """Evict background session slots idle past SESSION_IDLE_RETIRE_S while keeping shared channels alive."""
@@ -1834,6 +2457,8 @@ class CompanionEngine:
             self.slots.pop(sid, None)
             self.store.purge_conversation(sid)
             self.discussions.pop(sid, None)
+            self._loaded_disc_cids.discard(sid)
+            self._delete_discussions_file(sid)
             self._seen_risks = {k for k in self._seen_risks if k[0] != sid}
             for ck in [k for k in self._nudge_cooldown if k[0] == sid]:
                 self._nudge_cooldown.pop(ck, None)
@@ -1847,6 +2472,12 @@ class CompanionEngine:
                     'auto_discovered': slot.auto_discovered,
                 },
             )
+            self.emit({
+                'type': 'session_retired',
+                'session_id': sid,
+                'platform': slot.platform,
+                'reason': 'idle_timeout',
+            })
             retired.append(sid)
         if retired and self._background_risk_sig(self._conv_id()) != self._last_emitted_bg_sig:
             self.emit(self.snapshot_state())
@@ -1886,7 +2517,9 @@ class CompanionEngine:
             if not slot.tail.in_progress:
                 slot.handin_done_sig = (slot.tail.turn_id, len(slot.tail.assistant_finals), slot.tail.last_edit_idx)
             self.slots[sid] = slot
+            self._load_discussions_if_needed(sid, slot)
             added.append(sid)
+        self.prune_expired_discussion_files()
         if added:
             trace_log.log_event(
                 'core', 'binding', 'background_sessions_discovered',
@@ -1898,6 +2531,7 @@ class CompanionEngine:
         platform = str(msg.get('platform') or '')
         title = str(msg.get('title') or '')
         profile = msg.get('codex_profile')
+        session_id = str(msg.get('session_id') or '').strip() or None
         text = str(msg.get('text') or '')
         prev_ime = self._ime_composing
         prev_slot = self._slot()
@@ -1905,8 +2539,11 @@ class CompanionEngine:
         prev_ghost = _is_ghost_eligible(prev_slot.last_editor_text, prev_ime)
         prev_mention_active = prev_slot.mention_active
         self._ime_composing = bool(msg.get('ime_composing', False))
-        if platform in ('Codex', 'AGY') and title:
-            found = locator.match_live_thread(platform, title, profile)
+        if platform in ('Codex', 'AGY') and (title or (platform == 'AGY' and session_id)):
+            if session_id:
+                found = locator.match_live_thread(platform, title, profile, session_id=session_id)
+            else:
+                found = locator.match_live_thread(platform, title, profile)
         else:
             found = None
         new_id = found['id'] if found else ''
@@ -1921,6 +2558,9 @@ class CompanionEngine:
             self._pending_mention = None
             self._last_sent_mention = ''
             if found:
+                self._mirror_view = None
+                if self._mirror_client is not None:
+                    self._mirror_client.pause()
                 slot = self.slots.get(new_id)
                 if slot is None:
                     slot = SessionSlot(
@@ -1947,6 +2587,7 @@ class CompanionEngine:
                 self.session = {'id': new_id, 'title': found['title'], 'platform': platform, 'bound': True}
                 if platform == 'AGY':
                     self._schedule_agy_catalog_probe()
+                self._load_discussions_if_needed(new_id, slot)
                 ev_name = 'session_bound' if not prev_id else 'session_switched'
                 trace_log.log_event(
                     'core', 'binding', ev_name,
@@ -1966,6 +2607,29 @@ class CompanionEngine:
                     data={'platform': platform, 'title': title, 'bound': False, 'prev_session_id': prev_id},
                 )
             self.emit(self.snapshot_state())
+        if not found:
+            if self.session.get('title') != title or self.session.get('platform') != platform:
+                self.session = {'id': '', 'title': title, 'platform': platform, 'bound': False}
+            if platform == 'AGY' and title.strip() and self._mirror_enabled:
+                prev_q = str((self._mirror_view or {}).get('query_title') or '')
+                if prev_q != title.strip():
+                    self._mirror_view = {
+                        'state': 'connecting',
+                        'host': str((self._mirror_view or {}).get('host') or ''),
+                        'platform': platform,
+                        'query_title': title.strip(),
+                        'session': None,
+                    }
+                    self.emit(self.snapshot_state())
+                cli = self._ensure_mirror_client()
+                if cli is not None:
+                    cli.watch(platform, title.strip())
+            else:
+                if self._mirror_view is not None:
+                    self._mirror_view = None
+                    self.emit(self.snapshot_state())
+                if self._mirror_client is not None:
+                    self._mirror_client.pause()
         if not self.session['bound'] or self.paused:
             return
         slot = self._slot()
@@ -2079,6 +2743,7 @@ class CompanionEngine:
             return
         facts = collector.collect_facts(s.cwd, s.tail)
         turn_id = s.tail.turn_id
+        start_tool_count = len(s.tail.tool_events)
         handin_sig = (turn_id, len(s.tail.assistant_finals), s.tail.last_edit_idx)
         if turn_id and self.store.demote_stale_risks(cid, turn_id):
             trace_log.log_event(
@@ -2131,10 +2796,11 @@ class CompanionEngine:
                 track.bytes = s.turn_bytes
         multi_track = (len(same_group_keys) > 1) or (exec_provider != source_platform)
         use_cursor = track.cursor if multi_track else None
+        max_delta_turns = _max_delta_turns(exec_provider)
         if is_draft:
-            rotate = track.tid is None or track.turns >= MAX_DELTA_TURNS or track.bytes >= MAX_THREAD_BYTES
+            rotate = track.tid is None or track.turns >= max_delta_turns or track.bytes >= MAX_THREAD_BYTES
         else:
-            rotate = track.tid is None or track.turns >= MAX_DELTA_TURNS or track.bytes >= MAX_THREAD_BYTES
+            rotate = track.tid is None or track.turns >= max_delta_turns or track.bytes >= MAX_THREAD_BYTES
         active_ops = [o for o in self.store.list_sorted(cid) if o.get('track') != 'consult' and o.get('origin') == eff_origin]
         all_disc = self._flat_discussions(cid)
         disc_sent = track.sent_disc_total if multi_track else s.sent_disc_total
@@ -2154,9 +2820,13 @@ class CompanionEngine:
             for o in active_ops
             if o.get('audience') == 'ai' and o.get('opinion_id')
         ] if route.mode == 'handin' else []
+        cross_turn_drift = False
+        cn_regex_hit = False
         if route.mode == 'realtime':
             runtime_tail = '【本次去向】主AI执行中轻拍（不输出 ---PHRASING---）'
         elif route.mode == 'handin':
+            cross_turn_drift, _ = collector.detect_cross_turn_drift(s.tail)
+            cn_regex_hit, _ = collector.detect_cn_regex_turn(s.tail)
             tail_notes: list[str] = []
             if pending_ai_ids:
                 tail_notes.append(
@@ -2164,7 +2834,19 @@ class CompanionEngine:
                     "若主AI仍未修妥请用 UPDATE <opinion_id>: 升级为面向用户并按需附 ---PHRASING---，"
                     "若已修妥请 RETRACT <opinion_id>"
                 )
-            if facts.get('has_turn_edit') and facts.get('claimed_pass'):
+            if cross_turn_drift:
+                tail_notes.append(
+                    '检测到同一规则/符号已连续多轮反复修补；本步请先暂放单测回执与局部措辞核对，'
+                    '优先退后一步审视：当前底层做法本身是否已触顶或走偏、是否存在明显更省事的替代路线；'
+                    '若确属正当推进则按常规核查或保持 SILENT'
+                )
+            elif cn_regex_hit:
+                tail_notes.append(
+                    '检测到本轮新增或扩写了含多条中文词表/分支的正则规则；'
+                    '请重点核对这是在解析固定协议/格式，还是在用硬编码正则盲猜开放自然语言语义；'
+                    '若属后者直接指出替代思路，若属正当固定格式解析则保持 SILENT 或按常规核查'
+                )
+            elif facts.get('has_turn_edit') and facts.get('claimed_pass'):
                 tail_notes.append('本轮改码并宣称通过，请重点核对测试/实检证据与改码后是否重跑')
             runtime_tail = (
                 f"【本次去向】面向用户（{'；'.join(tail_notes)}）"
@@ -2178,12 +2860,18 @@ class CompanionEngine:
             f'【已进入新轮次 {turn_id}（上一轮 {prev_turn_id} 已结束，以下仅围绕本轮新进展核查，勿翻旧账）】'
             if (not rotate and prev_turn_id and prev_turn_id != turn_id) else ''
         )
+        subagent_summary = (
+            collector.format_subagent_delta(s.subagent_tracker, initial=rotate, commit=False)
+            if not is_draft else ''
+        )
         pkt = (
             collector.build_initial_packet(
                 s.tail, facts, self.store.rejected.get(cid), pkt_editor,
                 active_opinions=active_ops, recent_discussions=all_disc,
                 global_probes=global_probes, runtime_tail=runtime_tail,
                 cursor=use_cursor,
+                subagent_summary=subagent_summary,
+                include_origin_anchor=not is_draft,
             )
             if rotate else
             collector.build_delta_packet(
@@ -2193,6 +2881,8 @@ class CompanionEngine:
                 force_emit=force_delta,
                 turn_boundary=turn_boundary,
                 cursor=use_cursor,
+                subagent_summary=subagent_summary,
+                include_origin_anchor=(route.mode == 'handin'),
             )
         )
         if use_cursor is None:
@@ -2216,17 +2906,23 @@ class CompanionEngine:
                 s.sent_disc_total = len(all_disc)
             s.obs_running = False
             return
+        if subagent_summary and not is_draft:
+            collector.format_subagent_delta(s.subagent_tracker, initial=rotate, commit=True)
         trace_id = uuid.uuid4().hex[:12]
         stream_meta = {'audience': eff_audience, 'turn_id': turn_id, 'origin': eff_origin}
         trace_log.log_event(
             'core', 'observe', 'observe_start',
             session_id=cid, turn_id=turn_id, trace_id=trace_id,
             data={
-                'platform': source_platform, 'exec_provider': exec_provider, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'origin': eff_origin, 'audience': eff_audience,
+                'platform': source_platform, 'exec_provider': exec_provider, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'max_delta_turns': max_delta_turns, 'origin': eff_origin, 'audience': eff_audience,
                 'mode': route.mode, 'handin_forced': handin_forced, 'turn_boundary': bool(turn_boundary),
                 'urgent': urgent, 'since_last_realtime_s': since_last_realtime_s,
                 'packet_len': len(pkt), 'packet': pkt,
                 'global_probes_len': len(global_probes),
+                'cross_turn_drift': bool(cross_turn_drift),
+                'cn_regex_hit': bool(cn_regex_hit),
+                'project_memory_len': len(facts.get('project_memory') or ''),
+                'subagent_summary_len': len(subagent_summary),
                 'image_count': len(new_images),
                 'active_opinion_count': len(active_ops),
                 'new_disc_count': len(new_disc),
@@ -2289,6 +2985,8 @@ class CompanionEngine:
                     return
                 raw_chunks.append(chunk)
                 out = parser.feed(chunk)
+                if turn_id and s.tail.turn_id and turn_id != s.tail.turn_id:
+                    return
                 if parser.focus and parser.focus != pushed_focus:
                     pushed_focus = parser.focus
                     s.focus_label = parser.focus
@@ -2319,88 +3017,201 @@ class CompanionEngine:
                 return
             tr = turn_res if isinstance(turn_res, dict) else {}
             tail, parsed = parser.finish()
-            if tail and self._is_fg(cid):
-                self.emit({
-                    'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None,
-                    'delta': tail, 'done': False, 'priority': parsed.priority, 'stance': parsed.stance,
-                    **stream_meta,
-                })
-            retracted_ok = False
-            if parsed.action == 'retract' and parsed.target_id:
-                retracted_ok = self.store.retract(cid, parsed.target_id)
+            stale_turn = bool(turn_id and s.tail.turn_id and turn_id != s.tail.turn_id)
+            sent_bytes = len(text_in.encode('utf-8'))
+            extra_turns = 0
+            need_read_meta: dict | None = None
+            if parsed.action == 'need_read' and parsed.need_read and not stale_turn:
+                nr_req = parsed.need_read
+                doc_root = facts.get('_project_doc_root')
+                extra_roots = (doc_root,) if isinstance(doc_root, Path) else ()
+                nr_slice = collector.safe_read_file_slice(
+                    str(nr_req.get('path') or ''),
+                    int(nr_req.get('start') or 0),
+                    int(nr_req.get('end') or 0),
+                    repo_root=s.cwd or None,
+                    touched_paths=facts.get('_touched_paths'),
+                    extra_allowed_roots=extra_roots,
+                )
+                need_read_meta = {
+                    'used': True,
+                    'ok': bool(nr_slice.get('ok')),
+                    'reason': str(nr_slice.get('reason') or ''),
+                    'path': str(nr_slice.get('path') or nr_req.get('path') or ''),
+                    'start': int(nr_slice.get('start') or nr_req.get('start') or 0),
+                    'end': int(nr_slice.get('end') or nr_req.get('end') or 0),
+                    'line_count': int(nr_slice.get('line_count') or 0),
+                    'read_ms': float(nr_slice.get('read_ms') or 0.0),
+                    'suppressed': False,
+                }
+                trace_log.log_event(
+                    'core', 'observe', 'need_read_resolved',
+                    session_id=cid, turn_id=turn_id, trace_id=trace_id,
+                    data=need_read_meta,
+                )
+                if nr_slice.get('ok'):
+                    follow_text = (
+                        f"【补件结果（本地白名单只读切片，{nr_slice['path']}:{nr_slice['start']}-{nr_slice['end']} / 共 {nr_slice['total_lines']} 行）】\n"
+                        f"{nr_slice['snippet']}\n\n"
+                        "请立即基于已有上下文与上述补件给出最终裁决（本周期禁止再次输出 NEED_READ）。"
+                    )
+                else:
+                    follow_text = (
+                        f"【补件结果（未放行/读取失败：{nr_slice.get('reason') or 'unknown'}）】\n"
+                        "请立即基于当前已有证据谨慎给出最终裁决，不得编造未见代码（本周期禁止再次输出 NEED_READ）。"
+                    )
+                parser2 = StreamParser(allow_need_read=False)
+                parser = parser2
+                raw_chunks.append('\n---NEED_READ_FOLLOWUP---\n')
+                use_tid2 = track.tid
+                if is_custom_exec:
+                    turn_res2 = await xch.run_turn(use_tid2, model, follow_text, _on_delta, images=())
+                elif exec_provider == 'Codex':
+                    turn_res2 = await cch.run_turn(use_tid2, model, follow_text, _on_delta, low_effort=False, images=(), **turn_eff_kw)
+                else:
+                    turn_res2 = await ach.run_turn(use_tid2, model, follow_text, _on_delta, force_low=False, images=(), **turn_eff_kw)
+                    if isinstance(turn_res2, dict) and turn_res2.get('sid'):
+                        track.tid = turn_res2['sid']
+                        if not multi_track:
+                            if is_draft:
+                                s.draft_tid = turn_res2['sid']
+                            else:
+                                s.active_tid = turn_res2['sid']
+                if gen != s.session_gen:
+                    return
+                tr2 = turn_res2 if isinstance(turn_res2, dict) else {}
+                u1 = tr.get('usage') if isinstance(tr.get('usage'), dict) else {}
+                u2 = tr2.get('usage') if isinstance(tr2.get('usage'), dict) else {}
+                merged_usage = dict(u1)
+                for uk, uv in u2.items():
+                    if isinstance(uv, int) and not isinstance(uv, bool):
+                        prev_v = merged_usage.get(uk)
+                        merged_usage[uk] = (prev_v if isinstance(prev_v, int) and not isinstance(prev_v, bool) else 0) + uv
+                    elif uk not in merged_usage:
+                        merged_usage[uk] = uv
+                tr = dict(tr2)
+                tr['usage'] = merged_usage
+                if isinstance(tr.get('total'), (int, float)) or isinstance(u1, dict):
+                    tr['total'] = time.perf_counter() - obs_t0
+                sent_bytes += len(follow_text.encode('utf-8'))
+                extra_turns = 1
+                tail, parsed = parser2.finish()
+                need_read_meta['suppressed'] = bool(parsed.need_read_suppressed)
+                stale_turn = bool(turn_id and s.tail.turn_id and turn_id != s.tail.turn_id)
+            elif parsed.action == 'need_read':
+                # Stale turn changed right before follow-up: never fire a second turn.
+                parsed = ParseResult(action='silent', focus=parsed.focus, need_read_suppressed=True)
+                tail = ''
+            tools_adv_obs = max(0, len(s.tail.tool_events) - start_tool_count)
+            if stale_turn:
+                retracted_ok = False
                 rec = None
             else:
-                rec = self.store.apply(cid, turn_id, 'observe', parsed, oid=oid, origin=eff_origin, audience=eff_audience)
-            if rec and eff_audience == 'user':
-                nudge_hook.remove_nudge(cid, rec['opinion_id'], nudge_dir=self.nudge_dir, platform=source_platform)
-            if rec and rec.get('priority') == 'risk':
-                self._record_recent_risk(s.cwd or '', set(collector._extract_turn_edited_files(s.tail)), str(rec.get('summary') or ''))
-            pruned = self.store.prune_stale_observe(cid, turn_id) if turn_id else []
-            for poid in pruned:
-                nudge_hook.remove_nudge(cid, poid, nudge_dir=self.nudge_dir, platform=source_platform)
-            if pruned:
-                trace_log.log_event(
-                    'core', 'observe', 'stale_opinions_pruned',
-                    session_id=cid, turn_id=turn_id, trace_id=trace_id,
-                    data={'opinion_ids': pruned},
-                )
-            self.store.mark_done(cid, turn_id, pkt)
-            if route.mode == 'handin':
-                s.handin_pending = False
-                s.handin_since = 0.0
-                s.handin_done_sig = handin_sig
+                if tail and self._is_fg(cid):
+                    self.emit({
+                        'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None,
+                        'delta': tail, 'done': False, 'priority': parsed.priority, 'stance': parsed.stance,
+                        **stream_meta,
+                    })
+                retracted_ok = False
+                if parsed.action == 'retract' and parsed.target_id:
+                    retracted_ok = self.store.retract(cid, parsed.target_id)
+                    rec = None
+                else:
+                    rec = self.store.apply(cid, turn_id, 'observe', parsed, oid=oid, origin=eff_origin, audience=eff_audience)
+                if rec and eff_audience == 'user':
+                    nudge_hook.remove_nudge(cid, rec['opinion_id'], nudge_dir=self.nudge_dir, platform=source_platform)
+                if rec and rec.get('priority') == 'risk':
+                    self._record_recent_risk(s.cwd or '', set(collector._extract_turn_edited_files(s.tail)), str(rec.get('summary') or ''))
+                pruned = self.store.prune_stale_observe(cid, turn_id) if turn_id else []
+                for poid in pruned:
+                    nudge_hook.remove_nudge(cid, poid, nudge_dir=self.nudge_dir, platform=source_platform)
+                if pruned:
+                    trace_log.log_event(
+                        'core', 'observe', 'stale_opinions_pruned',
+                        session_id=cid, turn_id=turn_id, trace_id=trace_id,
+                        data={'opinion_ids': pruned},
+                    )
+                self.store.mark_done(cid, turn_id, pkt)
+                if route.mode == 'handin':
+                    s.handin_pending = False
+                    s.handin_since = 0.0
+                    s.handin_done_sig = handin_sig
             track.sent_disc_total = len(all_disc)
             if not is_draft:
                 s.sent_disc_total = max(s.sent_disc_total, len(all_disc))
-                if turn_id:
+                if turn_id and not stale_turn:
                     s.active_turn_id = turn_id
             elif not multi_track:
                 s.sent_disc_total = len(all_disc)
-            sent_bytes = len(text_in.encode('utf-8'))
-            track.turns += 1
+            track.turns += 1 + extra_turns
             track.bytes += sent_bytes
             track.turn_id = turn_id
             if not multi_track:
                 if is_draft:
-                    s.draft_turns += 1
+                    s.draft_turns += 1 + extra_turns
                     s.draft_bytes += sent_bytes
                     s.draft_turn_id = turn_id
                 else:
-                    s.turn_turns += 1
+                    s.turn_turns += 1 + extra_turns
                     s.turn_bytes += sent_bytes
-                    s.active_turn_id = turn_id
+                    if not stale_turn:
+                        s.active_turn_id = turn_id
             ttft_ms = round(float(tr['ttft']) * 1000, 1) if isinstance(tr.get('ttft'), (int, float)) else None
             total_ms = round((float(tr['total']) if isinstance(tr.get('total'), (int, float)) else (time.perf_counter() - obs_t0)) * 1000, 1)
+            obs_done_data = {
+                'model': model, 'effort': effort or 'follow', 'platform': source_platform, 'exec_provider': exec_provider, 'origin': eff_origin, 'audience': eff_audience,
+                'mode': route.mode, 'handin_forced': handin_forced,
+                'cwd': s.cwd or '',
+                'files': sorted(set(collector._extract_turn_edited_files(s.tail))),
+                'global_probes_len': len(global_probes),
+                'ttft_ms': ttft_ms, 'total_ms': total_ms,
+                'usage': tr.get('usage') or {},
+                'image_count': int(tr.get('image_count', len(new_images))),
+                'image_fallback': bool(tr.get('image_fallback', False)),
+                'transient_retry': bool(tr.get('transient_retry', False)),
+                'raw_output': ''.join(raw_chunks),
+                'action': parsed.action, 'focus': parsed.focus,
+                'priority': parsed.priority, 'stance': parsed.stance,
+                'nudge': parsed.nudge, 'target_id': parsed.target_id,
+                'quotes': parsed.quotes,
+                'draft_phrasing': rec['draft_phrasing'] if rec else ('' if not route.allow_phrasing else parsed.draft_phrasing),
+                'suggested_append': rec['suggested_append'] if rec else ('' if not route.allow_phrasing else parsed.suggested_append),
+                'opinion_id': rec['opinion_id'] if rec else '',
+                'revision': rec['revision'] if rec else '',
+                'summary': rec['summary'] if rec else '',
+                'body': rec['body'] if rec else '',
+            }
+            if stale_turn:
+                obs_done_data['stale_turn'] = True
+                obs_done_data['current_turn_id'] = s.tail.turn_id
+            if need_read_meta is not None:
+                obs_done_data['need_read'] = need_read_meta
             trace_log.log_event(
                 'core', 'observe', 'observe_done',
                 session_id=cid, turn_id=turn_id,
                 opinion_id=str(rec['opinion_id'] if rec else (parsed.target_id or oid)),
                 trace_id=trace_id,
-                data={
-                    'model': model, 'effort': effort or 'follow', 'platform': source_platform, 'exec_provider': exec_provider, 'origin': eff_origin, 'audience': eff_audience,
-                    'mode': route.mode, 'handin_forced': handin_forced,
-                    'cwd': s.cwd or '',
-                    'files': sorted(set(collector._extract_turn_edited_files(s.tail))),
-                    'global_probes_len': len(global_probes),
-                    'ttft_ms': ttft_ms, 'total_ms': total_ms,
-                    'usage': tr.get('usage') or {},
-                    'image_count': int(tr.get('image_count', len(new_images))),
-                    'image_fallback': bool(tr.get('image_fallback', False)),
-                    'transient_retry': bool(tr.get('transient_retry', False)),
-                    'raw_output': ''.join(raw_chunks),
-                    'action': parsed.action, 'focus': parsed.focus,
-                    'priority': parsed.priority, 'stance': parsed.stance,
-                    'nudge': parsed.nudge, 'target_id': parsed.target_id,
-                    'quotes': parsed.quotes,
-                    'draft_phrasing': rec['draft_phrasing'] if rec else ('' if not route.allow_phrasing else parsed.draft_phrasing),
-                    'suggested_append': rec['suggested_append'] if rec else ('' if not route.allow_phrasing else parsed.suggested_append),
-                    'opinion_id': rec['opinion_id'] if rec else '',
-                    'revision': rec['revision'] if rec else '',
-                    'summary': rec['summary'] if rec else '',
-                    'body': rec['body'] if rec else '',
-                },
+                data=obs_done_data,
             )
-            if retracted_ok:
+            if stale_turn:
+                if parsed.action == 'opinion':
+                    trace_log.log_event(
+                        'core', 'nudge', 'nudge_decision',
+                        session_id=cid, turn_id=turn_id,
+                        opinion_id=str(parsed.target_id or oid), trace_id=trace_id,
+                        data={
+                            'result': 'skipped_turn_changed',
+                            'origin': eff_origin,
+                            'level': 'hard' if parsed.priority == 'risk' else 'soft',
+                            'summary': parsed.summary[:120],
+                            'evidence': parsed.body[:600],
+                            'evicted': [],
+                            'current_turn_id': s.tail.turn_id,
+                            'tools_advanced_during_observe': tools_adv_obs,
+                        },
+                    )
+            elif retracted_ok:
                 for ck in [k for k in self._nudge_cooldown if k[0] == cid and k[2] == str(parsed.target_id)]:
                     self._nudge_cooldown.pop(ck, None)
                 removed = nudge_hook.remove_nudge(cid, parsed.target_id, nudge_dir=self.nudge_dir, platform=source_platform)
@@ -2437,8 +3248,9 @@ class CompanionEngine:
                     cid, turn_id, rec, parsed.nudge, main_active,
                     skip_reason=skip_reason, trace_id=trace_id, origin=eff_origin, platform=source_platform,
                     enqueued_tool_count=len(s.tail.tool_events), observe_elapsed_ms=total_ms,
+                    tools_advanced_during_observe=tools_adv_obs,
                 )
-            if parsed.focus:
+            if not stale_turn and parsed.focus:
                 s.focus_label = parsed.focus
             if self._is_fg(cid):
                 self.emit({
@@ -2488,16 +3300,30 @@ class CompanionEngine:
         prompt = str(msg.get('prompt') or '').strip()
         if not prompt:
             return
+        if self._is_remote_mirror_active():
+            tid_ui = str(msg.get('thread_id') or uuid.uuid4().hex[:10])
+            oid = uuid.uuid4().hex[:10]
+            self.emit({
+                'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
+                'delta': '当前为公司端只读镜像，实时同步公司另想提醒；暂不支持跨机追问。',
+                'done': True, 'priority': 'normal', 'stance': 'aligned',
+            })
+            return
         angle = str(msg.get('angle') or 'free')
         source = str(msg.get('source') or '')
         extra_meta = {'prompt': prompt, **({'source': source} if source else {})}
         slot = self._slot()
         cid = slot.session_id or self._conv_id()
+        self._load_discussions_if_needed(cid, slot)
         tid_ui = str(msg.get('thread_id') or uuid.uuid4().hex[:10])
         disc = self.discussions.setdefault(cid, {}).setdefault(tid_ui, [])
         disc.append({'role': 'user', 'content': prompt})
+        self._save_discussions(cid)
         oid = uuid.uuid4().hex[:10]
         gen = slot.session_gen
+        dgen = slot.disc_gen
+        def _ask_valid() -> bool:
+            return gen == slot.session_gen and dgen == slot.disc_gen
         source_platform = slot.platform or self.session.get('platform', '')
         exec_provider, model, effort = self._resolve_task_route('consult', slot)
         trace_id = uuid.uuid4().hex[:12]
@@ -2511,6 +3337,7 @@ class CompanionEngine:
         if not model or source_platform not in ('Codex', 'AGY') or (exec_provider not in ('Codex', 'AGY') and not is_custom_ask):
             msg_txt = '自定义 API 未配置或已被删除，请在托盘「任务路由配置」中检查。' if is_custom_ask else '当前尚未绑定有效会话，请先切到 Codex 或 AGY 对话。'
             disc.append({'role': 'assistant', 'content': msg_txt, **extra_meta})
+            self._save_discussions(cid)
             trace_log.log_event(
                 'core', 'ask', 'ask_error',
                 session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
@@ -2520,6 +3347,8 @@ class CompanionEngine:
                 self.emit(self.snapshot_state())
             return
         self._begin_op(slot)
+        slot.ask_inflight += 1
+        self._set_ask_inflight(+1, cid)
         if self._is_fg(cid):
             self.emit(self.snapshot_state())
         buf: list[str] = []
@@ -2568,7 +3397,7 @@ class CompanionEngine:
             ask_images: list[dict] = []
             def _on_delta(chunk: str) -> None:
                 nonlocal pending_out
-                if gen != slot.session_gen:
+                if not _ask_valid():
                     return
                 buf.append(chunk)
                 pending_out += chunk
@@ -2585,8 +3414,9 @@ class CompanionEngine:
                     raise RuntimeError('自定义 API 未配置或已被删除')
                 if ctid is None:
                     ctid = await xch.open_thread(model, CONSULT_CONTRACT)
-                    slot.consult_threads[tid_ui] = ctid
-                    slot.consult_meta[tid_ui] = consult_key
+                    if _ask_valid():
+                        slot.consult_threads[tid_ui] = ctid
+                        slot.consult_meta[tid_ui] = consult_key
                     facts = collector.collect_facts(slot.cwd, slot.tail)
                     ask_images = list(slot.tail.image_items[-2:])
                     active_ops = self.store.list_sorted(cid)
@@ -2599,8 +3429,9 @@ class CompanionEngine:
                 cch = await self._ensure_codex(cdx_profile_ask)
                 if ctid is None:
                     ctid = await cch.open_thread(model, CONSULT_CONTRACT)
-                    slot.consult_threads[tid_ui] = ctid
-                    slot.consult_meta[tid_ui] = consult_key
+                    if _ask_valid():
+                        slot.consult_threads[tid_ui] = ctid
+                        slot.consult_meta[tid_ui] = consult_key
                     facts = collector.collect_facts(slot.cwd, slot.tail)
                     ask_images = list(slot.tail.image_items[-2:])
                     active_ops = self.store.list_sorted(cid)
@@ -2615,8 +3446,9 @@ class CompanionEngine:
                 ask_eff_kw = {'effort': effort} if effort is not None else {}
                 if ctid is None:
                     ctid = await ach.open_session(model, force_low=False, **ask_eff_kw)
-                    slot.consult_threads[tid_ui] = ctid
-                    slot.consult_meta[tid_ui] = consult_key
+                    if _ask_valid():
+                        slot.consult_threads[tid_ui] = ctid
+                        slot.consult_meta[tid_ui] = consult_key
                     facts = collector.collect_facts(slot.cwd, slot.tail)
                     ask_images = list(slot.tail.image_items[-2:])
                     active_ops = self.store.list_sorted(cid)
@@ -2625,10 +3457,10 @@ class CompanionEngine:
                 else:
                     full_q = f"【视角】{angle}\n\n【用户追问】\n{prompt}"
                 ask_res = await ach.run_turn(ctid, model, full_q, _on_delta, force_low=False, images=ask_images, **ask_eff_kw)
-                if isinstance(ask_res, dict) and ask_res.get('sid') and ask_res['sid'] != ctid:
+                if _ask_valid() and isinstance(ask_res, dict) and ask_res.get('sid') and ask_res['sid'] != ctid:
                     slot.consult_threads[tid_ui] = ask_res['sid']
                     slot.consult_meta[tid_ui] = consult_key
-            if gen != slot.session_gen:
+            if not _ask_valid():
                 return
             ar = ask_res if isinstance(ask_res, dict) else {}
             if tail := _flush_consult(True):
@@ -2653,6 +3485,7 @@ class CompanionEngine:
                 self.store.apply(cid, slot.tail.turn_id, 'consult', ParseResult('opinion', oid, 'normal', summary, body, [], eff_phrasing, draft_phrasing=eff_phrasing), oid=oid, origin='consult', audience='user')
                 linked_oid = oid
             disc.append({'role': 'assistant', 'content': body, **({'opinion_id': linked_oid} if linked_oid else {}), **extra_meta})
+            self._save_discussions(cid)
             ttft_ms = round(float(ar['ttft']) * 1000, 1) if isinstance(ar.get('ttft'), (int, float)) else None
             total_ms = round((float(ar['total']) if isinstance(ar.get('total'), (int, float)) else (time.perf_counter() - ask_t0)) * 1000, 1)
             trace_log.log_event(
@@ -2689,11 +3522,14 @@ class CompanionEngine:
                     **({'codex_profile': self._resolve_codex_profile(slot)} if exec_provider == 'Codex' else {}),
                 },
             )
-            if gen == slot.session_gen:
+            if _ask_valid():
                 disc.append({'role': 'assistant', 'content': f'本次讨论未完成：{e}', **extra_meta})
+                self._save_discussions(cid)
                 if self._is_fg(cid):
                     self.emit({'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui, 'delta': '', 'done': True})
         finally:
+            slot.ask_inflight = max(0, slot.ask_inflight - 1)
+            self._set_ask_inflight(-1, cid)
             if gen == slot.session_gen:
                 self._end_op(slot)
                 if self._is_fg(cid):
@@ -2786,6 +3622,7 @@ async def run_stdio_loop() -> None:
                 await ch.close()
             except Exception:
                 pass
+        engine.close_mirror()
         trace_log.log_event('core', 'lifecycle', 'engine_stop', session_id=engine._conv_id(), data={'slot_count': len(engine.slots)})
 
 

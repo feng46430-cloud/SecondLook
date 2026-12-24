@@ -255,6 +255,10 @@ internal class DraftBridge
             if (NativeBox.IsImeComposing(before.Box.Window)) return false;
             if (Original(before.Box, IntPtr.Zero, before, true) != null) return true;
         }
+        // In multi-composer windows (e.g. main chat + split subagent), never fall back to sending Ctrl+V
+        // without confirmed keyboard focus on the target composer, preventing accidental paste into the wrong pane.
+        bool multiComposer = NativeBox.TryFindComposerRects(before.Box.Window, out var allRects) && allRects.Count > 1;
+        if (multiComposer) return false;
         return Foreground() == before.Box.Window && !NativeBox.IsImeComposing(before.Box.Window) && Original(before.Box, IntPtr.Zero, before, false) != null;
     }
 

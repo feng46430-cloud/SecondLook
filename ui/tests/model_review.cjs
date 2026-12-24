@@ -1,20 +1,20 @@
-// node ui/tests/panel.cjs --model-review. Uses the same isolated host as --draft.
+// ai-node ui/tests/panel.cjs --model-review. Uses the same isolated host as --draft.
 const assert=require('node:assert/strict');
 module.exports=async function tools(page,packet){
- const model_catalog={AGY:[{id:'a',name:'Alpha',efforts:['medium','high']},{id:'b',name:'Basic',efforts:[]}],
-  Codex:[{id:'x',name:'CodexA',efforts:['low','high','xhigh']},{id:'y',name:'Lite',efforts:['low']}]};
+ const model_catalog={AGY:[{id:'a',name:'Neon',efforts:['medium','high']},{id:'b',name:'Basic',efforts:[]}],
+  Codex:[{id:'x',name:'Astra',efforts:['low','high','xhigh']},{id:'y',name:'Lite',efforts:['low']}]};
  const baseline={agy_model:'follow',agy_effort:'follow',codex_model:'follow',codex_effort:'follow'};
  const opinion={opinion_id:'o',turn_id:'t',revision:'1',origin:'main',track:'observe',
   summary:'请核对存档。',lead:'还缺旧版本。',body:'还缺旧版本。\n\n只测了新存档。',draft_phrasing:'请核对旧版本存档。'};
  const state=(config=baseline,id='A',more={})=>packet({type:'state',session:{platform:'AGY',id,bound:!!id},
-  status:{target_theme:'light',model_config:{...config,effective_model:'Alpha',effective_effort:'medium'},model_catalog,...more},opinions:[opinion]});
+  status:{target_theme:'light',model_config:{...config,effective_model:'Neon',effective_effort:'medium'},model_catalog,...more},opinions:[opinion]});
  const receipt=(reason,message,session_id='A')=>packet({type:'receipt',action:'review_draft',reason,message,session_id,
   ok:['started','queued'].includes(reason),can_undo:false,receipt_id:'',opinion_id:''});
  const at=s=>page.locator(s),sent=()=>page.evaluate(()=>window.sent);
  const notice=()=>at('#notice').textContent();
  const verify=async()=>{
   assert.equal(await at('#modelToggle,#modelPanel,#modelActual,#agy_model,#agy_effort,#codex_model,#codex_effort,#commands,#reviewDraft,#tone,#autoTone').count(),0);
-  assert.doesNotMatch(await at('#side').innerText(),/审阅当前草稿|切换明暗|模型|思考深度|Alpha|CodexA/);
+  assert.doesNotMatch(await at('#side').innerText(),/审阅当前草稿|切换明暗|模型|思考深度|Neon|Astra/);
  };
  await state();await verify();
  await state({...baseline,agy_model:'a',agy_effort:'high',codex_model:'x',codex_effort:'xhigh'});

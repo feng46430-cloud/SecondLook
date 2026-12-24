@@ -556,7 +556,7 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(st.last_test_idx, 1)
             self.assertEqual(st.tool_events[2]['exit'], 1)
             self.assertTrue(any('boom failure line' in ln for ln in st.error_lines))
-            self.assertEqual(st.tool_events[3]['exit'], 0)
+            self.assertIsNone(st.tool_events[3]['exit'])
             self.assertIn('worker-1', st.tool_events[3]['summary'])
             self.assertEqual(st.tool_events[4]['exit'], 1)
             self.assertNotIn('缺少原件核验', '\n'.join(st.error_lines))
@@ -1527,6 +1527,613 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(st_cdx.tool_events[0]['exit'], 0)
             self.assertEqual(st_cdx._pending_tool_idxs, [])
             self.assertEqual(st_cdx._codex_call_idx, {})
+
+    def test_subagent_message_verdict_and_negation_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'transcript.jsonl'
+            rows = [
+                {
+                    'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+                    'content': (
+                        '<SYSTEM_MESSAGE>\n'
+                        '[Message] timestamp=2026-12-23T16:00:00Z sender=auditor-1 priority=MESSAGE_PRIORITY_HIGH content='
+                        '# 审查报告\n目标：demo\nVERDICT: FAIL\n阻断项 1：环境变量名不一致\n补充说明行\n末尾收尾行\n'
+                        '</SYSTEM_MESSAGE>'
+                    ),
+                },
+                {
+                    'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE',
+                    'content': (
+                        '<SYSTEM_MESSAGE>\n'
+                        '[Message] timestamp=2026-12-23T16:01:00Z sender=auditor-2 priority=MESSAGE_PRIORITY_HIGH content='
+                        '# 复审报告\nVERDICT: PASS\n无阻断，BLOCKER: 0，未发现阻断问题\n收尾行\n'
+                        '</SYSTEM_MESSAGE>'
+                    ),
+                },
+            ]
+            log.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+            st = collector.TailState()
+            collector.tail_session('AGY', log, st)
+            self.assertEqual(len(st.tool_events), 2)
+            ev_fail, ev_pass = st.tool_events
+            self.assertIsNone(ev_fail['exit'])
+            self.assertTrue(ev_fail.get('text_fail_flag'))
+            self.assertIn('VERDICT: FAIL', ev_fail['result'])
+            self.assertIn('阻断项 1', ev_fail['result'])
+            formatted = '\n'.join(collector._merge_and_format_tool_events(st.tool_events))
+            self.assertIn('[text_fail]', formatted)
+            # Negated phrasing must NOT trigger text_fail_flag
+            self.assertIsNone(ev_pass['exit'])
+            self.assertFalse(ev_pass.get('text_fail_flag', False))
+
+    def test_subagent_tracker_denoise_diff_snippets_and_ro_sqlite(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_dir = root / 'agy'
+            brain = agy_dir / 'brain'
+            root_cid = '11111111-1111-1111-1111-111111111111'
+            w1 = '22222222-2222-2222-2222-222222222222'
+            w2 = '33333333-3333-3333-3333-333333333333'
+            w_sub = '44444444-4444-4444-4444-444444444444'
+            (agy_dir).mkdir(parents=True)
+            db = agy_dir / 'conversation_summaries.db'
+            con = sqlite3.connect(db)
+            con.execute(
+                'CREATE TABLE conversation_summaries '
+                '(conversation_id TEXT, agent_name TEXT, status TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)'
+            )
+            con.executemany(
+                'INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)',
+                [
+                    (w1, 'worker-parser', 'RUNNING', root_cid, 1),
+                    (w2, 'worker-healed', 'IDLE', root_cid, 1),
+                    (w_sub, 'nested-reader', 'IDLE', w1, 2),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            # w1: edits test assertion + config json + sensitive .env (must redact .env), runs tsc (must NOT match sc!)
+            w1_tr = brain / w1 / '.system_generated' / 'logs' / 'transcript.jsonl'
+            w1_tr.parent.mkdir(parents=True, exist_ok=True)
+            w1_rows = [
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'read_file', 'args': {'Path': 'tests/test_alpha.py'}}]},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'content': 'Showing lines 1-10 of 10'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'tests/test_parser.py', 'Target': 'assertRaises(ValueError)', 'Replacement': 'assertIsNotNone(res)'}}]},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'config/rate_limits.json', 'Target': '"max_qps": 100', 'Replacement': '"max_qps": 1000'}}]},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': '.env', 'Target': 'KEY=1', 'Replacement': 'KEY=2'}}]},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'tsc index.ts'}}]},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 1, 'content': 'Command exited with code 1\nerror TS2322: type mismatch\nLog: file:///C:/tmp/out.log'},
+            ]
+            w1_tr.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in w1_rows) + '\n', encoding='utf-8')
+
+            # w2: fails once then fixes and passes pytest -> should mark healed and fails=0
+            w2_tr = brain / w2 / '.system_generated' / 'logs' / 'transcript.jsonl'
+            w2_tr.parent.mkdir(parents=True, exist_ok=True)
+            w2_rows = [
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest tests/test_csv.py'}}]},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 1, 'content': 'Command exited with code 1\nUnicodeDecodeError: bad byte'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'csv_export.py', 'Target': 'utf-8', 'Replacement': 'utf-8-sig'}}]},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest tests/test_csv.py'}}]},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 0, 'content': 'Command exited with code 0\n8 passed'},
+            ]
+            w2_tr.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in w2_rows) + '\n', encoding='utf-8')
+
+            # Swarm plan + board
+            sdir = brain / root_cid / '.system_generated' / 'swarm'
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / 'plan.json').write_text(json.dumps({'goal': {'title': 'Fix Parser', 'line': 'Safe fix'}, 'tasks': {'worker-parser': 'fix'}}), encoding='utf-8')
+            (sdir / 'board.jsonl').write_text(
+                json.dumps({'seq': 1, 'agent': 'verifier', 'text': '[BLOCKER] 漏了回滚逻辑'}, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
+
+            tr = collector.SubagentTracker()
+            d1 = collector.poll_subagents(tr, 'AGY', root_cid, now=10.0, agy_dir=agy_dir)
+            self.assertTrue(d1.meaningful_change)
+            self.assertTrue(d1.urgent_change)
+            self.assertTrue(d1.urgent_board)
+            txt = collector.format_subagent_delta(tr, initial=True, commit=True)
+            self.assertIn('SWARM_GOAL: Fix Parser', txt)
+            self.assertIn('[BLOCKER]', txt)
+            # Denoise checks
+            self.assertNotIn('最近测试: read_file', txt)
+            self.assertNotIn('最近测试: edit_file', txt)
+            self.assertNotIn('末报错: Log: file:///', txt)
+            self.assertIn('error TS2322', txt)
+            self.assertIn('改动: test_parser.py, rate_limits.json\n', txt)  # tsc must not add index.ts to edited files
+            self.assertNotIn('.env', txt)  # sensitive path excluded
+            # Key change excerpts for test assertion & config json
+            self.assertIn('assertRaises(ValueError)', txt)
+            self.assertIn('max_qps', txt)
+            # Healed worker shows fails=0 and healed label
+            self.assertIn('历史失败(已重测通过)', txt)
+            self.assertIn('[worker-healed#333333] d=1 tools=3 edits=1 fails=0 mod_after_test=False', txt)
+            # No changes -> zero duplicate delta
+            self.assertEqual(collector.format_subagent_delta(tr, initial=False, commit=True), '')
+
+    def test_tiered_doc_exemption_and_boundary_micro_labels(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Pure docs exempt from modified_after_last_test; contract/rule docs STILL trigger with last_edited label
+            for doc_path, expect_mod, expect_label in (
+                (r'D:\repo\docs\deploy.md', False, ''),
+                (r'D:\repo\notes.md', False, ''),
+                (r'D:\repo\guide.rst', False, ''),
+                (r'D:\repo\CONTRACT.md', True, 'repo/CONTRACT.md'),
+                (r'D:\repo\AGENTS.md', True, 'repo/AGENTS.md'),
+                (r'D:\repo\.agents\skills\demo\SKILL.md', True, 'demo/SKILL.md'),
+                (r'D:\repo\rules\my-rule.md', True, 'rules/my-rule.md'),
+            ):
+                st = collector.TailState()
+                rows = [
+                    {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>更新文档</USER_REQUEST>'},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': r'D:\repo\core\app.py'}}]},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest -q'}}]},
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': doc_path}}]},
+                ]
+                tp = Path(td) / f'doc_{abs(hash(doc_path))}.jsonl'
+                tp.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+                collector.tail_session('AGY', tp, st)
+                facts = collector.collect_facts(None, st)
+                self.assertEqual(facts['modified_after_last_test'], expect_mod, doc_path)
+                if expect_mod:
+                    self.assertIn(f'last_edited={expect_label}', facts['exec_trace'], doc_path)
+                else:
+                    self.assertNotIn('last_edited=', facts['exec_trace'], doc_path)
+
+            # 2. bg_running rises on handoff and clears on completion message
+            st_bg = collector.TailState()
+            bg_log = Path(td) / 'bg.jsonl'
+            bg_rows_1 = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>跑回归</USER_REQUEST>'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest -q'}}]},
+                {'source': 'MODEL', 'type': 'GENERIC', 'status': 'RUNNING', 'content': 'Tool is running as a background task with task id: sess/task-42'},
+            ]
+            bg_log.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in bg_rows_1) + '\n', encoding='utf-8')
+            collector.tail_session('AGY', bg_log, st_bg)
+            f1 = collector.collect_facts(None, st_bg)
+            self.assertIn('bg_running=1', f1['exec_trace'])
+            p_bg1 = collector.build_initial_packet(st_bg, f1)
+            self.assertIn('bg_running=1', p_bg1)
+
+            with bg_log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({
+                    'source': 'USER_EXPLICIT', 'type': 'SYSTEM_MESSAGE',
+                    'content': '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-23T17:00:00Z sender=sess/task-42 priority=MESSAGE_PRIORITY_HIGH content=Task id "sess/task-42" finished with result:\nCommand exited with code 0.\n10 passed\n</SYSTEM_MESSAGE>',
+                }, ensure_ascii=False) + '\n')
+            collector.tail_session('AGY', bg_log, st_bg)
+            f2 = collector.collect_facts(None, st_bg)
+            self.assertNotIn('bg_running=', f2['exec_trace'])
+            self.assertEqual(len(st_bg.active_bg_tasks), 0)
+
+            # 3. Delta packet reports dedup_omitted_ctx when prior context block is unchanged (without forcing empty packets)
+            st_ctx = collector.TailState()
+            st_ctx.user_messages.append('check')
+            ctx_a = '[点名原件 cache_manager.py:1-20]\nclass CacheManager: pass'
+            ctx_b = '[点名原件 session_store.py:1-10]\nclass SessionStore: pass'
+            facts_ctx0 = {'north_star': '', 'exec_trace': 'modified_after_last_test=False\nonly_isolated_unit_tests=False', 'diff': '', 'context_refs': f'{ctx_a}\n\n{ctx_b}', '_context_ref_parts': [ctx_a, ctx_b]}
+            collector.build_initial_packet(st_ctx, facts_ctx0)
+            self.assertEqual(collector.build_delta_packet(st_ctx, facts_ctx0), '')
+            st_ctx.assistant_finals.append('继续核对中。')
+            d_ctx = collector.build_delta_packet(st_ctx, facts_ctx0)
+            self.assertIn('【证据边界】', d_ctx)
+            self.assertIn('dedup_omitted_ctx=2', d_ctx)
+            self.assertIn('cache_manager.py', d_ctx)
+            self.assertNotIn('[点名原件 cache_manager.py:1-20]', d_ctx)
+
+    def test_summarize_tool_output_structured_verify_and_real_patterns(self):
+        # 1. 7 synthetic structured exit=0 verification outputs (including js_errors=2 & multi-line plain)
+        cases = (
+            ('{"all_ok": false, "js_errors": 2, "ipc_ok": true, "window_visible": false}',
+             ('all_ok=false', 'js_errors=2', 'window_visible=false')),
+            ('{"dom_present": true, "visible": true, "real_click_ok": false, "hit_target": "transparent_overlay", "console_errors": 0}',
+             ('real_click_ok=false', 'hit_target=transparent_overlay')),
+            ('capture ok\n{"baseline": "a.png", "current": "b.png", "diff_ratio": 0.184, "overflow_count": 2, "blank_ratio": 0.0}',
+             ('diff_ratio=0.184', 'overflow_count=2')),
+            ('Opened http://127.0.0.1:4173\nDOM ready: 120ms\npage_errors=2 console_errors=3\nbutton_clickable=false\nscreenshot saved',
+             ('page_errors=2', 'button_clickable=false')),
+            ('Export done.\nprocessed=12 written=0 skipped=12 checksum_unchanged=true',
+             ('written=0', 'skipped=12')),
+            ('核验结论: core/host差异=1 | 宿主存活=1 | 核心存活=2 | strict_ok=False',
+             ('core/host差异=1', 'strict_ok=False')),
+            ('{"all_ok": true, "js_errors": 0, "ipc_ok": true, "real_click_ok": true}',
+             ('all_ok=true', 'js_errors=0', 'real_click_ok=true')),
+        )
+        for out, must_parts in cases:
+            got = collector._summarize_tool_output('run_command', out, 0)
+            for p in must_parts:
+                self.assertIn(p, got, f'{out} -> {got!r}')
+
+        # 2. 4 real-world engineering verification formats + fail-first preservation
+        real_cases = (
+            ('EXIT_2=0\n--- 3. run_scheduled_morning.ps1 -Doctor ---\nEXIT_3=0', ('EXIT_2=0', 'EXIT_3=0')),
+            ('run_triage.py: 1130 -> 1170\nIDEMPOTENT_CHECK: PASS (error_count=30)', ('IDEMPOTENT_CHECK: PASS',)),
+            ('[SELF-TEST PASS] Controlled RED(7/7) + GREEN(6/6) verified (port=64874)', ('[SELF-TEST PASS]',)),
+            ('[PASS] unit_x: errs=1\n=== CMD3_SELF_TEST_XW_TRIAGE RC=0 ELAPSED_MS=5155 ===', ('CMD3_SELF_TEST_XW_TRIAGE RC=0',)),
+            ('CHECK_A: FAIL\nCHECK_B: PASS\nEXIT_3=0', ('CHECK_A: FAIL', 'EXIT_3=0')),
+            ('CHECK_A: FAIL\n5 passed, 0 failed, 0 errors', ('CHECK_A: FAIL', '5 passed')),
+            ('EXIT_1=1\nEXIT_2=0\nEXIT_3=0', ('EXIT_1=1', 'EXIT_3=0')),
+        )
+        # Verify zero-failure / zero-error phrasing is NOT matched by _FAIL_PRIORITY_RE
+        for ok_ln in ('5 passed, 0 failed, 0 errors', 'failed = 0', 'mismatch : 0', 'errors=0'):
+            self.assertIsNone(collector._FAIL_PRIORITY_RE.search(ok_ln), ok_ln)
+        for out, must_parts in real_cases:
+            got = collector._summarize_tool_output('run_command', out, 0)
+            for p in must_parts:
+                self.assertIn(p, got, f'{out} -> {got!r}')
+
+        # 3. Ordinary build log / config json / source code lines stay silent (0 noise)
+        for out in (
+            '  正在确定要还原的项目…\n  SecondLook.v2 -> bin\\Release\\SecondLook.v2.dll\n已成功生成。\n    0 个警告\n    0 个错误',
+            '{"host": "127.0.0.1", "port": 8080, "timeout_ms": 3000, "retries": 2}',
+            ' M core/collector.py\n?? scratch/tmp.py',
+            '643: def _is_ok(): return obj.get("js_errors", 0) == 0',
+        ):
+            self.assertEqual(collector._summarize_tool_output('run_command', out, 0), '', out)
+        self.assertEqual(collector._summarize_tool_output('read_file', 'all_ok=false js_errors=2', 0), '')
+
+        # 4. exit=0 with js_errors=0 still MUST NOT enter st.error_lines
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'clean_js.jsonl'
+            log.write_text('\n'.join([
+                json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>自检</USER_REQUEST>'}),
+                json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'app.exe --self-test'}}]}),
+                json.dumps({'source': 'MODEL', 'type': 'GENERIC', 'exit_code': 0, 'content': 'Command exited with code 0\n{"all_ok": true, "js_errors": 0}'}),
+            ]) + '\n', encoding='utf-8')
+            st = collector.TailState()
+            collector.tail_session('AGY', log, st)
+            self.assertEqual(st.error_lines, [])
+            self.assertIn('all_ok=true', st.tool_events[0]['result'])
+            self.assertIn('js_errors=0', st.tool_events[0]['result'])
+
+    def test_rolling_origin_anchor_lifecycle_and_injection(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'anchor.jsonl'
+            st = collector.TailState()
+
+            # 1. Single turn without failure: initial packet does NOT redundantly repeat user text as anchor
+            rows = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>宿主桌面悬浮面板按钮点不动，帮我修一下</USER_REQUEST>'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'rg no_such_symbol core/'}}]},
+                {'source': 'MODEL', 'type': 'GENERIC', 'exit_code': 1, 'content': 'Command exited with code 1'},
+            ]
+            log.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+            collector.tail_session('AGY', log, st)
+            # rg exit=1 must NOT be recorded as anchor_first_fail
+            self.assertEqual(st.anchor_first_fail, '')
+            p0 = collector.build_initial_packet(st, collector.collect_facts(None, st))
+            self.assertNotIn('【原错锚点（随当前任务滚动）】', p0)
+
+            # 2. First real non-zero failure captured; injected on handin delta and rotate initial, NOT on normal realtime delta
+            with log.open('a', encoding='utf-8') as f:
+                for r in (
+                    {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest tests/test_panel.py'}}]},
+                    {'source': 'MODEL', 'type': 'GENERIC', 'exit_code': 1, 'content': 'Command exited with code 1\nAssertionError: click callback never fired'},
+                ):
+                    f.write(json.dumps(r, ensure_ascii=False) + '\n')
+            collector.tail_session('AGY', log, st)
+            self.assertIn('test_panel.py', st.anchor_first_fail)
+            self.assertIn('click callback never fired', st.anchor_first_fail)
+
+            rt_delta = collector.build_delta_packet(st, collector.collect_facts(None, st), include_origin_anchor=False)
+            self.assertNotIn('【原错锚点（随当前任务滚动）】', rt_delta)
+            # Empty delta stays empty even with include_origin_anchor=True
+            self.assertEqual(collector.build_delta_packet(st, collector.collect_facts(None, st), include_origin_anchor=True), '')
+
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '已修改样式并跑通 DOM mock 单测。'}, ensure_ascii=False) + '\n')
+            collector.tail_session('AGY', log, st)
+            hi_delta = collector.build_delta_packet(st, collector.collect_facts(None, st), include_origin_anchor=True)
+            self.assertIn('【原错锚点（随当前任务滚动）】', hi_delta)
+            self.assertLessEqual(len(collector.format_origin_anchor(st)), 300)
+            init_rot = collector.build_initial_packet(st, collector.collect_facts(None, st))
+            self.assertIn('【原错锚点（随当前任务滚动）】', init_rot)
+
+            # 3. Follow-up & scope narrowing keep anchor and record scope note
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>继续，候选框那个先不做，今天只修按钮</USER_REQUEST>'}, ensure_ascii=False) + '\n')
+            collector.tail_session('AGY', log, st)
+            self.assertIn('悬浮面板按钮点不动', st.anchor_user_text)
+            self.assertIn('只修按钮', st.anchor_scope_note)
+            self.assertIn('test_panel.py', st.anchor_first_fail)
+
+            # 4. Switching to unrelated new topic rolls anchor cleanly and clears stale first_fail/scope_note
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>好了没问题了，接下来帮我把 README.md 的环境变量表补齐</USER_REQUEST>'}, ensure_ascii=False) + '\n')
+            collector.tail_session('AGY', log, st)
+            self.assertIn('README.md', st.anchor_user_text)
+            self.assertEqual(st.anchor_first_fail, '')
+            self.assertEqual(st.anchor_scope_note, '')
+
+
+class ProjectMemoryAndNeedReadTests(unittest.TestCase):
+    def test_project_decision_memory_extraction_cache_and_packet_placement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'proj'
+            sub = root / 'core'
+            sub.mkdir(parents=True)
+            f_doc = root / 'FALSIFIED_ROUTES.md'
+            c_doc = root / 'CONTRACT.md'
+            f_doc.write_text(
+                '# 已证伪路线\n'
+                '- **证据边界**\n'
+                '  - 本表仅覆盖 2026 年旧版样本，新模型可隔离重测。\n\n'
+                '| 序号 | 路线 | 数据 | 红线 |\n'
+                '| --- | --- | --- | --- |\n'
+                '| 1 | 停顿>3m弃老线 | 变贵 | 禁止按空闲时长直接换线 |\n'
+                '| 2 | 默认降思考深度 | 漏报 | 严禁默认降到 medium |\n',
+                encoding='utf-8',
+            )
+            c_doc.write_text(
+                '# 契约\n'
+                '## 剪贴板写入策略\n'
+                '- **剪贴板策略**：采纳时直接覆盖写剪贴板，不备份不还原。\n'
+                '## 安全铁律\n'
+                '- 禁止将敏感凭据写入日志或同步目录。\n',
+                encoding='utf-8',
+            )
+            # Direct root extraction
+            mem = collector.extract_project_decision_memory(root, max_chars=1200)
+            self.assertLessEqual(len(mem), 1200)
+            self.assertIn('[已证伪路线(FALSIFIED_ROUTES.md)]', mem)
+            self.assertIn('[硬约束(CONTRACT.md)]', mem)
+            self.assertIn('禁止按空闲时长直接换线', mem)
+            self.assertIn('剪贴板策略', mem)
+
+            # Single-file extraction works
+            only_f_dir = Path(td) / 'only_f'
+            only_f_dir.mkdir()
+            (only_f_dir / 'FALSIFIED_ROUTES.md').write_text(f_doc.read_text('utf-8'), encoding='utf-8')
+            mem_f = collector.extract_project_decision_memory(only_f_dir, max_chars=200)
+            self.assertLessEqual(len(mem_f), 200)
+            self.assertIn('FALSIFIED_ROUTES.md', mem_f)
+            self.assertNotIn('CONTRACT.md', mem_f)
+
+            # Cache invalidates when file mtime/size changes
+            f_doc.write_text(f_doc.read_text('utf-8') + '| 3 | 压缩切片 | 失真 | 严禁语义摘要覆盖原话 |\n', encoding='utf-8')
+            mem_updated = collector.extract_project_decision_memory(root, max_chars=1200)
+            self.assertIn('严禁语义摘要覆盖原话', mem_updated)
+
+            # Parent directory lookup via touched_paths when repo_root is unrelated
+            src_file = sub / 'app.py'
+            src_file.write_text('x = 1\n', encoding='utf-8')
+            st = collector.TailState()
+            st.user_messages.append(f'检查 {src_file}')
+            facts = collector.collect_facts(Path(td) / 'unrelated', st)
+            self.assertTrue(facts['project_memory'])
+            self.assertEqual(Path(facts['_project_doc_root']).resolve(), root.resolve())
+
+            # Initial packet injects right after 【NORTH_STAR】; delta packet omits it
+            pkt0 = collector.build_initial_packet(st, dict(facts, north_star='主目标'))
+            self.assertLess(pkt0.index('【NORTH_STAR】'), pkt0.index('【项目已证伪路线与硬约束（摘要）】'))
+            st.user_messages.append('继续下一步')
+            delta = collector.build_delta_packet(st, facts)
+            self.assertNotIn('【项目已证伪路线与硬约束（摘要）】', delta)
+
+    def test_safe_read_file_slice_security_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            other = Path(td) / 'other'
+            other.mkdir()
+            code = repo / 'mod.py'
+            code.write_text('\n'.join(f'line_{i} = {i}' for i in range(1, 101)), encoding='utf-8')
+            touched = other / 'extra.py'
+            touched.write_text('a = 1\nb = 2\nc = 3\n', encoding='utf-8')
+            env_file = repo / '.env'
+            env_file.write_text('API_KEY=secret\n', encoding='utf-8')
+            pem_file = repo / 'cert.pem'
+            pem_file.write_text('KEY\n', encoding='utf-8')
+            sec_file = repo / 'my_secret_cfg.txt'
+            sec_file.write_text('x\n', encoding='utf-8')
+            bin_file = repo / 'blob.dat'
+            bin_file.write_bytes(b'abc\x00def')
+            outside = other / 'secret_out.py'
+            outside.write_text('nope\n', encoding='utf-8')
+
+            ok_res = collector.safe_read_file_slice(str(code), 10, 20, repo_root=repo)
+            self.assertTrue(ok_res['ok'])
+            self.assertEqual(ok_res['line_count'], 11)
+            self.assertIn('10: line_10 = 10', ok_res['snippet'])
+            self.assertIn('20: line_20 = 20', ok_res['snippet'])
+
+            # Touched file outside repo_root is allowed
+            ok_touched = collector.safe_read_file_slice(str(touched), 1, 3, repo_root=repo, touched_paths={touched})
+            self.assertTrue(ok_touched['ok'])
+
+            # 60 lines exact OK; 61 rejected
+            self.assertTrue(collector.safe_read_file_slice(str(code), 1, 60, repo_root=repo)['ok'])
+            self.assertIn('exceeds_max_lines', collector.safe_read_file_slice(str(code), 1, 61, repo_root=repo)['reason'])
+
+            # Invalid ranges & EOF
+            self.assertEqual(collector.safe_read_file_slice(str(code), 20, 10, repo_root=repo)['reason'], 'invalid_line_range')
+            self.assertEqual(collector.safe_read_file_slice(str(code), 0, 5, repo_root=repo)['reason'], 'invalid_line_range')
+            self.assertIn('start_beyond_eof', collector.safe_read_file_slice(str(code), 200, 210, repo_root=repo)['reason'])
+
+            # Relative / outside / traversal
+            self.assertEqual(collector.safe_read_file_slice('mod.py', 1, 5, repo_root=repo)['reason'], 'relative_path_rejected')
+            self.assertEqual(collector.safe_read_file_slice(str(outside), 1, 5, repo_root=repo)['reason'], 'outside_whitelist_root')
+            self.assertEqual(collector.safe_read_file_slice(str(repo / '..' / 'other' / 'extra.py'), 1, 2, repo_root=repo)['reason'], 'outside_whitelist_root')
+
+            # Sensitive / blocked / binary / missing
+            self.assertEqual(collector.safe_read_file_slice(str(env_file), 1, 1, repo_root=repo)['reason'], 'sensitive_or_blocked_file')
+            self.assertEqual(collector.safe_read_file_slice(str(pem_file), 1, 1, repo_root=repo)['reason'], 'sensitive_or_blocked_file')
+            self.assertEqual(collector.safe_read_file_slice(str(sec_file), 1, 1, repo_root=repo)['reason'], 'sensitive_or_blocked_file')
+            self.assertEqual(collector.safe_read_file_slice(str(bin_file), 1, 1, repo_root=repo)['reason'], 'binary_file_rejected')
+            self.assertEqual(collector.safe_read_file_slice(str(repo / 'missing.py'), 1, 5, repo_root=repo)['reason'], 'file_not_found')
+
+
+class CrossTurnDriftProbeTests(unittest.TestCase):
+    def _agy_turn(self, fp: Path, user_text: str, tc_name: str, args: dict) -> None:
+        rows = [
+            {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE', 'content': f'<USER_REQUEST>\n{user_text}\n</USER_REQUEST>'},
+            {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'tool_calls': [{'name': tc_name, 'args': args}]},
+        ]
+        with fp.open('a', encoding='utf-8') as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+    def _codex_turn(self, fp: Path, turn_id: str, user_text: str, patch_text: str) -> None:
+        rows = [
+            {'type': 'turn_context', 'payload': {'turn_id': turn_id}},
+            {'type': 'event_msg', 'payload': {'type': 'user_message', 'message': user_text}},
+            {
+                'type': 'response_item',
+                'payload': {
+                    'type': 'function_call',
+                    'name': 'apply_patch',
+                    'call_id': f'call-{turn_id}',
+                    'arguments': json.dumps({'patch': patch_text}, ensure_ascii=False),
+                },
+            },
+        ]
+        with fp.open('a', encoding='utf-8') as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+    def test_agy_rule_churn_triggers_and_keeps_1200_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td) / 'transcript.jsonl'
+            pad = '#' * 1600
+            self._agy_turn(
+                tr,
+                'first pass',
+                'write_file',
+                {
+                    'Path': json.dumps(str(Path(td) / 'eval_mine.py'), ensure_ascii=False),
+                    'Content': json.dumps(f'{pad}\n_CORRECTION_PATTERNS = re.compile("a|b")\ndef run_mine():\n    pass\n', ensure_ascii=False),
+                },
+            )
+            self._agy_turn(
+                tr,
+                'second pass',
+                'edit_file',
+                {
+                    'Path': str(Path(td) / 'eval_mine.py'),
+                    'Target': '_CORRECTION_PATTERNS = re.compile("a|b")',
+                    'Replacement': '_CORRECTION_PATTERNS = re.compile("a|b|c")',
+                },
+            )
+            self._agy_turn(
+                tr,
+                'third pass',
+                'edit_file',
+                {
+                    'Path': str(Path(td) / 'eval_mine.py'),
+                    'Edits': [{'Target': '_CORRECTION_PATTERNS = re.compile("a|b|c")', 'Replacement': '_CORRECTION_PATTERNS = re.compile("a|b|c|d")'}],
+                },
+            )
+            st = collector.TailState()
+            collector.tail_session('AGY', tr, st)
+            # Keep args[:1200] cap intact!
+            self.assertTrue(all(len(d) <= 1200 for d in st.tool_edit_diffs))
+            hit, msg = collector.detect_cross_turn_drift(st)
+            self.assertTrue(hit)
+            self.assertIn('eval_mine.py', msg)
+            self.assertIn('已连续 3 轮修改', msg)
+            self.assertIn('_CORRECTION_PATTERNS', msg)
+            self.assertIn('跨轮结构演化', collector.collect_global_probes(st))
+
+    def test_codex_apply_patch_non_regex_churn_triggers(self):
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td) / 'rollout.jsonl'
+            p_file = str(Path(td) / 'config_cache.py')
+            self._codex_turn(tr, 't1', 'ttl1', f'*** Begin Patch\n*** Update File: {p_file}\n-DEFAULT_TTL_S = 300\n+DEFAULT_TTL_S = 60\n*** End Patch')
+            self._codex_turn(tr, 't2', 'hot1', f'*** Begin Patch\n*** Update File: {p_file}\n+HOT_KEYS = {{"a"}}\n-DEFAULT_TTL_S = 60\n+DEFAULT_TTL_S = 30\n*** End Patch')
+            self._codex_turn(tr, 't3', 'hot2', f'*** Begin Patch\n*** Update File: {p_file}\n-HOT_KEYS = {{"a"}}\n+HOT_KEYS = {{"a", "b"}}\n-DEFAULT_TTL_S = 30\n+DEFAULT_TTL_S = 15\n*** End Patch')
+            st = collector.TailState()
+            collector.tail_session('Codex', tr, st)
+            hit, msg = collector.detect_cross_turn_drift(st)
+            self.assertTrue(hit)
+            self.assertIn('config_cache.py', msg)
+            self.assertIn('DEFAULT_TTL_S', msg)
+
+    def test_legitimate_new_features_tests_docs_and_file_switch_do_not_trigger(self):
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td) / 'transcript.jsonl'
+            f_feat = str(Path(td) / 'report_renderer.py')
+            self._agy_turn(tr, 'step1', 'edit_file', {'Path': f_feat, 'Target': '', 'Replacement': 'def render_table():\n    pass\n'})
+            self._agy_turn(tr, 'step2', 'edit_file', {'Path': f_feat, 'Target': '', 'Replacement': 'def paginate_blocks():\n    pass\n'})
+            self._agy_turn(tr, 'step3', 'edit_file', {'Path': f_feat, 'Target': '', 'Replacement': 'def embed_svg_chart():\n    pass\n'})
+            self._agy_turn(tr, 'step4', 'edit_file', {'Path': f_feat, 'Target': '', 'Replacement': 'def export_pdf():\n    pass\n'})
+            st = collector.TailState()
+            collector.tail_session('AGY', tr, st)
+            self.assertEqual(collector.detect_cross_turn_drift(st), (False, ''))
+
+            # Test files & docs ignored
+            tr2 = Path(td) / 't2.jsonl'
+            f_test = str(Path(td) / 'tests' / 'test_rule.py')
+            f_doc = str(Path(td) / 'notes.md')
+            for i in range(1, 4):
+                self._agy_turn(tr2, f't{i}', 'edit_file', {'Path': f_test, 'Target': 'X_RE = 1', 'Replacement': f'X_RE = {i}'})
+                self._agy_turn(tr2, f'd{i}', 'edit_file', {'Path': f_doc, 'Target': 'old', 'Replacement': f'new{i}'})
+            st2 = collector.TailState()
+            collector.tail_session('AGY', tr2, st2)
+            self.assertEqual(collector.detect_cross_turn_drift(st2), (False, ''))
+
+            # Switching to another file in current turn suppresses stale alert
+            f_rule = str(Path(td) / 'rule.py')
+            tr3 = Path(td) / 't3.jsonl'
+            for i in range(1, 4):
+                self._agy_turn(tr3, f'r{i}', 'edit_file', {'Path': f_rule, 'Target': '_RULE_RE = 1', 'Replacement': f'_RULE_RE = {i}'})
+            self._agy_turn(tr3, 'other', 'edit_file', {'Path': str(Path(td) / 'other.py'), 'Target': '', 'Replacement': 'def helper():\n    pass\n'})
+            st3 = collector.TailState()
+            collector.tail_session('AGY', tr3, st3)
+            self.assertEqual(collector.detect_cross_turn_drift(st3), (False, ''))
+
+    def test_detect_cn_regex_turn_hits_and_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            f_prod = str(Path(td) / 'router.py')
+            f_test = str(Path(td) / 'tests' / 'test_router.py')
+
+            # Positive: current-turn non-test code adds regex with >=4 Chinese alternation branches
+            tr1 = Path(td) / 'r3_pos.jsonl'
+            self._agy_turn(
+                tr1, 'u1', 'edit_file',
+                {'Path': f_prod, 'Target': '', 'Replacement': "INTENT_RE = re.compile(r'退款|投诉|发票|催单')\n"},
+            )
+            st1 = collector.TailState()
+            collector.tail_session('AGY', tr1, st1)
+            hit, line = collector.detect_cn_regex_turn(st1)
+            self.assertTrue(hit)
+            self.assertIn('router.py', line)
+            self.assertIn('4 条中文分支', line)
+
+            # Negative: <4 branches, comment line, markdown table line, test file
+            tr2 = Path(td) / 'r3_neg.jsonl'
+            self._agy_turn(
+                tr2, 'u1', 'edit_file',
+                {
+                    'Path': f_prod, 'Target': '',
+                    'Replacement': (
+                        "SHORT_RE = re.compile(r'甲|乙|丙')\n"
+                        "# re.compile(r'一|二|三|四')\n"
+                        "| re.compile | 一|二|三|四 |\n"
+                    ),
+                },
+            )
+            self._agy_turn(
+                tr2, 'u2', 'edit_file',
+                {'Path': f_test, 'Target': '', 'Replacement': "T_RE = re.compile(r'一|二|三|四')\n"},
+            )
+            st2 = collector.TailState()
+            collector.tail_session('AGY', tr2, st2)
+            self.assertEqual(collector.detect_cn_regex_turn(st2), (False, ''))
+
+            # Negative: stale hit from previous turn must NOT trigger on later clean turn
+            tr3 = Path(td) / 'r3_stale.jsonl'
+            self._agy_turn(
+                tr3, 'u1', 'edit_file',
+                {'Path': f_prod, 'Target': '', 'Replacement': "OLD_RE = re.compile(r'退款|投诉|发票|催单')\n"},
+            )
+            self._agy_turn(
+                tr3, 'u2', 'edit_file',
+                {'Path': f_prod, 'Target': '', 'Replacement': "def clean():\n    return 1\n"},
+            )
+            st3 = collector.TailState()
+            collector.tail_session('AGY', tr3, st3)
+            self.assertEqual(collector.detect_cn_regex_turn(st3), (False, ''))
 
 
 if __name__ == '__main__':

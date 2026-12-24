@@ -167,7 +167,7 @@ class TraceLogTests(unittest.TestCase):
             subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', str(nudge_dir)],
                            input=json.dumps({'conversationId': 'h1', 'invocationNum': 1}),
                            env=env, text=True, capture_output=True, encoding='utf-8', check=True)
-            nudge_hook.write_nudge('h1', 't1', 'op-h1', '注入要点', 'f.py:1', nudge_dir=nudge_dir, level='soft')
+            nudge_hook.write_nudge('h1', 't1', 'op-h1', '注入要点', 'f.py:1', nudge_dir=nudge_dir, level='soft', platform='AGY')
             subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', str(nudge_dir)],
                            input=json.dumps({'conversationId': 'h1', 'turn_id': 't1', 'invocationNum': 1}),
                            env=env, text=True, capture_output=True, encoding='utf-8', check=True)

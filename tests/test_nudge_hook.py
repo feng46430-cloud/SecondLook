@@ -115,16 +115,16 @@ class NudgeHookTests(unittest.TestCase):
             self.assertFalse((Path(td) / 'flow.state.json').exists())
 
             # AGY invocationNum == 0 clears stale queue, then invocationNum == 1 delivers fresh note
-            nudge_hook.write_nudge('agy-inv', 't1', 'stale-1', '旧轮遗留', 'e1', nudge_dir=td, level='hard')
+            nudge_hook.write_nudge('agy-inv', 't1', 'stale-1', '旧轮遗留', 'e1', nudge_dir=td, level='hard', platform='AGY')
             p0 = subprocess.run(
                 [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
                 input=json.dumps({'conversationId': 'agy-inv', 'invocationNum': 0}),
                 text=True, capture_output=True, encoding='utf-8', check=True,
             )
             self.assertEqual(p0.stdout.strip(), '')
-            self.assertFalse((Path(td) / 'agy-inv.json').exists())
+            self.assertFalse((Path(td) / 'agy.agy-inv.json').exists())
 
-            nudge_hook.write_nudge('agy-inv', 't2', 'fresh-1', '本轮新提醒', 'e2', nudge_dir=td, level='soft')
+            nudge_hook.write_nudge('agy-inv', 't2', 'fresh-1', '本轮新提醒', 'e2', nudge_dir=td, level='soft', platform='AGY')
             p1 = subprocess.run(
                 [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
                 input=json.dumps({'conversationId': 'agy-inv', 'invocationNum': 1}),
@@ -145,7 +145,7 @@ class NudgeHookTests(unittest.TestCase):
             ]
             for idx, payload in enumerate(cases, 1):
                 sid = payload['session_id']
-                nudge_hook.write_nudge(sid, 't1', f'op-{idx}', f'不限目录{idx}', 'e1', nudge_dir=td, level='soft')
+                nudge_hook.write_nudge(sid, 't1', f'op-{idx}', f'不限目录{idx}', 'e1', nudge_dir=td, level='soft', platform='Codex')
                 pr = subprocess.run(
                     [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
                     input=json.dumps(payload), text=True, capture_output=True, encoding='utf-8', check=True,
@@ -201,7 +201,7 @@ class NudgeHookTests(unittest.TestCase):
         script = str(CORE / 'nudge_hook.py')
         with tempfile.TemporaryDirectory() as td:
             # Codex post_tool (default event)
-            nudge_hook.write_nudge('s-codex', 't9', 'op-codex', 'codex实证要点', 'file.py:10', nudge_dir=td, level='soft')
+            nudge_hook.write_nudge('s-codex', 't9', 'op-codex', 'codex实证要点', 'file.py:10', nudge_dir=td, level='soft', platform='Codex')
             payload_c = json.dumps({'session_id': 's-codex', 'turn_id': 't9'})
             p1 = subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
                                 input=payload_c, text=True, capture_output=True, encoding='utf-8', check=True)
@@ -247,7 +247,7 @@ class NudgeHookTests(unittest.TestCase):
             self.assertTrue((Path(td) / 'agy.s-astop.json').exists())
 
             # Self-recursion immunity env vars & fail-open on corrupt stdin/file
-            nudge_hook.write_nudge('s-env', 't1', 'op-env', '不应触发', 'c.py:1', nudge_dir=td, level='hard')
+            nudge_hook.write_nudge('s-env', 't1', 'op-env', '不应触发', 'c.py:1', nudge_dir=td, level='hard', platform='Codex')
             for flag in ('SECONDLOOK_COMPANION', 'MUTUAL_WAKE_ACTIVE'):
                 env = dict(os.environ)
                 env[flag] = '1'
@@ -257,7 +257,7 @@ class NudgeHookTests(unittest.TestCase):
                     env=env, text=True, capture_output=True, encoding='utf-8', check=True,
                 )
                 self.assertEqual(pe.stdout.strip(), '')
-            self.assertTrue((Path(td) / 's-env.json').exists())
+            self.assertTrue((Path(td) / 'codex.s-env.json').exists())
 
             pf1 = subprocess.run(
                 [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
@@ -406,7 +406,7 @@ class NudgeHookTests(unittest.TestCase):
         script = str(CORE / 'nudge_hook.py')
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            # 1. Physical split files for queue, sent dedup, and receipt; legacy flat file still drained compatibly
+            # 1. Physical split files for queue, sent dedup, and receipt; scoped consume strictly ignores legacy flat files
             self.assertTrue(nudge_hook.write_nudge('mix', 't1', 'oa', 'AGY条', 'e1', nudge_dir=td, level='soft', revision='ra', platform='AGY'))
             self.assertTrue(nudge_hook.write_nudge('mix', 't1', 'oc', 'CDX条', 'e2', nudge_dir=td, level='hard', revision='rc', platform='Codex'))
             self.assertTrue((td_p / 'agy.mix.json').exists())
@@ -415,7 +415,7 @@ class NudgeHookTests(unittest.TestCase):
             self.assertTrue((td_p / 'codex.mix.sent.json').exists())
             self.assertFalse((td_p / 'mix.json').exists())
 
-            # Legacy flat file with mixed/unscoped entries still works without crossing platforms
+            # Unscoped legacy flat file is ignored when consuming with an explicit platform
             (td_p / 'mix.json').write_text(json.dumps({
                 'session_id': 'mix', 'turn_id': 't1',
                 'items': [
@@ -424,12 +424,12 @@ class NudgeHookTests(unittest.TestCase):
                 ],
             }, ensure_ascii=False), encoding='utf-8')
             got_a = nudge_hook.consume_nudges('mix', 't1', nudge_dir=td, platform='AGY')
-            self.assertEqual([x['opinion_id'] for x in got_a], ['oa', 'leg-a'])
+            self.assertEqual([x['opinion_id'] for x in got_a], ['oa'])
             self.assertTrue((td_p / 'codex.mix.json').exists())
             self.assertTrue((td_p / 'mix.json').exists())
             got_c = nudge_hook.consume_nudges('mix', 't1', nudge_dir=td, platform='Codex')
-            self.assertEqual([x['opinion_id'] for x in got_c], ['oc', 'leg-c'])
-            self.assertFalse((td_p / 'mix.json').exists())
+            self.assertEqual([x['opinion_id'] for x in got_c], ['oc'])
+            self.assertTrue((td_p / 'mix.json').exists())
 
             # 2. Bottom line 1 (recursion guard), bottom line 2 (step-only stop noop), bottom line 3 (flush before receipt)
             nudge_hook.write_nudge('b3', 't2', 'op-b3', '底线', 'e3', nudge_dir=td, level='hard', revision='rv1', platform='Codex')

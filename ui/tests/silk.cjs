@@ -46,4 +46,5 @@ module.exports=async function checkSilk(page,packet){
   assert.ok(result.minTop>0&&result.minBottom>0&&result.minSide>0&&Number.isFinite(result.minGap)&&result.minGap>12,JSON.stringify(result));
   console.log('PASS',width,height,result.frames,'poses, fixed text/buttons, scale preserved, min idle gap',result.minGap.toFixed(1),'px')
  }
+ await require('./longSession.cjs')(page,packet);
 };

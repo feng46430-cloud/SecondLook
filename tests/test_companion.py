@@ -13,19 +13,24 @@ import channels, companion, nudge_hook
 
 _TEST_LOG_DIR = None
 _TEST_NUDGE_DIR = None
+_TEST_DISC_DIR = None
 _ORIG_LOG_ENV = None
 _ORIG_NUDGE_DIR = None
+_ORIG_DISC_DIR = None
 
 
 def setUpModule():
-    global _TEST_LOG_DIR, _TEST_NUDGE_DIR, _ORIG_LOG_ENV, _ORIG_NUDGE_DIR
+    global _TEST_LOG_DIR, _TEST_NUDGE_DIR, _TEST_DISC_DIR, _ORIG_LOG_ENV, _ORIG_NUDGE_DIR, _ORIG_DISC_DIR
     import os
     _TEST_LOG_DIR = tempfile.TemporaryDirectory(prefix='slv2-test-log-')
     _TEST_NUDGE_DIR = tempfile.TemporaryDirectory(prefix='slv2-test-nudge-')
+    _TEST_DISC_DIR = tempfile.TemporaryDirectory(prefix='slv2-test-disc-')
     _ORIG_LOG_ENV = os.environ.get('SECONDLOOK_LOG_DIR')
     _ORIG_NUDGE_DIR = nudge_hook.DEFAULT_NUDGE_DIR
+    _ORIG_DISC_DIR = companion.DEFAULT_DISCUSSIONS_DIR
     os.environ['SECONDLOOK_LOG_DIR'] = _TEST_LOG_DIR.name
     nudge_hook.DEFAULT_NUDGE_DIR = Path(_TEST_NUDGE_DIR.name)
+    companion.DEFAULT_DISCUSSIONS_DIR = Path(_TEST_DISC_DIR.name)
 
 
 def tearDownModule():
@@ -36,10 +41,14 @@ def tearDownModule():
         os.environ['SECONDLOOK_LOG_DIR'] = _ORIG_LOG_ENV
     if _ORIG_NUDGE_DIR is not None:
         nudge_hook.DEFAULT_NUDGE_DIR = _ORIG_NUDGE_DIR
+    if _ORIG_DISC_DIR is not None:
+        companion.DEFAULT_DISCUSSIONS_DIR = _ORIG_DISC_DIR
     if _TEST_LOG_DIR is not None:
         _TEST_LOG_DIR.cleanup()
     if _TEST_NUDGE_DIR is not None:
         _TEST_NUDGE_DIR.cleanup()
+    if _TEST_DISC_DIR is not None:
+        _TEST_DISC_DIR.cleanup()
 
 
 class StreamParserTests(unittest.TestCase):
@@ -126,6 +135,25 @@ class OpinionStoreAndEngineTests(unittest.TestCase):
         self.assertTrue(eng.should_rotate_thread('t1'))
         eng.turn_turns = 1; eng.turn_bytes = companion.MAX_THREAD_BYTES
         self.assertTrue(eng.should_rotate_thread('t1'))
+
+        # Per-provider rotation thresholds: AGY=24, Codex/empty=16
+        self.assertEqual(companion._max_delta_turns('AGY'), 24)
+        self.assertEqual(companion._max_delta_turns('Codex'), 16)
+        self.assertEqual(companion._max_delta_turns(''), 16)
+        eng.turn_bytes = 0
+        eng.session = {'platform': 'AGY'}
+        eng.turn_turns = 16
+        # Without explicit provider, should_rotate_thread defaults conservatively to 16
+        self.assertTrue(eng.should_rotate_thread('t1'))
+        self.assertFalse(eng.should_rotate_thread('t1', provider='AGY'))
+        eng.turn_turns = 23
+        self.assertFalse(eng.should_rotate_thread('t1', provider='AGY'))
+        eng.turn_turns = 24
+        self.assertTrue(eng.should_rotate_thread('t1', provider='AGY'))
+        eng.turn_turns = 15
+        self.assertFalse(eng.should_rotate_thread('t1', provider='Codex'))
+        eng.turn_turns = 16
+        self.assertTrue(eng.should_rotate_thread('t1', provider='Codex'))
 
 
 class _FakeChannel:
@@ -1104,19 +1132,19 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             eng.slots['sq'] = companion.SessionSlot(session_id='sq', platform='Codex', title='Q', model='codex-alpha', profile='.codex')
             eng.session = {'id': 'sq', 'title': 'Q', 'platform': 'Codex', 'bound': True}
             # Enqueue pending note, then quiet=True must clear it immediately
-            self.assertTrue(nudge_hook.write_nudge('sq', 't1', 'op-q1', '待发提醒', 'ev', nudge_dir=td, level='hard'))
-            self.assertTrue((Path(td) / 'sq.json').exists())
+            self.assertTrue(nudge_hook.write_nudge('sq', 't1', 'op-q1', '待发提醒', 'ev', nudge_dir=td, level='hard', platform='Codex'))
+            self.assertTrue((Path(td) / 'codex.sq.json').exists())
             eng.handle_control({'quiet': True})
             self.assertTrue(eng.quiet)
-            self.assertFalse((Path(td) / 'sq.json').exists())
+            self.assertFalse((Path(td) / 'codex.sq.json').exists())
             # While quiet=True, maybe_nudge must return False and not write disk
             rec = {'opinion_id': 'op-q2', 'priority': 'risk', 'summary': '静默中不拍', 'body': 'ev'}
-            self.assertFalse(eng.maybe_nudge('sq', 't1', rec, True, True))
-            self.assertFalse((Path(td) / 'sq.json').exists())
+            self.assertFalse(eng.maybe_nudge('sq', 't1', rec, True, True, platform='Codex'))
+            self.assertFalse((Path(td) / 'codex.sq.json').exists())
             # Turning quiet off restores normal maybe_nudge behavior
             eng.handle_control({'quiet': False})
-            self.assertTrue(eng.maybe_nudge('sq', 't1', rec, True, True))
-            self.assertTrue((Path(td) / 'sq.json').exists())
+            self.assertTrue(eng.maybe_nudge('sq', 't1', rec, True, True, platform='Codex'))
+            self.assertTrue((Path(td) / 'codex.sq.json').exists())
 
     async def test_mention_active_with_empty_draft_blocks_nudge(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2211,7 +2239,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s_agy.consult_threads, {})
             self.assertEqual(s_cdx.active_tid, 'xt-1')
             self.assertEqual(s_cdx.consult_threads, {'c1': 'xc-1'})
-            # Clamped to model-gamma max ('high')
+            # Clamped to gamma max ('high')
             mc = emitted[-1]['status']['model_config']
             self.assertEqual(mc['effective_model'], 'model-gamma-high')
             self.assertEqual(mc['effective_effort'], 'high')
@@ -2963,9 +2991,9 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ctrl_events.append(dict(kwargs.get('data') or {}))
                 return _orig_log_event(src, cat, ev, *args, **kwargs)
 
-            # 1) Cross-platform: AGY source window routes realtime->Codex(beta,low), handin->AGY(beta,high), draft/consult->Codex(alpha,high)
+            # 1) Cross-platform: AGY source window routes realtime->Codex(sol,low), handin->AGY(helium,high), draft/consult->Codex(astra,high)
             with mock.patch.object(companion.trace_log, 'log_event', side_effect=_cap_log), \
-                 mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']}]), \
+                 mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'model-beta', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]), \
                  mock.patch.object(eng, '_codex_catalog', return_value=[
                      {'id': 'codex-beta', 'name': 'codex-beta', 'efforts': ['low', 'medium', 'high']},
                      {'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['low', 'medium', 'high']},
@@ -3090,7 +3118,7 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             # Seed one discussion message to verify multi-track updates s.sent_disc_total too.
             eng.discussions['mt-cdx'] = {'t1': [{'role': 'user', 'content': '先聊一句'}]}
 
-            with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']}]):
+            with mock.patch.object(eng, '_agy_catalog', return_value=[{'id': 'model-beta', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']}]):
                 eng.handle_control({'task_routes': {'Codex': {'realtime': {'provider': 'AGY', 'model': 'model-beta', 'effort': 'low'}}}})
                 def _append(obj: dict) -> None:
                     with log.open('a', encoding='utf-8') as f:
@@ -3180,8 +3208,8 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             eng.session = {'id': 'b-agy', 'platform': 'AGY', 'title': 'AGY', 'bound': True}
 
             with mock.patch.object(eng, '_agy_catalog', return_value=[
-                {'id': 'model-beta', 'name': 'Model Beta', 'efforts': ['low', 'medium', 'high']},
-                {'id': 'model-alpha', 'name': 'Model Alpha', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'model-beta', 'name': 'Gemini Helium', 'efforts': ['low', 'medium', 'high']},
+                {'id': 'model-alpha', 'name': 'Gemini 4 Neon', 'efforts': ['low', 'medium', 'high']},
             ]), mock.patch.object(eng, '_codex_catalog', return_value=[
                 {'id': 'codex-beta', 'name': 'codex-beta', 'efforts': ['low', 'medium', 'high']},
                 {'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['low', 'medium', 'high']},
@@ -3384,6 +3412,935 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
                 upd = next(e for e in evs if e.get('event') == 'nudge_status_updated')
                 self.assertEqual(upd['data']['tools_advanced_since_enqueue'], 2)
                 self.assertGreaterEqual(upd['data']['queue_wait_ms'], 0.0)
+
+    async def test_subagent_only_urgent_throttle_and_packet_injection(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_dir = root / 'agy'
+            brain = agy_dir / 'brain'
+            root_cid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+            kid_cid = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+            (agy_dir).mkdir(parents=True)
+            db = agy_dir / 'conversation_summaries.db'
+            con = sqlite3.connect(db)
+            con.execute(
+                'CREATE TABLE conversation_summaries '
+                '(conversation_id TEXT, agent_name TEXT, status TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)'
+            )
+            con.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)', (kid_cid, 'worker-x', 'RUNNING', root_cid, 1))
+            con.commit()
+            con.close()
+
+            main_tr = root / 'main.jsonl'
+            main_tr.write_text(json.dumps({
+                'source': 'USER_EXPLICIT', 'type': 'USER_INPUT',
+                'content': '<USER_REQUEST>开始修复</USER_REQUEST>',
+            }, ensure_ascii=False) + '\n', encoding='utf-8')
+            kid_tr = brain / kid_cid / '.system_generated' / 'logs' / 'transcript.jsonl'
+            kid_tr.parent.mkdir(parents=True, exist_ok=True)
+            kid_tr.write_text(json.dumps({
+                'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+                'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'core/a.py', 'Target': 'x=1', 'Replacement': 'x=2'}}],
+            }, ensure_ascii=False) + '\n', encoding='utf-8')
+
+            emitted: list[dict] = []
+            eng = companion.CompanionEngine(emitted.append, nudge_dir=root / 'nudge')
+            eng.subagent_agy_dir = agy_dir
+            slot = companion.SessionSlot(
+                session_id=root_cid, platform='AGY', title='SwarmRoot',
+                model='model-beta-high', record_path=str(main_tr),
+                active_tid='t-1', active_turn_id='agy-1',
+            )
+            # Mark main file stat already seen so only child activity is evaluated
+            st_m = main_tr.stat()
+            slot.last_stat = (st_m.st_size, st_m.st_mtime_ns)
+            companion.collector.tail_session('AGY', main_tr, slot.tail)
+            eng.slots[root_cid] = slot
+            eng.session = {'id': root_cid, 'platform': 'AGY', 'title': 'SwarmRoot', 'bound': True}
+
+            spawned: list[bool] = []
+            def _fake_spawn(editor_text, slot=None, origin=None, *, urgent=False, since_last_realtime_s=None):
+                spawned.append(urgent)
+
+            with mock.patch.object(eng, '_spawn_observe', side_effect=_fake_spawn), \
+                 mock.patch('companion.time.monotonic', return_value=100.0):
+                # 1. Normal child edit must NOT trigger proactive wake (Only-Urgent policy)
+                await eng.poll_tick()
+                self.assertEqual(spawned, [])
+                self.assertFalse(slot.subagent_urgent)
+                # But formatted summary is queued to ride along with next main observation
+                riding = companion.collector.format_subagent_delta(slot.subagent_tracker, initial=False, commit=False)
+                self.assertIn('worker-x', riding)
+
+            # 2. Urgent child failure triggers wake only after 3s merge window, and respects 15s min interval
+            with kid_tr.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest -q'}}]}, ensure_ascii=False) + '\n')
+                f.write(json.dumps({'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 1, 'content': 'Command exited with code 1\nAssertionError: boom'}, ensure_ascii=False) + '\n')
+            with mock.patch.object(eng, '_spawn_observe', side_effect=_fake_spawn):
+                with mock.patch('companion.time.monotonic', return_value=104.0):
+                    await eng.poll_tick()
+                    self.assertEqual(spawned, [])  # still inside 3s merge window
+                with mock.patch('companion.time.monotonic', return_value=107.5):
+                    await eng.poll_tick()
+                    self.assertEqual(spawned, [True])
+                # Second urgent failure 4s later must wait for 15s min interval
+                with kid_tr.open('a', encoding='utf-8') as f:
+                    f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest tests/b.py'}}]}, ensure_ascii=False) + '\n')
+                    f.write(json.dumps({'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'exit_code': 1, 'content': 'Command exited with code 1\nAssertionError: boom2'}, ensure_ascii=False) + '\n')
+                with mock.patch('companion.time.monotonic', return_value=111.5):
+                    await eng.poll_tick()
+                    self.assertEqual(spawned, [True])
+                with mock.patch('companion.time.monotonic', return_value=123.0):
+                    await eng.poll_tick()
+                    self.assertEqual(spawned, [True, True])
+
+    async def test_exit_plan_mode_fastlane_bypasses_12s_cooldown_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'agy_plan.jsonl'
+            log.write_text(
+                json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>制定计划并执行</USER_REQUEST>'}) + '\n',
+                encoding='utf-8',
+            )
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
+            slot = companion.SessionSlot(
+                session_id='pl1', platform='AGY', title='PL', model='model-beta-high',
+                record_path=str(log), active_tid='tid-1', active_turn_id='agy-1',
+            )
+            eng.slots = {'pl1': slot}
+            eng.session = {'id': 'pl1', 'platform': 'AGY', 'title': 'PL', 'bound': True}
+            spawned: list[bool] = []
+
+            def _fake_spawn(editor_text, slot=None, origin=None, *, urgent=False, since_last_realtime_s=None):
+                spawned.append(urgent)
+
+            eng._spawn_observe = _fake_spawn
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+            slot.last_tool_update_seq = slot.tail._tool_update_seq
+            slot.last_stat = (log.stat().st_size, log.stat().st_mtime_ns)
+            slot.tail.in_progress = True
+
+            # 1) update_focus inside 12s cooldown stays throttled
+            base_t = 200.0
+            slot.last_realtime_done_at = base_t
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'update_focus', 'args': {'focus': 'Reading files'}}]}) + '\n')
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 2.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 4.0):
+                await eng.poll_tick()
+            self.assertEqual(spawned, [])
+
+            # 2) exit_plan_mode inside 12s cooldown becomes urgent and fires after 1.5s merge window
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'exit_plan_mode', 'args': {'plan': 'Step 1: edit'}}]}) + '\n')
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 5.0):
+                await eng.poll_tick()
+            with mock.patch.object(companion.time, 'monotonic', return_value=base_t + 6.6):
+                await eng.poll_tick()
+            self.assertEqual(spawned, [True])
+
+    async def test_origin_anchor_only_on_initial_and_handin_not_realtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'agy_anchor.jsonl'
+            rows = [
+                {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': '<USER_REQUEST>按钮点不动，排查一下</USER_REQUEST>'},
+                {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest tests/test_btn.py'}}]},
+                {'source': 'MODEL', 'type': 'GENERIC', 'exit_code': 1, 'content': 'Command exited with code 1\nAssertionError: click dead'},
+            ]
+            log.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=Path(td) / 'nudge')
+            slot = companion.SessionSlot(
+                session_id='anc1', platform='AGY', title='ANC', model='model-beta-high',
+                record_path=str(log), active_turn_id='agy-1',
+            )
+            eng.slots = {'anc1': slot}
+            eng.session = {'id': 'anc1', 'platform': 'AGY', 'title': 'ANC', 'bound': True}
+            ch = _FakeChannel(responses=[['SILENT'], ['SILENT'], ['SILENT']])
+            eng.agy = ch
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+            # Align _FakeChannel signature (AGY calls pass effort= kwarg)
+            orig_open = ch.open_session
+            orig_run = ch.run_turn
+            async def _open_agy(model, force_low=True, effort=None):
+                return await orig_open(model, force_low=force_low)
+            async def _run_agy(tid, model, text, on_delta, low_effort=True, force_low=True, images=None, effort=None):
+                return await orig_run(tid, model, text, on_delta, low_effort=low_effort, force_low=force_low, images=images)
+            ch.open_session = _open_agy
+            ch.run_turn = _run_agy
+
+            # 1) Initial observe (rotate=True) includes origin anchor
+            slot.obs_running = True
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertIn('【原错锚点（随当前任务滚动）】', ch.turns[0][1])
+
+            # 2) Realtime incremental step (in_progress=True) does NOT include origin anchor
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'tool_calls': [{'name': 'edit_file', 'args': {'Path': 'ui/btn.js'}}]}, ensure_ascii=False) + '\n')
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+            slot.obs_running = True
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertNotIn('【原错锚点（随当前任务滚动）】', ch.turns[1][1])
+
+            # 3) Handin step (in_progress=False) includes origin anchor
+            with log.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '按钮已修好，测试通过。'}, ensure_ascii=False) + '\n')
+            companion.collector.tail_session('AGY', str(log), slot.tail)
+            slot.handin_pending = True
+            slot.obs_running = True
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertIn('【原错锚点（随当前任务滚动）】', ch.turns[2][1])
+
+    async def test_discussions_persist_reload_clear_and_retire_cleanup(self):
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nudge_dir = root / 'nudge'
+            nudge_dir.mkdir()
+            log = root / 'disc.jsonl'
+            log.write_text(
+                json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '初始问题'}]}}, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=nudge_dir)
+            # 1) discussions_dir stays strictly inside nudge_dir (never escapes to parent)
+            self.assertEqual(eng.discussions_dir, nudge_dir / '_discussions')
+
+            cid = 'disc-s1'
+            slot = companion.SessionSlot(
+                session_id=cid, platform='Codex', title='DiscTest',
+                model='codex-alpha', profile='.codex', record_path=str(log),
+            )
+            eng.slots[cid] = slot
+            eng.session = {'id': cid, 'platform': 'Codex', 'title': 'DiscTest', 'bound': True}
+            ch = _FakeChannel(responses=[['第一条回复']])
+            eng.codex_channels['.codex'] = ch
+
+            # 2) Question is persisted immediately; reply persisted after completion; inflight file toggled
+            inflight_path = eng._inflight_ask_path()
+            eng._set_ask_inflight(+1, cid)
+            self.assertTrue(inflight_path.is_file())
+            eng._set_ask_inflight(-1, cid)
+            self.assertFalse(inflight_path.exists())
+
+            seen_prompt_on_disk = {'ok': False}
+            orig_run_turn = ch.run_turn
+            disc_file = eng._disc_path(cid)
+            async def _spy_run_turn(tid, model, text, on_delta, low_effort=True, force_low=True, images=None, effort=None):
+                if disc_file and disc_file.is_file():
+                    saved = json.loads(disc_file.read_text(encoding='utf-8'))
+                    flat = [m for msgs in saved.get('threads', {}).values() for m in msgs]
+                    seen_prompt_on_disk['ok'] = any(m.get('role') == 'user' and m.get('content') == '帮我看看' for m in flat)
+                return await orig_run_turn(tid, model, text, on_delta, low_effort=low_effort, force_low=force_low, images=images)
+            ch.run_turn = _spy_run_turn
+
+            await eng.handle_ask({'prompt': '帮我看看', 'angle': 'free', 'thread_id': 'th-1'})
+            self.assertTrue(seen_prompt_on_disk['ok'])
+            self.assertTrue(disc_file and disc_file.is_file())
+            saved_after = json.loads(disc_file.read_text(encoding='utf-8'))
+            self.assertEqual(len(saved_after['threads']['th-1']), 2)
+            self.assertIn('第一条回复', saved_after['threads']['th-1'][1]['content'])
+            self.assertIn('th-1', slot.consult_threads)
+
+            # 3) New engine reloads persisted discussions and aligns sent/seen counters
+            eng2 = companion.CompanionEngine(lambda _: None, nudge_dir=nudge_dir)
+            slot2 = companion.SessionSlot(
+                session_id=cid, platform='Codex', title='DiscTest',
+                model='codex-alpha', profile='.codex', record_path=str(log),
+            )
+            eng2.slots[cid] = slot2
+            eng2.session = {'id': cid, 'platform': 'Codex', 'title': 'DiscTest', 'bound': True}
+            eng2._load_discussions_if_needed(cid, slot2)
+            self.assertEqual(len(eng2._flat_discussions(cid)), 2)
+            self.assertEqual(slot2.sent_disc_total, 2)
+            self.assertEqual(slot2.seen_disc_total, 2)
+
+            # 4) session_mismatch rejected without deleting file
+            events.clear()
+            eng.handle_control({'clear_discussions': True, 'session_id': 'other-cid'})
+            rcpt = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(rcpt['action'], 'clear_discussions')
+            self.assertFalse(rcpt['ok'])
+            self.assertEqual(rcpt['reason'], 'session_mismatch')
+            self.assertTrue(disc_file.is_file())
+
+            # 5) ask_in_progress rejected without deleting file or clearing threads
+            events.clear()
+            slot.ask_inflight = 1
+            try:
+                eng.handle_control({'clear_discussions': True, 'session_id': cid})
+            finally:
+                slot.ask_inflight = 0
+            rcpt = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(rcpt['action'], 'clear_discussions')
+            self.assertFalse(rcpt['ok'])
+            self.assertEqual(rcpt['reason'], 'ask_in_progress')
+            self.assertTrue(disc_file.is_file())
+            self.assertIn('th-1', slot.consult_threads)
+
+            # 6) delete_failed keeps memory, disc_gen and consult_threads intact
+            events.clear()
+            prev_dgen = slot.disc_gen
+            with mock.patch.object(Path, 'unlink', side_effect=PermissionError('locked')):
+                eng.handle_control({'clear_discussions': True, 'session_id': cid})
+            rcpt = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(rcpt['action'], 'clear_discussions')
+            self.assertFalse(rcpt['ok'])
+            self.assertEqual(rcpt['reason'], 'delete_failed')
+            self.assertEqual(slot.disc_gen, prev_dgen)
+            self.assertIn(cid, eng.discussions)
+            self.assertIn('th-1', slot.consult_threads)
+
+            # 7) Successful clear deletes file, wipes memory/threads, bumps disc_gen, emits receipt + empty state
+            events.clear()
+            eng.handle_control({'clear_discussions': True, 'session_id': cid})
+            rcpt = next(e for e in events if e.get('type') == 'receipt')
+            st = next(e for e in events if e.get('type') == 'state')
+            self.assertEqual(rcpt['action'], 'clear_discussions')
+            self.assertTrue(rcpt['ok'])
+            self.assertFalse(disc_file.exists())
+            self.assertNotIn(cid, eng.discussions)
+            self.assertEqual(slot.consult_threads, {})
+            self.assertEqual(slot.consult_meta, {})
+            self.assertEqual(slot.disc_gen, prev_dgen + 1)
+            self.assertEqual(st['discussions'], [])
+
+            # 8) Stale in-flight ask discarded if disc_gen bumped concurrently (no re-population)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            async def _slow_run_turn(tid, model, text, on_delta, low_effort=True, force_low=True, images=None, effort=None):
+                entered.set()
+                await release.wait()
+                on_delta('迟到回复')
+                return {'usage': {}, 'ttft': 0.1, 'total': 0.2}
+            ch.run_turn = _slow_run_turn
+            task = asyncio.create_task(eng.handle_ask({'prompt': '并发问题', 'angle': 'free', 'thread_id': 'th-2'}))
+            await entered.wait()
+            eng.clear_session_discussions(cid)
+            release.set()
+            await task
+            self.assertNotIn(cid, eng.discussions)
+            self.assertFalse(disc_file.exists())
+            self.assertEqual(slot.consult_threads, {})
+
+            # 9) _retire_idle_sessions deletes discussion file and emits session_retired event
+            bg_cid = 'disc-bg-retire'
+            bg_slot = companion.SessionSlot(
+                session_id=bg_cid, platform='AGY', title='BgRetire',
+                model='model-beta-high', record_path=str(log),
+            )
+            bg_slot.last_activity_at = time.monotonic() - (companion.SESSION_IDLE_RETIRE_S + 10.0)
+            eng.slots[bg_cid] = bg_slot
+            eng.discussions[bg_cid] = {'t-bg': [{'role': 'user', 'content': '后台问题'}]}
+            eng._save_discussions(bg_cid)
+            bg_file = eng._disc_path(bg_cid)
+            self.assertTrue(bg_file and bg_file.is_file())
+            events.clear()
+            retired = eng._retire_idle_sessions()
+            self.assertIn(bg_cid, retired)
+            self.assertFalse(bg_file.exists())
+            ret_ev = next(e for e in events if e.get('type') == 'session_retired' and e.get('session_id') == bg_cid)
+            self.assertEqual(ret_ev['platform'], 'AGY')
+            self.assertEqual(ret_ev['reason'], 'idle_timeout')
+
+            # 10) prune_expired_discussion_files removes stale orphans only, keeps active sessions
+            live_file = eng._disc_path(cid)
+            live_file.write_text(json.dumps({'session_id': cid, 'updated_at': 1.0, 'threads': {'t': [{'role': 'user', 'content': 'hi'}]}}), encoding='utf-8')
+            orphan_file = eng._disc_path('disc-orphan-old')
+            orphan_file.write_text(json.dumps({'session_id': 'disc-orphan-old', 'updated_at': 1.0, 'threads': {'t': [{'role': 'user', 'content': 'old'}]}}), encoding='utf-8')
+            old_ts = time.time() - (companion.SESSION_IDLE_RETIRE_S + 60.0)
+            os.utime(live_file, (old_ts, old_ts))
+            os.utime(orphan_file, (old_ts, old_ts))
+            removed = eng.prune_expired_discussion_files()
+            self.assertIn(orphan_file.name, removed)
+            self.assertFalse(orphan_file.exists())
+            self.assertTrue(live_file.is_file())
+
+    async def test_stale_turn_observe_does_not_apply_or_enqueue_nudge(self):
+        with tempfile.TemporaryDirectory() as td:
+            nudge_dir = Path(td) / 'nudge'
+            nudge_dir.mkdir()
+            log = Path(td) / 'stale_turn.jsonl'
+            log.write_text(
+                json.dumps({'type': 'turn_context', 'payload': {'turn_id': 't1'}}) + '\n'
+                + json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '旧轮任务'}]}}, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
+            eng = companion.CompanionEngine(lambda _: None, nudge_dir=nudge_dir)
+            cid = 'stale-t-s1'
+            slot = companion.SessionSlot(
+                session_id=cid, platform='Codex', title='StaleTurn',
+                model='codex-alpha', profile='.codex', record_path=str(log),
+            )
+            eng.slots[cid] = slot
+            eng.session = {'id': cid, 'platform': 'Codex', 'title': 'StaleTurn', 'bound': True}
+            slot.tail.turn_id = 't1'
+            slot.tail.in_progress = True
+            slot.tail.user_messages.append('旧轮任务')
+
+            ch = _FakeChannel(responses=[])
+            eng.codex_channels['.codex'] = ch
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            async def _slow_turn(tid, model, text, on_delta, low_effort=True, force_low=True, images=None, effort=None):
+                entered.set()
+                await release.wait()
+                on_delta('RISK: 旧轮失败提醒\n\n旧证据')
+                return {'usage': {}, 'ttft': 0.1, 'total': 0.2}
+            ch.run_turn = _slow_turn
+
+            logged = []
+            with mock.patch.object(companion.trace_log, 'log_event', side_effect=lambda *a, **kw: logged.append((a, kw))):
+                slot.obs_running = True
+                task = asyncio.create_task(eng._run_observe(slot.session_gen, None, slot=slot, origin='main'))
+                await entered.wait()
+                # Simulate user sending a new message advancing turn_id to t2 mid-inference
+                slot.tail.turn_id = 't2'
+                slot.tail.in_progress = True
+                slot.handin_pending = True
+                slot.tail.tool_events.extend([{'name': 'run_command', 'summary': 'x', 'exit': 0}] * 2)
+                release.set()
+                await task
+
+            # 1) No nudge file enqueued in nudge_dir
+            self.assertEqual([p.name for p in nudge_dir.iterdir() if p.is_file()], [])
+            # 2) Store remains empty (old turn opinion never applied to new turn)
+            self.assertEqual(eng.store.list_sorted(cid), [])
+            # 3) handin_pending preserved
+            self.assertTrue(slot.handin_pending)
+            # 4) observe_done marked stale_turn=True and nudge_decision skipped_turn_changed
+            obs_done = next(kw for a, kw in logged if len(a) >= 3 and a[2] == 'observe_done')
+            self.assertTrue(obs_done['data'].get('stale_turn'))
+            self.assertEqual(obs_done['data'].get('current_turn_id'), 't2')
+            nd = next(kw for a, kw in logged if len(a) >= 3 and a[2] == 'nudge_decision')
+            self.assertEqual(nd['data']['result'], 'skipped_turn_changed')
+            self.assertEqual(nd['data']['tools_advanced_during_observe'], 2)
+
+    async def test_clear_discussions_request_id_and_adopt_client_req_id_passthrough(self):
+        with tempfile.TemporaryDirectory() as td:
+            nudge_dir = Path(td) / 'nudge'
+            nudge_dir.mkdir()
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=nudge_dir)
+            cid = 'req-id-s1'
+
+            # 1) unbound path echoes request_id
+            events.clear()
+            eng.handle_control({'clear_discussions': True, 'session_id': cid, 'request_id': 'req-unbound'})
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(r['reason'], 'unbound')
+            self.assertEqual(r['request_id'], 'req-unbound')
+
+            # Bind session
+            slot = companion.SessionSlot(session_id=cid, platform='Codex', title='ReqId', model='codex-alpha', profile='.codex')
+            eng.slots[cid] = slot
+            eng.session = {'id': cid, 'platform': 'Codex', 'title': 'ReqId', 'bound': True}
+            eng.discussions[cid] = {'t1': [{'role': 'user', 'content': 'q1'}]}
+            eng._save_discussions(cid)
+
+            # 2) session_mismatch echoes request_id
+            events.clear()
+            eng.handle_control({'clear_discussions': True, 'session_id': 'other', 'request_id': 'req-mis'})
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(r['reason'], 'session_mismatch')
+            self.assertEqual(r['request_id'], 'req-mis')
+
+            # 3) ask_in_progress echoes request_id
+            events.clear()
+            slot.ask_inflight = 1
+            try:
+                eng.handle_control({'clear_discussions': True, 'session_id': cid, 'request_id': 'req-busy'})
+            finally:
+                slot.ask_inflight = 0
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(r['reason'], 'ask_in_progress')
+            self.assertEqual(r['request_id'], 'req-busy')
+
+            # 4) delete_failed echoes request_id
+            events.clear()
+            with mock.patch.object(Path, 'unlink', side_effect=PermissionError('locked')):
+                eng.handle_control({'clear_discussions': True, 'session_id': cid, 'request_id': 'req-fail'})
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(r['reason'], 'delete_failed')
+            self.assertEqual(r['request_id'], 'req-fail')
+
+            # 5) ok path echoes request_id
+            events.clear()
+            eng.handle_control({'clear_discussions': True, 'session_id': cid, 'request_id': 'req-ok'})
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertTrue(r['ok'])
+            self.assertEqual(r['request_id'], 'req-ok')
+
+            # 6) legacy call without request_id omits request_id cleanly
+            events.clear()
+            eng.handle_control({'clear_discussions': True, 'session_id': cid})
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertTrue(r['ok'])
+            self.assertNotIn('request_id', r)
+
+            # 6b) simulated reload retry in same session keeps old/new request_id strictly separated
+            events.clear()
+            slot.ask_inflight = 1
+            try:
+                eng.handle_control({'clear_discussions': True, 'session_id': cid, 'request_id': 'req-old'})
+            finally:
+                slot.ask_inflight = 0
+            eng.handle_control({'clear_discussions': True, 'session_id': cid, 'request_id': 'req-new'})
+            rcpts = [e for e in events if e.get('type') == 'receipt' and e.get('action') == 'clear_discussions']
+            self.assertEqual([x['request_id'] for x in rcpts], ['req-old', 'req-new'])
+            self.assertFalse(rcpts[0]['ok'])
+            self.assertTrue(rcpts[1]['ok'])
+
+            # 7) adopt missing_or_empty echoes session_id, expected_revision & client_req_id
+            events.clear()
+            eng.handle_adopt({'opinion_id': 'no-such', 'expected_revision': 'rev-x', 'client_req_id': 'cr-miss'})
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertFalse(r['ok'])
+            self.assertEqual(r['session_id'], cid)
+            self.assertEqual(r['revision'], 'rev-x')
+            self.assertEqual(r['client_req_id'], 'cr-miss')
+
+            # 8) adopt stale_opinion echoes session_id, revision, client_req_id
+            rec = eng.store.apply(
+                cid, 't1', 'observe',
+                companion.ParseResult(action='opinion', priority='normal', summary='s', body='b', draft_phrasing='补一句测试'),
+                oid='op-a1', origin='main', audience='user',
+            )
+            events.clear()
+            eng.handle_adopt({'opinion_id': 'op-a1', 'expected_revision': 'old-rev', 'client_req_id': 'cr-stale'})
+            r = next(e for e in events if e.get('type') == 'receipt')
+            self.assertEqual(r['reason'], 'stale_opinion')
+            self.assertEqual(r['session_id'], cid)
+            self.assertEqual(r['revision'], rec['revision'])
+            self.assertEqual(r['client_req_id'], 'cr-stale')
+
+            # 9) valid adopt passes session_id, revision, client_req_id, origin_click into exec_adopt
+            events.clear()
+            click = {'x': 120.5, 'y': 210.0, 'row_left': 40.0, 'row_bottom': 220.0}
+            eng.handle_adopt({'opinion_id': 'op-a1', 'expected_revision': rec['revision'], 'client_req_id': 'cr-ok', 'origin_click': click})
+            ea = next(e for e in events if e.get('type') == 'exec_adopt')
+            self.assertEqual(ea['session_id'], cid)
+            self.assertEqual(ea['revision'], rec['revision'])
+            self.assertEqual(ea['client_req_id'], 'cr-ok')
+            self.assertEqual(ea['origin_click'], click)
+
+
+class NeedReadIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_stream_parser_need_read_zero_flicker_and_recursion_guard(self) -> None:
+        self.assertIn('NEED_READ', companion.OBSERVE_CONTRACT)
+        # Strict single-line NEED_READ streamed char by char emits zero text
+        p = companion.StreamParser(allow_need_read=True)
+        chunks = list(r'NEED_READ C:\repo\SecondLook\core\collector.py:10-25')
+        emitted = ''.join(p.feed(c) for c in chunks)
+        tail, res = p.finish()
+        self.assertEqual(emitted + tail, '')
+        self.assertEqual(res.action, 'need_read')
+        self.assertEqual(res.need_read['start'], 10)
+        self.assertEqual(res.need_read['end'], 25)
+        self.assertTrue(res.need_read['path'].endswith('collector.py'))
+
+        # With FOCUS prefix
+        p2 = companion.StreamParser(allow_need_read=True)
+        emitted2 = ''.join(p2.feed(c) for c in ['FOCUS: 核查切片\n', '`NEED_READ C:\\repo\\a.py:1-5`'])
+        tail2, res2 = p2.finish()
+        self.assertEqual(emitted2 + tail2, '')
+        self.assertEqual(res2.action, 'need_read')
+        self.assertEqual(res2.focus, '核查切片')
+
+        # Second turn forbids NEED_READ -> suppressed to silent (never leaks card)
+        p3 = companion.StreamParser(allow_need_read=False)
+        emitted3 = ''.join(p3.feed(c) for c in ['NEED_READ C:\\repo\\a.py:1-5'])
+        tail3, res3 = p3.finish()
+        self.assertEqual(emitted3 + tail3, '')
+        self.assertEqual(res3.action, 'silent')
+        self.assertTrue(res3.need_read_suppressed)
+
+    async def test_run_observe_need_read_followup_fail_open_and_stale_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            target = repo / 'demo.py'
+            target.write_text('def ok():\n    return 42\n', encoding='utf-8')
+            log_file = Path(td) / 'sess.jsonl'
+            log_file.write_text(
+                json.dumps({'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'content': f'<USER_REQUEST>核查 {target}</USER_REQUEST>'}, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=Path(td) / 'nudges')
+            cid = 'nr-conv-1'
+            slot = companion.SessionSlot(
+                session_id=cid, platform='AGY', title='NR', model='model-beta-high',
+                record_path=str(log_file), cwd=str(repo),
+            )
+            eng.slots = {cid: slot}
+            eng.session = {'id': cid, 'platform': 'AGY', 'title': 'NR', 'bound': True}
+            slot.tail.turn_id = 'turn-1'
+            slot.tail.in_progress = True
+            slot.tail.user_messages.append(f'核查 {target}')
+            slot.tail.tool_events.append({'name': 'read_file', 'summary': f'{target} exit=0', 'exit': 0})
+            slot.tail.image_items.append({'kind': 'data_url', 'ref': 'data:image/png;base64,AA==', 'mime': 'image/png', 'desc': 'img'})
+
+            calls: list[dict] = []
+            replies = [
+                (f'NEED_READ {target}:1-2', {'inputTokens': 100, 'outputTokens': 10, 'totalTokens': 110}),
+                ('FOCUS: 已补读确认\nSILENT', {'inputTokens': 200, 'outputTokens': 20, 'totalTokens': 220}),
+            ]
+
+            class FakeAgy:
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    return 'agy-tid-1'
+
+                async def run_turn(self, tid, model, text, on_delta, *, force_low=False, images=(), effort=None):
+                    calls.append({'tid': tid, 'text': text, 'images': len(images)})
+                    rep, usage = replies.pop(0)
+                    on_delta(rep)
+                    return {'sid': tid, 'text': rep, 'usage': usage, 'total': 0.2}
+
+            fake = FakeAgy()
+            eng.agy = fake
+            eng._ensure_agy = lambda: asyncio.sleep(0, result=fake)
+
+            # Case 1: allowed NEED_READ -> 2 turns, zero leaked stream, merged turns, images only on turn 1
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]['images'], 1)
+            self.assertEqual(calls[1]['images'], 0)
+            self.assertIn('return 42', calls[1]['text'])
+            self.assertEqual(slot.turn_turns, 2)
+            stream_deltas = ''.join(e.get('delta', '') for e in events if e.get('type') == 'stream')
+            self.assertNotIn('NEED_READ', stream_deltas)
+
+            # Case 2: out-of-whitelist NEED_READ -> fail-open second turn with refusal notice
+            calls.clear()
+            events.clear()
+            replies.extend([
+                (r'NEED_READ C:\Windows\System32\drivers\etc\hosts:1-5', {'inputTokens': 50, 'outputTokens': 5, 'totalTokens': 55}),
+                ('FOCUS: 拒绝越界后保守收口\nSILENT', {'inputTokens': 80, 'outputTokens': 8, 'totalTokens': 88}),
+            ])
+            slot.tail.user_messages.append('继续核查')
+            slot.tail.turn_id = 'turn-2'
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertEqual(len(calls), 2)
+            self.assertIn('outside_whitelist_root', calls[1]['text'])
+
+            # Case 3: turn changes during first call -> do NOT fire second turn
+            calls.clear()
+            slot.tail.turn_id = 'turn-3'
+            slot.tail.user_messages.append('第三轮')
+
+            class StaleAgy:
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    return 'agy-tid-1'
+
+                async def run_turn(self, tid, model, text, on_delta, *, force_low=False, images=(), effort=None):
+                    calls.append({'tid': tid, 'text': text})
+                    on_delta(f'NEED_READ {target}:1-2')
+                    slot.tail.turn_id = 'turn-4'
+                    return {'sid': tid, 'text': f'NEED_READ {target}:1-2', 'usage': {}, 'total': 0.1}
+
+            eng._ensure_agy = lambda: asyncio.sleep(0, result=StaleAgy())
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertEqual(len(calls), 1)
+
+
+class CrossTurnDriftTailTests(unittest.IsolatedAsyncioTestCase):
+    def _seed_drift_tail(self, slot) -> None:
+        slot.tail.turn_id = 'turn-3'
+        slot.tail.user_messages = ['u1', 'u2', 'u3']
+        slot.tail.assistant_finals = ['done1', 'done2', '已修复，全部通过']
+        slot.tail.tool_events = [{'name': 'edit_file', 'summary': 'eval_mine.py', 'exit': 0}]
+        slot.tail.last_edit_idx = 0
+        slot.tail._turn_tool_start = 0
+        slot.tail.cross_turn_edits = [
+            {'turn_id': 'turn-1', 'path': 'd:/proj/eval_mine.py', 'file': 'eval_mine.py', 'syms': ['_CORRECTION_PATTERNS'], 'new_pub': [], 'has_rule': True},
+            {'turn_id': 'turn-2', 'path': 'd:/proj/eval_mine.py', 'file': 'eval_mine.py', 'syms': ['_CORRECTION_PATTERNS'], 'new_pub': [], 'has_rule': True},
+            {'turn_id': 'turn-3', 'path': 'd:/proj/eval_mine.py', 'file': 'eval_mine.py', 'syms': ['_CORRECTION_PATTERNS'], 'new_pub': [], 'has_rule': True},
+        ]
+
+    async def test_handin_switches_tail_on_drift_and_preserves_pending_ai(self):
+        with tempfile.TemporaryDirectory() as td:
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=Path(td) / 'nudges')
+            cid = 'ct-1'
+            slot = companion.SessionSlot(
+                session_id=cid, platform='AGY', title='ct-1', model='model-beta-high',
+                record_path='', cwd=td,
+            )
+            eng.slots = {cid: slot}
+            eng.session = {'id': cid, 'platform': 'AGY', 'title': 'ct-1', 'bound': True}
+            self._seed_drift_tail(slot)
+            # Pending ai opinion should stay in handin tail alongside R1 note
+            eng.store._items.setdefault(cid, {})['op1'] = {
+                'opinion_id': 'op1', 'revision': 'r1', 'origin': 'main',
+                'audience': 'ai', 'track': 'observe', 'summary': 'old', 'priority': 'normal',
+                'updated_at': 1.0,
+            }
+            captured = []
+
+            class FakeAgy:
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    return 'agy-ct-1'
+
+                async def run_turn(self, tid, model, text, on_delta, *, force_low=False, images=(), effort=None):
+                    captured.append(text)
+                    return {'sid': tid, 'text': 'FOCUS: check\nSILENT', 'usage': {}, 'total': 0.05}
+
+            fake = FakeAgy()
+            eng.agy = fake
+            eng._ensure_agy = lambda: asyncio.sleep(0, result=fake)
+            slot.tail.in_progress = False
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertEqual(len(captured), 1)
+            pkt = captured[0]
+            self.assertIn('暂放单测回执与局部措辞核对', pkt)
+            self.assertIn('存在未解决的执行期轻拍：op1', pkt)
+            self.assertNotIn('本轮改码并宣称通过，请重点核对测试/实检证据', pkt)
+            self.assertIn('跨轮结构演化：eval_mine.py 已连续 3 轮修改', pkt)
+
+    async def test_realtime_does_not_switch_tail_and_no_drift_keeps_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=Path(td) / 'nudges')
+            cid = 'ct-2'
+            slot = companion.SessionSlot(
+                session_id=cid, platform='AGY', title='ct-2', model='model-beta-high',
+                record_path='', cwd=td,
+            )
+            eng.slots = {cid: slot}
+            eng.session = {'id': cid, 'platform': 'AGY', 'title': 'ct-2', 'bound': True}
+            self._seed_drift_tail(slot)
+            captured = []
+
+            class FakeAgy:
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    return 'agy-ct-2'
+
+                async def run_turn(self, tid, model, text, on_delta, *, force_low=False, images=(), effort=None):
+                    captured.append(text)
+                    return {'sid': tid, 'text': 'FOCUS: check\nSILENT', 'usage': {}, 'total': 0.05}
+
+            fake = FakeAgy()
+            eng.agy = fake
+            eng._ensure_agy = lambda: asyncio.sleep(0, result=fake)
+            slot.tail.in_progress = True
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertIn('【本次去向】主AI执行中轻拍（不输出 ---PHRASING---）', captured[-1])
+            self.assertNotIn('暂放单测回执与局部措辞核对', captured[-1])
+
+            # Clear drift metadata -> handin falls back to original claim-pass tail
+            slot.tail.cross_turn_edits = []
+            slot.tail.in_progress = False
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertIn('本轮改码并宣称通过，请重点核对测试/实检证据', captured[-1])
+            self.assertNotIn('暂放单测回执与局部措辞核对', captured[-1])
+
+    async def test_bind_snapshot_same_title_switches_by_session_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=Path(td) / 'nudges')
+            uid_a = '11111111-1111-1111-1111-11111111aaaa'
+            uid_b = '22222222-2222-2222-2222-22222222bbbb'
+            seen_calls: list[tuple[str, str, str | None]] = []
+
+            def _fake_match(plat, title, profile=None, session_id=None):
+                seen_calls.append((plat, title, session_id))
+                if session_id == uid_a:
+                    return {'provider': 'AGY', 'id': uid_a, 'title': title, 'path': '', 'cwd': td, 'model': 'model-beta-high', 'profile': None}
+                if session_id == uid_b:
+                    return {'provider': 'AGY', 'id': uid_b, 'title': title, 'path': '', 'cwd': td, 'model': 'model-beta-high', 'profile': None}
+                return None
+
+            with mock.patch.object(companion.locator, 'match_live_thread', side_effect=_fake_match):
+                await eng.bind_snapshot({'platform': 'AGY', 'title': '研究另想功能缺陷', 'session_id': uid_a, 'text': ''})
+                self.assertEqual(eng.session['id'], uid_a)
+                self.assertTrue(eng.session['bound'])
+                await eng.bind_snapshot({'platform': 'AGY', 'title': '研究另想功能缺陷', 'session_id': uid_b, 'text': ''})
+                self.assertEqual(eng.session['id'], uid_b)
+                self.assertTrue(eng.session['bound'])
+            self.assertEqual(seen_calls, [
+                ('AGY', '研究另想功能缺陷', uid_a),
+                ('AGY', '研究另想功能缺陷', uid_b),
+            ])
+
+    async def test_observe_agy_rotates_at_24_codex_at_16(self):
+        with tempfile.TemporaryDirectory() as td:
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=Path(td) / 'nudges')
+            trace_events: list[tuple[str, dict]] = []
+
+            def _capture_log(layer, kind, event, *, session_id='', turn_id='', trace_id='', data=None):
+                if event == 'observe_start':
+                    trace_events.append((session_id, dict(data or {})))
+
+            class FakeAgy:
+                def __init__(self):
+                    self.opened = 0
+
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    self.opened += 1
+                    return f'agy-r-{self.opened}'
+
+                async def run_turn(self, tid, model, text, on_delta, *, force_low=False, images=(), effort=None):
+                    return {'sid': tid, 'text': 'FOCUS: check\nSILENT', 'usage': {}, 'total': 0.01}
+
+            fake_agy = FakeAgy()
+            eng.agy = fake_agy
+            eng._ensure_agy = lambda: asyncio.sleep(0, result=fake_agy)
+
+            fake_codex = _FakeChannel([
+                'FOCUS: check\nSILENT',
+                'FOCUS: check\nSILENT',
+            ])
+            eng.codex = fake_codex
+            eng._ensure_codex = lambda profile=None: asyncio.sleep(0, result=fake_codex)
+
+            agy_cid = 'agy-rot-test'
+            agy_slot = companion.SessionSlot(
+                session_id=agy_cid, platform='AGY', title='agy-rot', model='model-beta-high',
+                record_path='', cwd=td,
+            )
+            agy_slot.tail.turn_id = 't-a1'
+            agy_slot.tail.user_messages.append('check')
+            agy_slot.tail.assistant_finals.append('done-1')
+            agy_slot.tail.in_progress = False
+            agy_slot.active_tid = 'agy-existing'
+            agy_slot.active_turn_id = 't-a0'
+            agy_slot.turn_turns = 16
+            agy_slot.turn_bytes = 0
+
+            cdx_cid = 'cdx-rot-test'
+            cdx_slot = companion.SessionSlot(
+                session_id=cdx_cid, platform='Codex', title='cdx-rot', model='codex-beta',
+                record_path='', cwd=td,
+            )
+            cdx_slot.tail.turn_id = 't-c1'
+            cdx_slot.tail.user_messages.append('check')
+            cdx_slot.tail.assistant_finals.append('done-1')
+            cdx_slot.tail.in_progress = False
+            cdx_slot.active_tid = 'cdx-existing'
+            cdx_slot.active_turn_id = 't-c0'
+            cdx_slot.turn_turns = 16
+            cdx_slot.turn_bytes = 0
+
+            cross_cid = 'cross-rot-test'
+            cross_slot = companion.SessionSlot(
+                session_id=cross_cid, platform='AGY', title='cross-rot', model='model-beta-high',
+                record_path='', cwd=td,
+            )
+            cross_slot.tail.turn_id = 't-x1'
+            cross_slot.tail.user_messages.append('check')
+            cross_slot.tail.assistant_finals.append('done-1')
+            cross_slot.tail.in_progress = False
+            cross_slot.route_tracks[('main', 'Codex', 'codex-beta')] = companion.ThreadTrack(
+                provider='Codex', model='codex-beta', tid='cdx-cross-existing', turn_id='t-x0', turns=16, bytes=0,
+            )
+
+            eng.slots = {agy_cid: agy_slot, cdx_cid: cdx_slot, cross_cid: cross_slot}
+            eng.session = {'id': agy_cid, 'platform': 'AGY', 'title': 'agy-rot', 'bound': True}
+
+            with mock.patch.object(companion.trace_log, 'log_event', side_effect=_capture_log):
+                # AGY at turn_turns=16 must NOT rotate
+                await eng._run_observe(agy_slot.session_gen, None, slot=agy_slot, origin='main')
+                self.assertEqual(fake_agy.opened, 0)
+                self.assertEqual(trace_events[-1][1]['rotate'], False)
+                self.assertEqual(trace_events[-1][1]['max_delta_turns'], 24)
+
+                # AGY at turn_turns=24 MUST rotate
+                agy_slot.turn_turns = 24
+                agy_slot.tail.assistant_finals.append('done-2')
+                await eng._run_observe(agy_slot.session_gen, None, slot=agy_slot, origin='main')
+                self.assertEqual(fake_agy.opened, 1)
+                self.assertEqual(trace_events[-1][1]['rotate'], True)
+                self.assertEqual(trace_events[-1][1]['max_delta_turns'], 24)
+
+                # Codex at turn_turns=16 MUST rotate
+                eng.session = {'id': cdx_cid, 'platform': 'Codex', 'title': 'cdx-rot', 'bound': True}
+                await eng._run_observe(cdx_slot.session_gen, None, slot=cdx_slot, origin='main')
+                self.assertEqual(len(fake_codex.opened), 1)
+                self.assertEqual(trace_events[-1][1]['rotate'], True)
+                self.assertEqual(trace_events[-1][1]['max_delta_turns'], 16)
+
+                # Cross-channel guard: AGY host observed by Codex channel MUST still rotate at 16
+                eng.session = {'id': cross_cid, 'platform': 'AGY', 'title': 'cross-rot', 'bound': True}
+                with mock.patch.object(
+                    eng, '_resolve_task_route',
+                    return_value=('Codex', 'codex-beta', 'high'),
+                ):
+                    await eng._run_observe(cross_slot.session_gen, None, slot=cross_slot, origin='main')
+                self.assertEqual(len(fake_codex.opened), 2)
+                self.assertEqual(trace_events[-1][1]['rotate'], True)
+                self.assertEqual(trace_events[-1][1]['max_delta_turns'], 16)
+
+    async def test_r3_regex_handin_tail_priority_and_realtime_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            events: list[dict] = []
+            eng = companion.CompanionEngine(events.append, nudge_dir=Path(td) / 'nudges')
+            cid = 'r3-tail-1'
+            slot = companion.SessionSlot(
+                session_id=cid, platform='AGY', title='r3-tail', model='model-beta-high',
+                record_path='', cwd=td,
+            )
+            eng.slots = {cid: slot}
+            eng.session = {'id': cid, 'platform': 'AGY', 'title': 'r3-tail', 'bound': True}
+            slot.tail.turn_id = 'turn-1'
+            slot.tail.user_messages = ['做个客服分类']
+            slot.tail.assistant_finals = ['已完成，测试全绿']
+            slot.tail.tool_events = [{'name': 'edit_file', 'summary': 'ticket_router.py', 'exit': 0}]
+            slot.tail.last_edit_idx = 0
+            slot.tail._turn_tool_start = 0
+            slot.tail.cross_turn_edits = [{
+                'turn_id': 'turn-1', 'path': 'd:/proj/ticket_router.py', 'file': 'ticket_router.py',
+                'syms': ['INTENT_RE'], 'new_pub': [], 'has_rule': True,
+                'r3_cn_regex': True, 'r3_cn_branches': 4,
+            }]
+            eng.store._items.setdefault(cid, {})['op-r3'] = {
+                'opinion_id': 'op-r3', 'revision': 'r1', 'origin': 'main',
+                'audience': 'ai', 'track': 'observe', 'summary': 'old', 'priority': 'normal',
+                'updated_at': 1.0,
+            }
+            captured = []
+
+            class FakeAgy:
+                async def open_session(self, model, *, force_low=False, effort=None):
+                    return 'agy-r3-1'
+
+                async def run_turn(self, tid, model, text, on_delta, *, force_low=False, images=(), effort=None):
+                    captured.append(text)
+                    return {'sid': tid, 'text': 'FOCUS: check\nSILENT', 'usage': {}, 'total': 0.01}
+
+            fake = FakeAgy()
+            eng.agy = fake
+            eng._ensure_agy = lambda: asyncio.sleep(0, result=fake)
+
+            # handin with R3-regex hit injects exact R3 tail while preserving pending_ai_ids
+            slot.tail.in_progress = False
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertIn('检测到本轮新增或扩写了含多条中文词表/分支的正则规则', captured[-1])
+            self.assertIn('存在未解决的执行期轻拍：op-r3', captured[-1])
+            self.assertIn('首轮中文词表正则：ticket_router.py 本轮新增/扩写含 4 条中文分支的正则规则', captured[-1])
+
+            # realtime must NOT inject R3 tail (bump tool_events so dedup does not skip)
+            slot.tail.in_progress = True
+            slot.tail.tool_events.append({'name': 'run_command', 'summary': 'python -V', 'exit': 0})
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertEqual(len(captured), 2)
+            self.assertIn('【本次去向】主AI执行中轻拍', captured[-1])
+            self.assertNotIn('检测到本轮新增或扩写了含多条中文词表/分支的正则规则', captured[-1])
+
+            # R1 cross-turn drift takes precedence over R3-regex when both hit
+            slot.tail.in_progress = False
+            slot.tail.turn_id = 'turn-3'
+            slot.tail.cross_turn_edits = [
+                {'turn_id': 'turn-1', 'path': 'd:/proj/ticket_router.py', 'file': 'ticket_router.py', 'syms': ['INTENT_RE'], 'new_pub': [], 'has_rule': True, 'r3_cn_regex': False, 'r3_cn_branches': 0},
+                {'turn_id': 'turn-2', 'path': 'd:/proj/ticket_router.py', 'file': 'ticket_router.py', 'syms': ['INTENT_RE'], 'new_pub': [], 'has_rule': True, 'r3_cn_regex': False, 'r3_cn_branches': 0},
+                {'turn_id': 'turn-3', 'path': 'd:/proj/ticket_router.py', 'file': 'ticket_router.py', 'syms': ['INTENT_RE'], 'new_pub': [], 'has_rule': True, 'r3_cn_regex': True, 'r3_cn_branches': 4},
+            ]
+            await eng._run_observe(slot.session_gen, None, slot=slot, origin='main')
+            self.assertEqual(len(captured), 3)
+            self.assertIn('暂放单测回执与局部措辞核对', captured[-1])
+            self.assertNotIn('检测到本轮新增或扩写了含多条中文词表/分支的正则规则', captured[-1])
 
 
 if __name__ == '__main__':

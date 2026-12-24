@@ -304,12 +304,11 @@ def drain_nudge_receipts(
     platform: str = '',
     prefetched_files: list[Path] | None = None,
 ) -> list[dict]:
-    """Atomically claim and drain fresh sent receipts for platform+session (with legacy flat-file compat)."""
+    """Atomically claim and drain fresh sent receipts for platform+session."""
     if prefetched_files is not None and not prefetched_files:
         return []
     d = _dir(nudge_dir)
     safe_sid = _safe_name(session_id)
-    legacy_prefix = f'{safe_sid}.rcpt-'
     plat_prefix = f'{_bucket_stem(session_id, platform)}.rcpt-' if _norm_platform(platform) else ''
     now_ts = time.time()
     out: list[dict] = []
@@ -317,7 +316,7 @@ def drain_nudge_receipts(
     candidates: list[Path] = []
     for p in source_files:
         if plat_prefix:
-            if p.name.startswith(plat_prefix) or p.name.startswith(legacy_prefix):
+            if p.name.startswith(plat_prefix):
                 candidates.append(p)
         else:
             stem_before_rcpt = p.name.split('.rcpt-', 1)[0]
@@ -327,7 +326,6 @@ def drain_nudge_receipts(
         return out
     import uuid
     for path in candidates:
-        is_legacy = path.name.startswith(legacy_prefix)
         claim = d / f'.claim-rcpt-{uuid.uuid4().hex}.json'
         try:
             os.replace(path, claim)
@@ -351,7 +349,7 @@ def drain_nudge_receipts(
                 continue
             out.append(it)
         if kept:
-            restore_stem = safe_sid if is_legacy else _bucket_stem(session_id, platform)
+            restore_stem = _bucket_stem(session_id, platform)
             restore_path = d / f'{restore_stem}.rcpt-{int(now_ts * 1000)}-{uuid.uuid4().hex[:8]}.json'
             _atomic_write_json(restore_path, {'session_id': session_id, 'items': kept})
     return out
@@ -383,12 +381,10 @@ def _remove_from_file(target: Path, session_id: str, opinion_id: str, platform: 
 
 
 def remove_nudge(session_id: str, opinion_id: str, nudge_dir: Path | str | None = None, *, platform: str = '') -> bool:
-    """Atomically remove opinion_id from platform+session queue (checking legacy flat file on fallback)."""
+    """Atomically remove opinion_id from platform+session queue."""
     d = _dir(nudge_dir)
     if _norm_platform(platform):
-        if _remove_from_file(_note_path(d, session_id, platform), session_id, opinion_id, platform):
-            return True
-        return _remove_from_file(_note_path(d, session_id, ''), session_id, opinion_id, platform)
+        return _remove_from_file(_note_path(d, session_id, platform), session_id, opinion_id, platform)
     removed = False
     for plat in ('', *_KNOWN_PLATFORMS):
         if _remove_from_file(_note_path(d, session_id, plat), session_id, opinion_id, ''):
@@ -411,9 +407,7 @@ def _peek_file_count(target: Path, platform: str = '') -> tuple[bool, int]:
 def _peek_queue_count(session_id: str, nudge_dir: Path | str | None = None, *, platform: str = '') -> tuple[bool, int]:
     d = _dir(nudge_dir)
     if _norm_platform(platform):
-        ex1, c1 = _peek_file_count(_note_path(d, session_id, platform))
-        ex2, c2 = _peek_file_count(_note_path(d, session_id, ''), platform=platform)
-        return (ex1 or ex2), (c1 + c2)
+        return _peek_file_count(_note_path(d, session_id, platform))
     any_exists = False
     total = 0
     for plat in ('', *_KNOWN_PLATFORMS):
@@ -431,23 +425,6 @@ def clear_session_nudges(session_id: str, nudge_dir: Path | str | None = None, *
             _note_path(d, session_id, platform).unlink(missing_ok=True)
         except OSError:
             pass
-        legacy = _note_path(d, session_id, '')
-        if legacy.is_file():
-            import uuid
-            claim = d / f'.claim-{uuid.uuid4().hex}.json'
-            try:
-                os.replace(legacy, claim)
-                raw_data = json.loads(claim.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                claim.unlink(missing_ok=True)
-                raw_data = None
-            finally:
-                claim.unlink(missing_ok=True)
-            if raw_data is not None:
-                kept = [it for it in _load_queue_data(raw_data) if not _platform_matches(it.get('platform'), platform)]
-                if kept:
-                    outer_tid = raw_data.get('turn_id') if isinstance(raw_data, dict) else ''
-                    _atomic_write_json(legacy, {'session_id': session_id, 'turn_id': outer_tid or '', 'items': kept})
     else:
         for plat in ('', *_KNOWN_PLATFORMS):
             try:
@@ -515,17 +492,10 @@ def consume_nudges_detailed(
     nudge_dir: Path | str | None = None,
     platform: str = '',
 ) -> dict:
-    """Atomically claim and drain the platform+session queue file, falling back to legacy flat file safely."""
+    """Atomically claim and drain the platform+session queue file."""
     d = _dir(nudge_dir)
     if _norm_platform(platform):
-        primary = _consume_from_file(_note_path(d, session_id, platform), session_id, active_turn_id, min_level, platform, filter_platform=False)
-        legacy = _consume_from_file(_note_path(d, session_id, ''), session_id, active_turn_id, min_level, platform, filter_platform=True)
-        return {
-            'queue_exists': bool(primary['queue_exists'] or legacy['queue_exists']),
-            'delivered': primary['delivered'] + legacy['delivered'],
-            'dropped': primary['dropped'] + legacy['dropped'],
-            'kept_count': int(primary['kept_count']) + int(legacy['kept_count']),
-        }
+        return _consume_from_file(_note_path(d, session_id, platform), session_id, active_turn_id, min_level, platform, filter_platform=False)
     merged = {'queue_exists': False, 'delivered': [], 'dropped': [], 'kept_count': 0}
     for plat in ('', *_KNOWN_PLATFORMS):
         res = _consume_from_file(_note_path(d, session_id, plat), session_id, active_turn_id, min_level, '', filter_platform=False)

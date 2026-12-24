@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
@@ -114,13 +115,44 @@ internal sealed class OverlayWindow : Window
     internal bool IsPanelVisible => _panelVisible;
     internal bool HasHitTestableBackdrop => Background is SolidColorBrush b && b.Color.A > 0;
     internal event Action<int>? RegionsReported;
-    internal event Action<string>? JsErrorReported;
+    private static readonly Regex UrlQueryFragmentRx = new(@"(https?://[^/\s:'"")]+/[^\s:?#'"")]+)[?#][^\s:'"")]+", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex TokenParamRx = new(@"([?&]|\b)(token)=[^\s&'"")]+", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex PortParamRx = new(@"([?&]|\b)(port)=\d+", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    internal static string SanitizeJsErrorFilename(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string s = raw.Trim();
+        int q = s.IndexOfAny(new[] { '?', '#' });
+        if (q >= 0) s = s[..q];
+        s = s.Replace('\\', '/');
+        int slash = s.LastIndexOf('/');
+        if (slash >= 0 && slash + 1 < s.Length) s = s[(slash + 1)..];
+        return s.Length > 120 ? s[..120] : s;
+    }
+
+    internal static string SanitizeJsErrorText(string? raw, int maxLen = 400)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        string s = UrlQueryFragmentRx.Replace(raw, "$1");
+        s = TokenParamRx.Replace(s, "$1$2=<redacted>");
+        s = PortParamRx.Replace(s, "$1$2=<redacted>");
+        if (s.Length > maxLen) s = s[..maxLen];
+        return s;
+    }
+
+    internal readonly record struct JsErrorDetail(string Message, string Filename, int Lineno, int Colno, string Stack);
+    internal event Action<JsErrorDetail>? JsErrorReported;
     internal event Action<string>? PlacementPushed;
     internal event Action<int, int, int, int>? BoundsCommitted;
     internal event Action<string, object?>? DragEventReported;
     internal event Action? PositionResetRequested;
     internal event Action<string>? QuoteHighlightRequested;
     internal event Action? QuoteHighlightCleared;
+    internal event Action<JsonElement>? QuoteMarkRegistered;
+    internal event Action<JsonElement>? QuoteMarkUnregistered;
+    internal event Action<JsonElement>? CrossThreadRequested;
+    internal event Action<string>? CrossThreadCancelled;
     internal event Action<string, string, string, string, int>? GhostShowRequested;
     internal event Action? GhostHideRequested;
     internal event Action? BackdropRefreshRequested;
@@ -183,11 +215,33 @@ internal sealed class OverlayWindow : Window
               const send = (type, payload) => {
                 try { window.chrome.webview.postMessage(JSON.stringify({ type, ...payload })); } catch {}
               };
+              const cleanFile = (u) => {
+                const s = String(u || '').split(/[?#]/, 1)[0].replace(/\\/g, '/');
+                const idx = s.lastIndexOf('/');
+                return (idx >= 0 ? s.slice(idx + 1) : s).slice(0, 120);
+              };
+              const cleanText = (v, lim) => String(v || '')
+                .replace(/(https?:\/\/[^/\s:'")]+(?:\/[^\s:?#'")]+))[?#][^\s:'")]+/gi, '$1')
+                .replace(/([?&]|\b)(token)=[^\s&'")]+/gi, '$1$2=<redacted>')
+                .replace(/([?&]|\b)(port)=\d+/gi, '$1$2=<redacted>')
+                .slice(0, lim);
               window.addEventListener('error', (e) => {
-                send('js_error', { message: String(e?.message || e?.error || 'unknown error') });
+                send('js_error', {
+                  message: cleanText(e?.message || e?.error || 'unknown error', 400),
+                  filename: cleanFile(e?.filename || ''),
+                  lineno: Number(e?.lineno || 0),
+                  colno: Number(e?.colno || 0),
+                  stack: cleanText(e?.error?.stack || '', 400),
+                });
               });
               window.addEventListener('unhandledrejection', (e) => {
-                send('js_error', { message: String(e?.reason || 'unhandledrejection') });
+                send('js_error', {
+                  message: cleanText(e?.reason || 'unhandledrejection', 400),
+                  filename: '',
+                  lineno: 0,
+                  colno: 0,
+                  stack: cleanText(e?.reason?.stack || '', 400),
+                });
               });
               window.SecondLookHost = {
                 focus: (active) => send('focus', { active: !!active }),
@@ -198,6 +252,10 @@ internal sealed class OverlayWindow : Window
                 requestReadingHeight: (heightCss) => send('request_reading_height', { height: heightCss == null ? 0 : Number(heightCss) }),
                 highlightQuote: (text) => send('highlight_quote', { text: String(text || '') }),
                 clearHighlight: () => send('clear_highlight', {}),
+                registerQuoteMark: (spec) => send('register_quote_mark', { spec: spec && typeof spec === 'object' ? spec : {} }),
+                unregisterQuoteMark: (spec) => send('unregister_quote_mark', { spec: spec && typeof spec === 'object' ? spec : {} }),
+                playCrossThread: (spec) => send('play_cross_thread', { spec: spec && typeof spec === 'object' ? spec : {} }),
+                cancelCrossThread: (reason) => send('cancel_cross_thread', { reason: String(reason || '') }),
                 showGhost: (opinionId, text, expectedText, expectedRevision, reqSeq) => send('show_ghost', {
                   opinion_id: String(opinionId || ''),
                   text: String(text || ''),
@@ -242,8 +300,12 @@ internal sealed class OverlayWindow : Window
                 }
                 else if (type == "js_error")
                 {
-                    var msg = root.TryGetProperty("message", out var m) ? (m.GetString() ?? "error") : "error";
-                    JsErrorReported?.Invoke(msg);
+                    var msg = SanitizeJsErrorText(root.TryGetProperty("message", out var m) ? (m.GetString() ?? "error") : "error", 400);
+                    var fname = SanitizeJsErrorFilename(root.TryGetProperty("filename", out var fn) && fn.ValueKind == JsonValueKind.String ? (fn.GetString() ?? "") : "");
+                    int lineno = root.TryGetProperty("lineno", out var ln) && ln.ValueKind == JsonValueKind.Number ? (int)ln.GetDouble() : 0;
+                    int colno = root.TryGetProperty("colno", out var cn) && cn.ValueKind == JsonValueKind.Number ? (int)cn.GetDouble() : 0;
+                    var stack = SanitizeJsErrorText(root.TryGetProperty("stack", out var sk) && sk.ValueKind == JsonValueKind.String ? (sk.GetString() ?? "") : "", 400);
+                    JsErrorReported?.Invoke(new JsErrorDetail(msg, fname, lineno, colno, stack));
                 }
                 else if (type == "start_drag")
                 {
@@ -281,6 +343,26 @@ internal sealed class OverlayWindow : Window
                 else if (type == "clear_highlight")
                 {
                     QuoteHighlightCleared?.Invoke();
+                }
+                else if (type == "register_quote_mark")
+                {
+                    var spec = root.TryGetProperty("spec", out var sp) && sp.ValueKind == JsonValueKind.Object ? sp.Clone() : root.Clone();
+                    QuoteMarkRegistered?.Invoke(spec);
+                }
+                else if (type == "unregister_quote_mark")
+                {
+                    var spec = root.TryGetProperty("spec", out var sp) && sp.ValueKind == JsonValueKind.Object ? sp.Clone() : root.Clone();
+                    QuoteMarkUnregistered?.Invoke(spec);
+                }
+                else if (type == "play_cross_thread")
+                {
+                    var spec = root.TryGetProperty("spec", out var sp) && sp.ValueKind == JsonValueKind.Object ? sp.Clone() : root.Clone();
+                    CrossThreadRequested?.Invoke(spec);
+                }
+                else if (type == "cancel_cross_thread")
+                {
+                    var rs = root.TryGetProperty("reason", out var rProp) && rProp.ValueKind == JsonValueKind.String ? (rProp.GetString() ?? "") : "";
+                    CrossThreadCancelled?.Invoke(rs);
                 }
                 else if (type == "show_ghost")
                 {
@@ -573,6 +655,13 @@ internal sealed class OverlayWindow : Window
         _lastSentImeComposing = composing;
         var json = JsonSerializer.Serialize(new { ime_composing = composing });
         _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.SecondLook?.setPresence?.({json})");
+    }
+
+    internal void PushQuotePresence(object info)
+    {
+        if (!_navCompleted || !_webReady || _webView.CoreWebView2 == null) return;
+        var json = JsonSerializer.Serialize(info);
+        _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.SecondLook?.setQuotePresence?.({json})");
     }
 
     internal void PushPresence(DesktopSense.PresenceSnapshot p, bool? imeComposing = null)
