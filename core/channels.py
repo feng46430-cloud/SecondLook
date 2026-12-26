@@ -54,6 +54,42 @@ _AGY_OBSERVER_AGENT_MD = (
     '请严格遵循首条用户消息中的输出契约，仅基于已提供的文本内容直接判断并输出。\n'
 )
 _AGY_TRANSIENT = ('plan model not specified', 'failed to construct executor')
+_AGY_INLINE_ERROR_RE = re.compile(r'^\s*⚠\s*(.+)', re.S)
+
+
+class AgyChannelError(RuntimeError):
+    """Raised when AGY ACP returns an inline upstream protocol error instead of model output."""
+
+    def __init__(self, message: str, *, channel_reset: bool = False) -> None:
+        super().__init__(message)
+        self.channel_reset = channel_reset
+
+
+def _format_rpc_error(raw_err) -> str:
+    if isinstance(raw_err, dict):
+        code = str(raw_err.get('codexErrorInfo') or raw_err.get('code') or '').strip()
+        msg = ' '.join(str(raw_err.get('message') or '').split())
+        if msg:
+            return f'[{code}] {msg}' if code else msg
+    return ' '.join(str(raw_err or '').split()) or 'channel_error'
+
+
+def _cleanup_tempdir(td: tempfile.TemporaryDirectory | None) -> None:
+    if td is None:
+        return
+    try:
+        td.cleanup()
+    except OSError:
+        shutil.rmtree(td.name, ignore_errors=True)
+
+
+def _extract_agy_inline_error(text: str, usage: dict | None) -> str | None:
+    if usage:
+        return None
+    m = _AGY_INLINE_ERROR_RE.match(str(text or ''))
+    if not m:
+        return None
+    return ' '.join(m.group(1).strip().split()) or 'AGY 上游返回空用量错误'
 
 
 def _int_usage_dict(raw) -> dict[str, int]:
@@ -201,7 +237,10 @@ class CodexChannel:
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
         self._send({'id': rid, 'method': method, 'params': params})
-        return await asyncio.wait_for(fut, timeout)
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            self._pending.pop(rid, None)
 
     async def _read(self, proc=None) -> None:
         target = proc or self.proc
@@ -217,7 +256,7 @@ class CodexChannel:
                     if 'method' in msg:
                         self._send_to(target, {'id': msg['id'], 'error': {'code': -32601, 'message': 'read-only'}})
                     elif (fut := self._pending.pop(msg['id'], None)) and not fut.done():
-                        fut.set_result(msg['result']) if 'result' in msg else fut.set_exception(RuntimeError(str(msg.get('error'))))
+                        fut.set_result(msg['result']) if 'result' in msg else fut.set_exception(RuntimeError(_format_rpc_error(msg.get('error'))))
                 elif (tid := (msg.get('params') or {}).get('threadId')) in self._events:
                     self._events[tid].put_nowait((msg.get('method'), msg.get('params') or {}))
         except asyncio.CancelledError:
@@ -234,7 +273,7 @@ class CodexChannel:
             self._thread_totals.pop(next(iter(self._thread_totals)), None)
         self._thread_totals[tid] = dict(total)
 
-    async def open_thread(self, model: str, contract: str) -> str:
+    async def open_thread(self, model: str, contract: str = '', *, effort: str | None = None) -> str:
         await self.start()
         res = await self._call('thread/start', ephemeral=True, model=model, modelProvider='openai',
                                approvalPolicy='never', sandbox='read-only', cwd=self.work_dir.name,
@@ -245,7 +284,7 @@ class CodexChannel:
         self._remember_thread_total(tid, {})
         return tid
 
-    async def run_turn(self, tid: str, model: str, text: str, on_delta, *, low_effort: bool = False, effort: str | None = None, images: list[dict] | None = None) -> dict:
+    async def run_turn(self, tid: str, model: str, text: str, on_delta, *, low_effort: bool = False, effort: str | None = None, images: list[dict] | None = None, on_reset=None) -> dict:
         q: asyncio.Queue = asyncio.Queue()
         self._events[tid] = q
         text_only_input = [{'type': 'text', 'text': text}]
@@ -304,7 +343,7 @@ class CodexChannel:
                         usage_events += 1
                 elif method == 'turn/completed':
                     if (params.get('turn') or {}).get('status') == 'failed':
-                        raise RuntimeError(str((params.get('turn') or {}).get('error')))
+                        raise RuntimeError(_format_rpc_error((params.get('turn') or {}).get('error')))
                     break
         finally:
             self._events.pop(tid, None)
@@ -336,37 +375,45 @@ class CodexChannel:
         else:
             usage = last_usage
         return {
-            'ttft': ttft, 'total': time.perf_counter() - t0, 'usage': usage,
+            'tid': tid, 'ttft': ttft, 'total': time.perf_counter() - t0, 'usage': usage,
             'text': ''.join(attempt_chunks),
             'image_count': sent_images, 'image_fallback': image_fallback, 'transient_retry': False,
         }
 
+    async def _shutdown_proc_locked(self, reason: str) -> None:
+        self._initialized = False
+        self._thread_totals.clear()
+        rtask, proc = self.rtask, self.proc
+        self.rtask = None
+        self.proc = None
+        if rtask:
+            rtask.cancel()
+            await asyncio.gather(rtask, return_exceptions=True)
+        if proc and proc.returncode is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), 5)
+            except Exception:
+                proc.kill()
+        self._fail_pending(reason)
+
+    async def reset(self) -> None:
+        async with self._get_start_lock():
+            await self._shutdown_proc_locked('channel_reset')
+
     async def close(self) -> None:
         async with self._get_start_lock():
-            self._initialized = False
-            self._thread_totals.clear()
-            rtask, proc = self.rtask, self.proc
-            self.rtask = None
-            self.proc = None
-            if rtask:
-                rtask.cancel()
-                await asyncio.gather(rtask, return_exceptions=True)
-            if proc and proc.returncode is None:
-                try:
-                    if proc.stdin:
-                        proc.stdin.close()
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), 5)
-                except Exception:
-                    proc.kill()
-            self._fail_pending('channel_closed')
-            shutil.rmtree(self.work_dir.name, ignore_errors=True)
+            await self._shutdown_proc_locked('channel_closed')
+            _cleanup_tempdir(self.work_dir)
 
 
 class AgyChannel:
     """Isolated read-only agy acp --stdio persistent companion channel."""
 
-    def __init__(self) -> None:
+    def __init__(self, profile: str = 'default') -> None:
+        self.profile = locator.agy_account(profile) or 'default'
         self.work_dir = tempfile.TemporaryDirectory(prefix='slv3-agy-w-')
         self.gem_dir = tempfile.TemporaryDirectory(prefix='slv3-agy-g-')
         self.proc = self.rtask = None
@@ -374,6 +421,7 @@ class AgyChannel:
         self._pending: dict[int, asyncio.Future] = {}
         self._chunks: dict[str, object] = {}
         self._session_effort: dict[str, str] = {}
+        self._pending_contracts: dict[str, str] = {}
         self._turn_tool_calls: dict[str, int] = {}
         self.permission_requests = 0
         self.discovered_models: list[dict] | None = None
@@ -414,10 +462,12 @@ class AgyChannel:
             cmd = [locator.agy_cli_path(), 'acp', '--stdio', '--disable-telemetry',
                    '--include-default-customizations=false', '--gemini-dir', str(groot),
                    '--app-data-dir', 'antigravity-cli', '--agent', _AGY_OBSERVER_AGENT_NAME]
+            agy_home = locator.agy_home(self.profile)
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024,
-                cwd=self.work_dir.name, env={**locator.clean_child_env(), 'SECONDLOOK_COMPANION': '1'},
+                cwd=self.work_dir.name,
+                env={**locator.clean_child_env(agy_home_override=agy_home), 'SECONDLOOK_COMPANION': '1'},
             )
             self.proc = proc
             rtask = asyncio.create_task(self._read(proc))
@@ -469,9 +519,12 @@ class AgyChannel:
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
         self._send({'id': rid, 'method': method, 'params': params})
-        res = await asyncio.wait_for(fut, timeout)
+        try:
+            res = await asyncio.wait_for(fut, timeout)
+        finally:
+            self._pending.pop(rid, None)
         if 'error' in res:
-            raise RuntimeError(str(res['error']))
+            raise RuntimeError(_format_rpc_error(res['error']))
         return res
 
     async def _read(self, proc=None) -> None:
@@ -506,6 +559,7 @@ class AgyChannel:
                 self._initialized = False
                 self._fail_pending('channel_closed')
             self._session_effort.clear()
+            self._pending_contracts.clear()
 
     @staticmethod
     def _parse_catalog(res: dict) -> list[dict] | None:
@@ -574,6 +628,12 @@ class AgyChannel:
         except Exception:
             return None
 
+    async def open_thread(self, model: str, contract: str = '', *, effort: str | None = None, force_low: bool = False) -> str:
+        sid = await self.open_session(model, force_low=force_low, effort=effort)
+        if sid and contract:
+            self._pending_contracts[sid] = contract
+        return sid
+
     async def open_session(self, model: str, *, force_low: bool = False, effort: str | None = None) -> str:
         await self.start()
         ev = await self._call('session/new', {'cwd': self.work_dir.name, 'mcpServers': []}, 30)
@@ -609,8 +669,13 @@ class AgyChannel:
     async def run_turn(self, sid: str, model: str, text: str, on_delta, *, force_low: bool = False, effort: str | None = None, images: list[dict] | None = None, on_reset=None) -> dict:
         ttft, t0 = None, time.perf_counter()
         attempt_chunks: list[str] = []
+        stream_state: dict = {'mode': 'pending', 'held': []}
         cur_sid = sid
         tracked_sids = {sid}
+
+        def _reset_stream_state() -> None:
+            stream_state['mode'] = 'pending'
+            stream_state['held'] = []
 
         def _make_cb(chunks_buf: list[str]):
             def _cb(chunk: str) -> None:
@@ -618,11 +683,32 @@ class AgyChannel:
                 if ttft is None:
                     ttft = time.perf_counter() - t0
                 chunks_buf.append(chunk)
-                if on_delta is not None:
+                if on_delta is None:
+                    return
+                mode = stream_state['mode']
+                if mode == 'pass':
                     on_delta(chunk)
+                    return
+                if mode == 'hold_warn':
+                    stream_state['held'].append(chunk)
+                    return
+                # pending: hold only leading whitespace or potential inline '⚠' error prefix
+                stream_state['held'].append(chunk)
+                joined = ''.join(stream_state['held'])
+                stripped = joined.lstrip()
+                if not stripped:
+                    return
+                if stripped[0] == '⚠':
+                    stream_state['mode'] = 'hold_warn'
+                    return
+                stream_state['mode'] = 'pass'
+                stream_state['held'] = []
+                on_delta(joined)
             return _cb
 
-        text_only_prompt = [{'type': 'text', 'text': text}]
+        pending_contract = self._pending_contracts.get(cur_sid, '')
+        eff_text = f'{pending_contract}\n\n{text}' if pending_contract else text
+        text_only_prompt = [{'type': 'text', 'text': eff_text}]
         full_prompt = list(text_only_prompt)
         encoded_count = 0
         for it in (images or [])[-2:]:
@@ -651,6 +737,7 @@ class AgyChannel:
                 if any(k in str(e).lower() for k in _AGY_TRANSIENT):
                     self._chunks.pop(cur_sid, None)
                     attempt_chunks = []
+                    _reset_stream_state()
                     if on_reset is not None:
                         on_reset()
                     transient_retry = True
@@ -663,6 +750,7 @@ class AgyChannel:
                 elif encoded_count > 0:
                     self._chunks.pop(cur_sid, None)
                     attempt_chunks = []
+                    _reset_stream_state()
                     if on_reset is not None:
                         on_reset()
                     image_fallback = True
@@ -671,39 +759,72 @@ class AgyChannel:
                     res = await self._call('session/prompt', {'sessionId': cur_sid, 'prompt': text_only_prompt}, AGY_TURN_TIMEOUT_S)
                 else:
                     raise
+        except (asyncio.TimeoutError, TimeoutError):
+            trace_log.log_event(
+                'core', 'channel', 'agy_turn_timeout',
+                data={'sid': cur_sid, 'timeout_s': AGY_TURN_TIMEOUT_S},
+            )
+            await self.reset()
+            raise TimeoutError(f'AGY 响应超时（>{AGY_TURN_TIMEOUT_S}s），通道已重置')
         finally:
             tool_call_count = sum(self._turn_tool_calls.pop(s, 0) for s in tracked_sids)
             for s in tracked_sids:
                 self._chunks.pop(s, None)
+        usage = (res.get('result') or {}).get('usage') or {}
+        full_text = ''.join(attempt_chunks)
+        if inline_err := _extract_agy_inline_error(full_text, usage):
+            trace_log.log_event(
+                'core', 'channel', 'agy_inline_error',
+                data={'sid': cur_sid, 'error': inline_err[:300]},
+            )
+            await self.reset()
+            raise AgyChannelError(f'AGY 上游报错：{inline_err}', channel_reset=True)
+        self._pending_contracts.pop(sid, None)
+        self._pending_contracts.pop(cur_sid, None)
+        if stream_state['held'] and on_delta is not None:
+            on_delta(''.join(stream_state['held']))
+            stream_state['held'] = []
         return {
-            'sid': cur_sid, 'ttft': ttft, 'total': time.perf_counter() - t0,
-            'usage': (res.get('result') or {}).get('usage') or {},
-            'text': ''.join(attempt_chunks),
+            'tid': cur_sid, 'sid': cur_sid, 'ttft': ttft, 'total': time.perf_counter() - t0,
+            'usage': usage,
+            'text': full_text,
             'tool_call_count': tool_call_count,
             'image_count': sent_images, 'image_fallback': image_fallback, 'transient_retry': transient_retry,
         }
 
+    async def _shutdown_proc_locked(self) -> None:
+        self._initialized = False
+        rtask, proc = self.rtask, self.proc
+        self.rtask = None
+        self.proc = None
+        if rtask:
+            rtask.cancel()
+            await asyncio.gather(rtask, return_exceptions=True)
+        if proc and proc.returncode is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), 5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._fail_pending('channel_closed')
+        self._session_effort.clear()
+        self._pending_contracts.clear()
+
+    async def reset(self) -> None:
+        """Close the stuck child process while preserving temp dirs so next start() recovers cleanly."""
+        async with self._get_start_lock():
+            await self._shutdown_proc_locked()
+
     async def close(self) -> None:
         async with self._get_start_lock():
-            self._initialized = False
-            rtask, proc = self.rtask, self.proc
-            self.rtask = None
-            self.proc = None
-            if rtask:
-                rtask.cancel()
-                await asyncio.gather(rtask, return_exceptions=True)
-            if proc and proc.returncode is None:
-                try:
-                    if proc.stdin:
-                        proc.stdin.close()
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), 5)
-                except Exception:
-                    proc.kill()
-            self._fail_pending('channel_closed')
-            self._session_effort.clear()
-            shutil.rmtree(self.work_dir.name, ignore_errors=True)
-            shutil.rmtree(self.gem_dir.name, ignore_errors=True)
+            await self._shutdown_proc_locked()
+            _cleanup_tempdir(self.work_dir)
+            _cleanup_tempdir(self.gem_dir)
 
 
 def _resolve_chat_endpoint(base_url: str) -> str:
@@ -795,7 +916,7 @@ class OpenAICompatChannel:
             oldest = next(iter(self._threads))
             self._threads.pop(oldest, None)
 
-    async def open_thread(self, model: str, instructions: str) -> str:
+    async def open_thread(self, model: str, instructions: str = '', *, effort: str | None = None) -> str:
         self._evict_if_needed()
         tid = f'oai-{uuid.uuid4().hex[:12]}'
         self._threads[tid] = {'model': str(model or ''), 'system': str(instructions or ''), 'messages': []}
@@ -905,6 +1026,7 @@ class OpenAICompatChannel:
         text: str,
         on_delta,
         *,
+        effort: str | None = None,
         images: list[dict] | None = None,
         on_reset=None,
         **_,
@@ -1011,6 +1133,9 @@ class OpenAICompatChannel:
                 r.close()
             except Exception:
                 pass
+
+    async def reset(self) -> None:
+        self.abort()
 
     async def close(self) -> None:
         self.abort()

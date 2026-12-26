@@ -87,10 +87,21 @@ internal static class NativeBox
         @"^https?://(?:127\.0\.0\.1|localhost)(?::\d+)?/c/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/?#]|$)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    static readonly Regex AgySideQuestionUrlRe = new(
+        @"(?:[?&])tab=side_question__([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[&#]|$)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     internal static string? ParseAgyConversationIdFromUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return null;
         var m = AgyLocalConversationUrlRe.Match(url.Trim());
+        return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
+    }
+
+    internal static string? ParseAgySideQuestionIdFromUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        var m = AgySideQuestionUrlRe.Match(url.Trim());
         return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
     }
 
@@ -115,40 +126,102 @@ internal static class NativeBox
     }
 
     internal static int SelectPrimaryComposerIndex(IReadOnlyList<ComposerBounds> boxes)
+        => SelectComposerIndex(boxes, preferRightmost: false);
+
+    internal static int SelectComposerIndex(IReadOnlyList<ComposerBounds> boxes, bool preferRightmost)
     {
         if (boxes == null || boxes.Count == 0) return -1;
         if (boxes.Count == 1) return 0;
 
-        int leftAnchorIdx = 0;
+        int anchorIdx = 0;
         for (int i = 1; i < boxes.Count; i++)
         {
             var cur = boxes[i];
-            var best = boxes[leftAnchorIdx];
-            if (cur.Left < best.Left || (cur.Left == best.Left && cur.Bottom > best.Bottom))
-                leftAnchorIdx = i;
+            var best = boxes[anchorIdx];
+            bool betterAnchor = preferRightmost
+                ? (cur.Left > best.Left || (cur.Left == best.Left && cur.Bottom > best.Bottom))
+                : (cur.Left < best.Left || (cur.Left == best.Left && cur.Bottom > best.Bottom));
+            if (betterAnchor)
+                anchorIdx = i;
         }
 
-        var anchor = boxes[leftAnchorIdx];
+        var anchor = boxes[anchorIdx];
         int anchorWidth = Math.Max(1, anchor.Right - anchor.Left);
-        int chosen = leftAnchorIdx;
+        int chosen = anchorIdx;
         for (int i = 0; i < boxes.Count; i++)
         {
             var cur = boxes[i];
             int curWidth = Math.Max(1, cur.Right - cur.Left);
             int overlap = Math.Min(cur.Right, anchor.Right) - Math.Max(cur.Left, anchor.Left);
-            // Treat composers with >=30% horizontal overlap as the same primary conversation column,
-            // excluding side-by-side split panes (such as subagent panels on the right).
+            // Treat composers with >=30% horizontal overlap as the same conversation column,
+            // excluding side-by-side split panes (such as subagent or sidetalk panels on the right).
             if (overlap <= 0 || overlap * 10 < Math.Min(anchorWidth, curWidth) * 3) continue;
             var best = boxes[chosen];
-            if (cur.Bottom > best.Bottom
-                || (cur.Bottom == best.Bottom && cur.Left < best.Left)
-                || (cur.Bottom == best.Bottom && cur.Left == best.Left && curWidth > (best.Right - best.Left)))
-            {
+            bool better = cur.Bottom > best.Bottom
+                || (cur.Bottom == best.Bottom && (preferRightmost ? cur.Left > best.Left : cur.Left < best.Left))
+                || (cur.Bottom == best.Bottom && cur.Left == best.Left && curWidth > (best.Right - best.Left));
+            if (better)
                 chosen = i;
-            }
         }
         return chosen;
     }
+
+    static bool IsInLeftColumn(ComposerBounds target, List<ComposerPick> all)
+    {
+        for (int i = 0; i < all.Count; i++)
+        {
+            var b = all[i].Bounds;
+            int overlap = Math.Min(target.Right, b.Right) - Math.Max(target.Left, b.Left);
+            int minW = Math.Max(1, Math.Min(target.Right - target.Left, b.Right - b.Left));
+            if (b.Left > target.Left && (overlap <= 0 || overlap * 10 < minW * 3))
+                return true;
+        }
+        return false;
+    }
+
+    static List<ComposerPick> CollectComposers(CUIAutomationClass a, IUIAutomationElement root, string platform)
+    {
+        var list = new List<ComposerPick>();
+        IUIAutomationCondition? cond = null;
+        IUIAutomationElementArray? found = null;
+        try
+        {
+            cond = a.CreatePropertyCondition(30101, platform == "Codex" ? "textbox" : "combobox");
+            found = root.FindAll((TreeScope)4, cond);
+            if (found == null) return list;
+            for (int i = 0; i < found.Length; i++)
+            {
+                IUIAutomationElement? n = null;
+                bool keep = false;
+                try
+                {
+                    n = found.GetElement(i);
+                    if (n == null || !Composer(n, platform)) continue;
+                    var rect = n.CurrentBoundingRectangle;
+                    if (!IsUsableComposerBounds(rect)) continue;
+                    list.Add(new ComposerPick(n, string.Join(".", n.GetRuntimeId()), new ComposerBounds(rect.left, rect.top, rect.right, rect.bottom)));
+                    keep = true;
+                }
+                catch { }
+                finally { if (!keep && !ReferenceEquals(n, root)) ReleaseCom(n); }
+            }
+        }
+        catch { }
+        finally { ReleaseCom(found); ReleaseCom(cond); }
+        return list;
+    }
+
+    static void ReleaseComposers(List<ComposerPick> list, IUIAutomationElement root, ComposerPick? skip = null)
+    {
+        for (int i = 0; i < list.Count; i++)
+            if (!ReferenceEquals(list[i], skip) && !ReferenceEquals(list[i].Element, root))
+                ReleaseCom(list[i].Element);
+    }
+
+    static string? ResolveSideSessionId(PageEntry sel, ComposerBounds bounds, List<ComposerPick> all)
+        => !string.IsNullOrWhiteSpace(sel.SideSessionId) && all.Count >= 2 && !IsInLeftColumn(bounds, all)
+            ? sel.SideSessionId
+            : sel.SessionId;
 
     static PageEntry ReadAgyDocumentPage(CUIAutomationClass a, IUIAutomationElement root)
     {
@@ -172,11 +245,12 @@ internal static class NativeBox
                     if (string.IsNullOrWhiteSpace(url) || url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
                         continue;
                     string? sid = ParseAgyConversationIdFromUrl(url);
+                    string? sideSid = ParseAgySideQuestionIdFromUrl(url);
                     string? name = null;
                     try { name = doc.CurrentName; } catch { }
                     string? title = CleanAgyDocumentTitle(name, url);
-                    if (sid != null)
-                        return new PageEntry(title, null, sid);
+                    if (sid != null || sideSid != null)
+                        return new PageEntry(title, null, sid, sideSid);
                     if (bestTitle == null && title != null)
                     {
                         bestTitle = title;
@@ -214,7 +288,7 @@ internal static class NativeBox
     }
 
     // A HWND survives a chat switch. Never reuse its last title as evidence.
-    internal readonly record struct PageEntry(string? Title, string? Issue=null, string? SessionId=null);
+    internal readonly record struct PageEntry(string? Title, string? Issue=null, string? SessionId=null, string? SideSessionId=null);
     internal static string? Page(CUIAutomationClass a,IUIAutomationElement root,string platform,bool runtimeOnly=false,IntPtr hwnd=default)
         => ReadPage(a,root,platform,runtimeOnly,hwnd).Title;
 
@@ -345,22 +419,25 @@ internal static class NativeBox
             resolvedSessionId=nodeSessionId;
         }finally{ReleaseCom(nodes);ReleaseCom(request);ReleaseCom(condition);}
     done:
-        if (!codex && !runtimeOnly && (string.IsNullOrWhiteSpace(resolved) || string.IsNullOrWhiteSpace(resolvedSessionId)))
+        string? resolvedSideSessionId = null;
+        if (!codex && !runtimeOnly)
         {
             var docPage = ReadAgyDocumentPage(a, root);
             if (string.IsNullOrWhiteSpace(resolved) && !string.IsNullOrWhiteSpace(docPage.Title))
                 resolved = docPage.Title;
             if (string.IsNullOrWhiteSpace(resolvedSessionId) && !string.IsNullOrWhiteSpace(docPage.SessionId))
                 resolvedSessionId = docPage.SessionId;
+            if (!string.IsNullOrWhiteSpace(docPage.SideSessionId))
+                resolvedSideSessionId = docPage.SideSessionId;
         }
         if (!codex && !runtimeOnly && string.IsNullOrWhiteSpace(resolved) && hwnd != IntPtr.Zero)
         {
             var fallback = ReadWindowTitleFallback(hwnd);
             if (!string.IsNullOrWhiteSpace(fallback)) resolved = fallback;
         }
-        if (string.IsNullOrWhiteSpace(resolved) && !string.IsNullOrWhiteSpace(resolvedSessionId))
-            return new(null, null, resolvedSessionId);
-        return string.IsNullOrWhiteSpace(resolved) ? new(null,resolved==null?"sidebar_missing":"sidebar_blank") : new(resolved,null,resolvedSessionId);
+        if (string.IsNullOrWhiteSpace(resolved) && (!string.IsNullOrWhiteSpace(resolvedSessionId) || !string.IsNullOrWhiteSpace(resolvedSideSessionId)))
+            return new(null, null, resolvedSessionId, resolvedSideSessionId);
+        return string.IsNullOrWhiteSpace(resolved) ? new(null,resolved==null?"sidebar_missing":"sidebar_blank") : new(resolved,null,resolvedSessionId,resolvedSideSessionId);
     }
     [ThreadStatic] static CUIAutomationClass? instance;
     internal static CUIAutomationClass Automation=>instance??=new CUIAutomationClass();
@@ -560,19 +637,6 @@ internal static class NativeBox
         }
         catch { return false; }
     }
-    [StructLayout(LayoutKind.Sequential)] struct LastInput {public uint size,tick;}
-    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
-    internal readonly record struct InputMark(uint Tick,int X,int Y){
-        internal bool MayBeEdit(InputMark? later)=>later is {} end && Tick!=end.Tick && X==end.X && Y==end.Y;
-    }
-    [StructLayout(LayoutKind.Sequential)] struct CursorPoint {public int x,y;}
-    [DllImport("user32.dll")] static extern bool GetCursorPos(out CursorPoint pt);
-    // Last-input time includes pointer motion. A changed pointer position is
-    // ambiguous, so leave the initial text alone. These samples never leave this poll.
-    internal static InputMark? Activity(){
-        var info=new LastInput{size=(uint)Marshal.SizeOf<LastInput>()};
-        return GetLastInputInfo(ref info) && GetCursorPos(out var pt)?new InputMark(info.tick,pt.x,pt.y):null;
-    }
     internal static string CleanComposerText(string s) => s.ReplaceLineEndings("\n").TrimEnd('\r', '\n', '\u200b', '\uFEFF');
     internal static string SelectComposerText(string? docText, string? valueText, string? elementName = null)
     {
@@ -591,38 +655,60 @@ internal static class NativeBox
         }
         return val ?? "";
     }
-    internal static string? ReadText(IUIAutomationElement el, string platform) => ReadSnapshot(el,platform,out _);
-    internal static string? ValueTailOf(string? value) =>
-        value==null ? null : value[value.TrimEnd('\r','\n','\u200b','\uFEFF').Length..].Replace("\r\n","\n");
-    static string? ReadSnapshot(IUIAutomationElement el, string platform,out string? tail)
+    internal static bool TryReadElementDirect(
+        IUIAutomationElement el,
+        string platform,
+        out string? valueRaw,
+        out string? docText,
+        out string? displayText,
+        out string? valueTail,
+        bool requireReady = true)
     {
-        tail=null;
-        IUIAutomationValuePattern? pattern=null;
-        IUIAutomationTextPattern? tp=null;
-        IUIAutomationTextRange? range=null;
-        try{
+        valueRaw = null;
+        docText = null;
+        displayText = null;
+        valueTail = null;
+        IUIAutomationValuePattern? pattern = null;
+        IUIAutomationTextPattern? tp = null;
+        IUIAutomationTextRange? range = null;
+        try
+        {
+            if (requireReady && (el.CurrentIsEnabled == 0 || el.CurrentIsOffscreen != 0))
+                return false;
             pattern = el.GetCurrentPattern(10002) as IUIAutomationValuePattern;
             if (pattern == null || pattern.CurrentIsReadOnly != 0)
-                return null;
-            string? valText = pattern.CurrentValue;
-            tail=ValueTailOf(valText);
-            string? docText = null;
-            try {
+                return false;
+            valueRaw = pattern.CurrentValue;
+            valueTail = ValueTailOf(valueRaw);
+            try
+            {
                 tp = el.GetCurrentPattern(10014) as IUIAutomationTextPattern;
                 range = tp?.DocumentRange;
                 docText = range?.GetText(-1);
             }
             catch { /* TextPattern is optional on non-rich editors. */ }
-            if (valText == null && docText == null) return null;
+            if (valueRaw == null && docText == null)
+                return false;
             string? elName = null;
             try { elName = el.CurrentName; } catch { }
-            return SelectComposerText(docText, valText, elName);
-        }finally{ReleaseCom(range);ReleaseCom(tp);ReleaseCom(pattern);}
+            displayText = SelectComposerText(docText, valueRaw, elName);
+            return true;
+        }
+        catch { return false; }
+        finally
+        {
+            ReleaseCom(range);
+            ReleaseCom(tp);
+            ReleaseCom(pattern);
+        }
     }
-    internal static string? ReadComposerText(IUIAutomationElement el, string platform)
-    {
-        return ReadComposerSnapshot(el,platform,out _);
-    }
+
+    internal static string? ValueTailOf(string? value) =>
+        value==null ? null : value[value.TrimEnd('\r','\n','\u200b','\uFEFF').Length..].Replace("\r\n","\n");
+    static string? ReadSnapshot(IUIAutomationElement el, string platform, out string? tail)
+        => TryReadElementDirect(el, platform, out _, out _, out var displayText, out tail, requireReady: false)
+            ? displayText
+            : null;
     static string? ReadComposerSnapshot(IUIAutomationElement el, string platform,out string? tail)
     {
         var text = ReadSnapshot(el, platform,out tail);
@@ -689,7 +775,8 @@ internal static class NativeBox
         IntPtr h,
         string platform,
         bool focused,
-        Anchor? expected)
+        Anchor? expected,
+        bool preferRightmost = false)
     {
         if (focused)
         {
@@ -729,60 +816,21 @@ internal static class NativeBox
             }
         }
 
-        IUIAutomationCondition? cond = null;
-        IUIAutomationElementArray? found = null;
-        var candidates = new List<ComposerPick>();
+        var candidates = CollectComposers(a, root, platform);
+        ComposerPick? chosen = null;
         try
         {
-            cond = a.CreatePropertyCondition(30101, platform == "Codex" ? "textbox" : "combobox");
-            found = root.FindAll((TreeScope)4, cond);
-            if (found == null) return null;
-            for (int i = 0; i < found.Length; i++)
-            {
-                var n = found.GetElement(i);
-                bool keep = false;
-                try
-                {
-                    if (n == null || !Composer(n, platform)) continue;
-                    var rect = n.CurrentBoundingRectangle;
-                    if (!IsUsableComposerBounds(rect)) continue;
-                    var key = string.Join(".", n.GetRuntimeId());
-                    var bounds = new ComposerBounds(rect.left, rect.top, rect.right, rect.bottom);
-                    if (expected != null)
-                    {
-                        if (!string.Equals(expected.Key, key, StringComparison.Ordinal)) continue;
-                        var exact = new ComposerPick(n, key, bounds);
-                        keep = true;
-                        return exact;
-                    }
-                    candidates.Add(new ComposerPick(n, key, bounds));
-                    keep = true;
-                }
-                catch { }
-                finally
-                {
-                    if (!keep && !ReferenceEquals(n, root)) ReleaseCom(n);
-                }
-            }
             if (candidates.Count == 0) return null;
-            var boundsList = new List<ComposerBounds>(candidates.Count);
-            for (int i = 0; i < candidates.Count; i++) boundsList.Add(candidates[i].Bounds);
-            int chosenIdx = SelectPrimaryComposerIndex(boundsList);
-            if (chosenIdx < 0 || chosenIdx >= candidates.Count) return null;
-            var chosen = candidates[chosenIdx];
-            candidates.RemoveAt(chosenIdx);
+            if (expected != null)
+            {
+                chosen = candidates.FirstOrDefault(c => string.Equals(expected.Key, c.Key, StringComparison.Ordinal));
+                return chosen;
+            }
+            int chosenIdx = SelectComposerIndex(candidates.Select(c => c.Bounds).ToList(), preferRightmost);
+            chosen = chosenIdx >= 0 && chosenIdx < candidates.Count ? candidates[chosenIdx] : null;
             return chosen;
         }
-        finally
-        {
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                if (!ReferenceEquals(candidates[i].Element, root))
-                    ReleaseCom(candidates[i].Element);
-            }
-            ReleaseCom(found);
-            ReleaseCom(cond);
-        }
+        finally { ReleaseComposers(candidates, root, chosen); }
     }
 
     internal static bool TryFindComposerRects(IntPtr h, out List<OverlayWindow.NativeRect> rects)
@@ -791,49 +839,26 @@ internal static class NativeBox
         var platform = Platform(h);
         if (platform == null) return false;
         IUIAutomationElement? root = null;
-        IUIAutomationCondition? cond = null;
-        IUIAutomationElementArray? found = null;
         try
         {
             var a = Automation;
             root = a.ElementFromHandle(h);
             if (root == null) return false;
-            cond = a.CreatePropertyCondition(30101, platform == "Codex" ? "textbox" : "combobox");
-            found = root.FindAll((TreeScope)4, cond);
-            if (found == null) return false;
-            for (int i = 0; i < found.Length; i++)
+            var all = CollectComposers(a, root, platform);
+            try
             {
-                IUIAutomationElement? n = null;
-                try
-                {
-                    n = found.GetElement(i);
-                    if (n == null || !Composer(n, platform)) continue;
-                    var rect = n.CurrentBoundingRectangle;
-                    if (!IsUsableComposerBounds(rect)) continue;
-                    rects.Add(new OverlayWindow.NativeRect
-                    {
-                        Left = rect.left,
-                        Top = rect.top,
-                        Right = rect.right,
-                        Bottom = rect.bottom,
-                    });
-                }
-                catch { }
-                finally { if (!ReferenceEquals(n, root)) ReleaseCom(n); }
+                foreach (var c in all)
+                    rects.Add(new OverlayWindow.NativeRect { Left = c.Bounds.Left, Top = c.Bounds.Top, Right = c.Bounds.Right, Bottom = c.Bounds.Bottom });
+                return true;
             }
-            return true;
+            finally { ReleaseComposers(all, root); }
         }
         catch
         {
             rects.Clear();
             return false;
         }
-        finally
-        {
-            ReleaseCom(found);
-            ReleaseCom(cond);
-            ReleaseCom(root);
-        }
+        finally { ReleaseCom(root); }
     }
 
     internal static WindowSnapshot? InspectWindow(IntPtr h)
@@ -848,28 +873,43 @@ internal static class NativeBox
             root = a.ElementFromHandle(h);
             if (root == null) return null;
             var selection = ConfirmSelection(() => ReadPage(a, root, platform, hwnd: h), () => System.Threading.Thread.Sleep(65));
-            if (string.IsNullOrWhiteSpace(selection.Title) && string.IsNullOrWhiteSpace(selection.SessionId))
+            if (string.IsNullOrWhiteSpace(selection.Title) && string.IsNullOrWhiteSpace(selection.SessionId) && string.IsNullOrWhiteSpace(selection.SideSessionId))
                 return null;
-            Anchor? composer = null;
-            var pick = PickComposerElement(a, root, h, platform, focused: false, expected: null);
-            if (pick != null)
+            var all = CollectComposers(a, root, platform);
+            ComposerPick? pick = null;
+            string? effectiveSessionId = selection.SessionId;
+            try
             {
-                el = pick.Element;
-                var text = ReadComposerSnapshot(el, platform, out var valueTail);
-                if (text != null)
+                if (all.Count > 0)
                 {
-                    composer = new Anchor(
-                        h, platform, pick.Key,
-                        pick.Bounds.Left, pick.Bounds.Top, pick.Bounds.Right, pick.Bounds.Bottom,
-                        selection.Title, text)
+                    var boundsList = all.Select(c => c.Bounds).ToList();
+                    bool preferRight = false;
+                    if (!string.IsNullOrWhiteSpace(selection.SideSessionId) && all.Count >= 2)
                     {
-                        PageIssue = selection.Issue,
-                        ValueTail = valueTail,
-                        SessionId = selection.SessionId,
-                    };
+                        var focused = all.FirstOrDefault(c => { try { return c.Element.CurrentHasKeyboardFocus != 0; } catch { return false; } });
+                        preferRight = focused == null || !IsInLeftColumn(focused.Bounds, all);
+                    }
+                    int idx = SelectComposerIndex(boundsList, preferRight);
+                    if (idx >= 0)
+                    {
+                        pick = all[idx];
+                        effectiveSessionId = ResolveSideSessionId(selection, pick.Bounds, all);
+                    }
                 }
+                else if (!string.IsNullOrWhiteSpace(selection.SideSessionId))
+                    effectiveSessionId = selection.SideSessionId;
+                Anchor? composer = null;
+                if (pick != null)
+                {
+                    el = pick.Element;
+                    var text = ReadComposerSnapshot(el, platform, out var valueTail);
+                    if (text != null)
+                        composer = new Anchor(h, platform, pick.Key, pick.Bounds.Left, pick.Bounds.Top, pick.Bounds.Right, pick.Bounds.Bottom, selection.Title, text)
+                        { PageIssue = selection.Issue, ValueTail = valueTail, SessionId = effectiveSessionId };
+                }
+                return new WindowSnapshot(h, platform, selection.Title, effectiveSessionId, selection.Issue, composer);
             }
-            return new WindowSnapshot(h, platform, selection.Title, selection.SessionId, selection.Issue, composer);
+            finally { ReleaseComposers(all, root, pick); }
         }
         catch { return null; }
         finally { if (!ReferenceEquals(el, root)) ReleaseCom(el); ReleaseCom(root); }
@@ -900,10 +940,17 @@ internal static class NativeBox
             var key=pick.Key;
             var selection=sidebar?ConfirmSelection(()=>ReadPage(a,root,platform,hwnd:h),()=>System.Threading.Thread.Sleep(65)):default;
             var page=selection.Title;
+            string? effectiveSessionId = selection.SessionId;
+            if (!string.IsNullOrWhiteSpace(selection.SideSessionId))
+            {
+                var all = CollectComposers(a, root, platform);
+                try { effectiveSessionId = ResolveSideSessionId(selection, pick.Bounds, all); }
+                finally { ReleaseComposers(all, root); }
+            }
             string? text=null, valueTail=null;
             if(expected!=null && (expected.Window!=h || expected.Key!=key || expected.Platform!=platform ||
                expected.Page==null || expected.Page!=page ||
-               (expected.SessionId!=null && selection.SessionId!=null && !string.Equals(expected.SessionId,selection.SessionId,StringComparison.OrdinalIgnoreCase))))return null;
+               (expected.SessionId!=null && effectiveSessionId!=null && !string.Equals(expected.SessionId,effectiveSessionId,StringComparison.OrdinalIgnoreCase))))return null;
             if(read)
             {
                 text=ReadComposerSnapshot(el,platform,out valueTail);
@@ -912,7 +959,7 @@ internal static class NativeBox
             if(focused && (GetForegroundWindow()!=h || el.CurrentHasKeyboardFocus==0))return null;
             picked=el;
             el=null;
-            return new Anchor(h,platform,key,pick.Bounds.Left,pick.Bounds.Top,pick.Bounds.Right,pick.Bounds.Bottom,page,text){PageIssue=selection.Issue,ValueTail=valueTail,SessionId=selection.SessionId};
+            return new Anchor(h,platform,key,pick.Bounds.Left,pick.Bounds.Top,pick.Bounds.Right,pick.Bounds.Bottom,page,text){PageIssue=selection.Issue,ValueTail=valueTail,SessionId=effectiveSessionId};
         }
         catch{return null;}
         finally{if(!ReferenceEquals(el,root))ReleaseCom(el);if(!ReferenceEquals(root,picked))ReleaseCom(root);}

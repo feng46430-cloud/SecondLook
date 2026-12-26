@@ -163,14 +163,14 @@ class CollectorTests(unittest.TestCase):
         disc = [{'role': 'user', 'content': '不要提重构方案'}, {'role': 'assistant', 'content': '明白，聚焦发布校验'}]
         p1 = collector.build_initial_packet(st, facts, active_opinions=ops, recent_discussions=disc)
         self.assertIn('[op-10] (risk) 先别删旧库', p1)
-        self.assertIn('【用户与另想近期讨论共识】', p1)
+        self.assertIn('【用户与另想近期讨论】', p1)
         self.assertIn('不要提重构方案', p1)
         # Delta with new discussion consensus also includes active_opinions IDs
         new_d = [{'role': 'user', 'content': '已确认保留备份'}]
         d1 = collector.build_delta_packet(st, facts, active_opinions=ops, new_discussions=new_d)
         self.assertIn('【当前屏幕上已有提醒】', d1)
         self.assertIn('[op-10]', d1)
-        self.assertIn('【新增讨论共识】', d1)
+        self.assertIn('【新增讨论】', d1)
         self.assertIn('已确认保留备份', d1)
 
     def test_turn_clears_stale_errors_and_ignores_exit0_error_word(self):
@@ -322,7 +322,7 @@ class CollectorTests(unittest.TestCase):
 
     def test_codex_event_msg_and_turn_context_clear_errors_and_keep_head_line(self):
         with tempfile.TemporaryDirectory() as td:
-            # 1. event_msg.user_message clears stale errors and resets _last_sent_counts[3] without duplicating user_messages
+            # 1. event_msg.user_message clears stale errors and resets cursor.last_sent_counts[3] without duplicating user_messages
             log1 = Path(td) / 'event_msg.jsonl'
             rows1 = [
                 {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': '第1轮'}]}},
@@ -333,22 +333,22 @@ class CollectorTests(unittest.TestCase):
             collector.tail_session('Codex', log1, st1)
             self.assertTrue(st1.error_lines)
             collector.build_initial_packet(st1, collector.collect_facts(td, st1))
-            self.assertGreater(st1._last_sent_counts[3], 0)
+            self.assertGreater(st1.cursor.last_sent_counts[3], 0)
             prev_user_count = len(st1.user_messages)
             st1.assistant_stream_paras.append('旧轮流式段落')
-            st1._emitted_para_count = 1
+            st1.cursor.emitted_para_count = 1
 
             with log1.open('a', encoding='utf-8') as f:
                 f.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'user_message', 'message': '第2轮'}}, ensure_ascii=False) + '\n')
             collector.tail_session('Codex', log1, st1)
             self.assertEqual(st1.error_lines, [])
-            self.assertEqual(st1._last_sent_counts[3], 0)
+            self.assertEqual(st1.cursor.last_sent_counts[3], 0)
             self.assertEqual(st1.assistant_stream_paras, [])
-            self.assertEqual(st1._emitted_para_count, 0)
+            self.assertEqual(st1.cursor.emitted_para_count, 0)
             self.assertEqual(len(st1.user_messages), prev_user_count)
             self.assertTrue(st1.in_progress)
 
-            # 2. turn_context switching turn_id (from non-turn-0) clears stale errors and resets _last_sent_counts[3]
+            # 2. turn_context switching turn_id (from non-turn-0) clears stale errors and resets cursor.last_sent_counts[3]
             log2 = Path(td) / 'turn_ctx.jsonl'
             rows2 = [
                 {'type': 'turn_context', 'payload': {'turn_id': 't-1'}},
@@ -360,7 +360,7 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(st2.turn_id, 't-1')
             self.assertTrue(st2.error_lines)
             collector.build_initial_packet(st2, collector.collect_facts(td, st2))
-            self.assertGreater(st2._last_sent_counts[3], 0)
+            self.assertGreater(st2.cursor.last_sent_counts[3], 0)
 
             # Switching to same turn_id must NOT clear errors
             with log2.open('a', encoding='utf-8') as f:
@@ -368,13 +368,13 @@ class CollectorTests(unittest.TestCase):
             collector.tail_session('Codex', log2, st2)
             self.assertTrue(st2.error_lines)
 
-            # Switching to a new turn_id clears errors and resets _last_sent_counts[3]
+            # Switching to a new turn_id clears errors and resets cursor.last_sent_counts[3]
             with log2.open('a', encoding='utf-8') as f:
                 f.write(json.dumps({'type': 'turn_context', 'payload': {'turn_id': 't-2'}}, ensure_ascii=False) + '\n')
             collector.tail_session('Codex', log2, st2)
             self.assertEqual(st2.turn_id, 't-2')
             self.assertEqual(st2.error_lines, [])
-            self.assertEqual(st2._last_sent_counts[3], 0)
+            self.assertEqual(st2.cursor.last_sent_counts[3], 0)
             self.assertTrue(st2.in_progress)
 
             # 3. Over-40-line (50-line) error output keeps 40 lines: header + ellipsis + last 20 lines, intact through collect_facts & packet
@@ -1282,9 +1282,9 @@ class CollectorTests(unittest.TestCase):
             cur_copy.sent_tool_sigs[999] = 'mutated'
             cur_copy.sent_diff_blocks['fake'] = 'mutated'
             cur_copy.sent_ctx_blocks['fake'] = 'mutated'
-            self.assertNotIn(999, st._sent_tool_sigs)
-            self.assertNotIn('fake', st._sent_diff_blocks)
-            self.assertNotIn('fake', st._sent_ctx_blocks)
+            self.assertNotIn(999, st.cursor.sent_tool_sigs)
+            self.assertNotIn('fake', st.cursor.sent_diff_blocks)
+            self.assertNotIn('fake', st.cursor.sent_ctx_blocks)
 
             # 5. Multi-track error_epoch isolation: Turn 1 has 3 errors, Turn 2 clears and adds 1 error -> BOTH tracks see new error
             mt = collector.TailState()
@@ -1825,10 +1825,10 @@ class CollectorTests(unittest.TestCase):
                 f.write(json.dumps({'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': '已修改样式并跑通 DOM mock 单测。'}, ensure_ascii=False) + '\n')
             collector.tail_session('AGY', log, st)
             hi_delta = collector.build_delta_packet(st, collector.collect_facts(None, st), include_origin_anchor=True)
-            self.assertIn('【原错锚点（随当前任务滚动）】', hi_delta)
+            self.assertNotIn('【原错锚点（随当前任务滚动）】', hi_delta)
             self.assertLessEqual(len(collector.format_origin_anchor(st)), 300)
             init_rot = collector.build_initial_packet(st, collector.collect_facts(None, st))
-            self.assertIn('【原错锚点（随当前任务滚动）】', init_rot)
+            self.assertNotIn('【原错锚点（随当前任务滚动）】', init_rot)
 
             # 3. Follow-up & scope narrowing keep anchor and record scope note
             with log.open('a', encoding='utf-8') as f:
@@ -2134,6 +2134,108 @@ class CrossTurnDriftProbeTests(unittest.TestCase):
             st3 = collector.TailState()
             collector.tail_session('AGY', tr3, st3)
             self.assertEqual(collector.detect_cn_regex_turn(st3), (False, ''))
+
+    def test_initial_packet_places_active_opinions_after_history_and_caps_old_replies(self) -> None:
+        st = collector.TailState()
+        for i in range(18):
+            st.user_messages.append(f'用户原话-{i}')
+            st.assistant_finals.append(f'主AI答复-{i}-' + 'x' * 200)
+        facts = {
+            'north_star': '保持主目标清晰',
+            'project_memory': '',
+            'exec_trace': 'modified_after_last_test=False',
+            'claim_checks': '',
+            'diff': '',
+            'context_refs': '',
+        }
+        ops = [{'opinion_id': 'op-1', 'priority': 'normal', 'summary': '旧提醒摘要'}]
+        pkt = collector.build_initial_packet(st, facts, active_opinions=ops)
+        # All 18 user messages preserved verbatim
+        for i in range(18):
+            self.assertIn(f'用户原话-{i}', pkt)
+        # Old replies capped to latest 12 before the last 2 full replies (so 0..3 dropped, 4..15 capped)
+        self.assertNotIn('主AI答复-3-', pkt)
+        self.assertIn('主AI答复-4-', pkt)
+        self.assertIn('主AI答复-17-', pkt)
+        # Active opinions moved after session history and exec trace
+        self.assertLess(pkt.index('【会话历史】'), pkt.index('【当前屏幕上已有提醒】'))
+        self.assertLess(pkt.index('【真实执行与退出码】'), pkt.index('【当前屏幕上已有提醒】'))
+
+    def test_extract_cross_thread_context_and_delta_dedup(self) -> None:
+        st_empty = collector.TailState()
+        st_empty.user_messages.append('把按钮颜色改浅一点')
+        self.assertEqual(collector.extract_cross_thread_context(st_empty), '')
+        facts = {
+            'north_star': '', 'project_memory': '', 'exec_trace': '',
+            'claim_checks': '', 'diff': '', 'context_refs': '',
+        }
+        pkt_empty = collector.build_initial_packet(st_empty, facts)
+        self.assertNotIn('【跨线程与协作来源标注', pkt_empty)
+
+        st = collector.TailState()
+        st.user_messages.append('前端问题给一份prompt，我让codex修复，你去看看其他后端问题')
+        st.tool_events.append({
+            'name': 'run_command',
+            'cmd': 'ai-handoff send codex --mode direct codex://threads/01a29ba6',
+            'summary': '已发送到对端线程',
+            'exit': 0,
+        })
+        st.tool_events.append({
+            'name': 'subagent_message',
+            'summary': '子任务查实日志存在凭据泄漏风险，建议最小修复',
+            'exit': 0,
+        })
+        ctx = collector.extract_cross_thread_context(st)
+        self.assertIn('[用户跨端协作/委托]', ctx)
+        self.assertIn('[跨线程直连]', ctx)
+        self.assertIn('[子Agent回信]', ctx)
+
+        pkt_init = collector.build_initial_packet(st, facts)
+        self.assertIn('【跨线程与协作来源标注', pkt_init)
+        # Empty delta must remain empty even when collab context exists
+        self.assertEqual(collector.build_delta_packet(st, facts), '')
+        # New reply with unchanged collab context must NOT duplicate collab block
+        st.assistant_finals.append('收到，继续核查。')
+        d1 = collector.build_delta_packet(st, facts)
+        self.assertIn('收到，继续核查。', d1)
+        self.assertNotIn('【跨线程与协作来源标注', d1)
+        # New collab event triggers collab block once in next delta
+        st.tool_events.append({'name': 'subagent_message', 'summary': '对端已复核通过并补充风险说明', 'exit': 0})
+        d2 = collector.build_delta_packet(st, facts)
+        self.assertIn('【跨线程与协作来源标注', d2)
+        self.assertIn('对端已复核通过', d2)
+
+    def test_clipped_blocks_do_not_record_full_hashes(self):
+        big_ctx_body = '[点名原件 huge.py:1-200]\n' + ('x = 1234567890\n' * 600)
+        big_diff_body = 'diff --git a/huge.py b/huge.py\n' + ('+line = 1234567890\n' * 800)
+        st = collector.TailState()
+        st.user_messages.append('check huge file')
+        st.tool_edit_diffs.append(big_diff_body)
+        facts = {
+            'north_star': '', 'project_memory': '', 'exec_trace': 'modified_after_last_test=False',
+            'claim_checks': '', 'diff': collector._clip(big_diff_body, 10240),
+            'context_refs': collector._clip(big_ctx_body, 6144),
+            '_diff_raw': big_diff_body, '_diff_is_git': True,
+            '_context_ref_parts': [big_ctx_body],
+        }
+        # 1. Initial packet must NOT record full hash for clipped single blocks
+        p0 = collector.build_initial_packet(st, facts)
+        self.assertIn('[省略 ', p0)
+        self.assertNotIn('[点名原件 huge.py:1-200]', st.cursor.sent_ctx_blocks)
+        self.assertNotIn('diff --git a/huge.py b/huge.py', st.cursor.sent_diff_blocks)
+
+        # 2. _pack_blocks_with_budget must NOT record full hash when clipping first oversized block
+        packed_txt, recorded = collector._pack_blocks_with_budget(
+            [('[点名原件 huge.py:1-200]', big_ctx_body)], '\n\n', 6144,
+        )
+        self.assertIn('[省略 ', packed_txt)
+        self.assertEqual(recorded, {})
+
+        # 3. Delta packet must NOT claim dedup_omitted_ctx for previously clipped block
+        st.user_messages.append('follow up')
+        d1 = collector.build_delta_packet(st, facts)
+        self.assertNotIn('dedup_omitted_ctx', d1)
+        self.assertNotIn('[点名原件 huge.py:1-200]', st.cursor.sent_ctx_blocks)
 
 
 if __name__ == '__main__':

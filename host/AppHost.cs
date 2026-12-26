@@ -32,6 +32,11 @@ internal sealed class V2Options
     public string AgyEffort { get; set; } = "follow";
     public string CodexModel { get; set; } = "follow";
     public string CodexEffort { get; set; } = "follow";
+    public string CodexAccountMode { get; set; } = "follow"; // "follow" | "pinned" | "rotate"
+    public string CodexSelectedProfile { get; set; } = "";
+    public List<string>? CodexPool { get; set; } // null = auto secondary-first; [] = explicitly empty
+    public List<string>? CodexDisabledProfiles { get; set; }
+    public Dictionary<string, AccountPoolOption>? AccountPools { get; set; }
     public Dictionary<string, Dictionary<string, TaskRouteOption>>? PlatformTaskRoutes { get; set; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, TaskRouteOption>? TaskRoutes { get; set; }
@@ -125,6 +130,15 @@ internal sealed class AppHost : System.Windows.Application
     private int _quoteVerifyInFlight;
     private DateTime _lastQuoteVerifyUtc = DateTime.MinValue;
     private V2Options _options = new();
+    private string _codexActiveProfile = "";
+    private string _codexLastUsedProfile = "";
+    private Dictionary<string, int> _codexCooldowns = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string Active, string LastUsed, Dictionary<string, int> Cooldowns)> _poolStatus = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _codexStatusLock = new();
+    private sealed record AgyAccountQuota(string Profile, string AccountLabel, string QuotaSummary, DateTime UpdatedUtc);
+    private readonly Dictionary<string, AgyAccountQuota> _agyQuotaCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _agyQuotaLock = new();
+    private int _agyQuotaRefreshing;
     private UiBridgeServer? _ws;
     private OverlayWindow? _overlay;
     private TaskRouteWindow? _taskRouteWin;
@@ -144,6 +158,7 @@ internal sealed class AppHost : System.Windows.Application
     private StreamWriter? _coreIn;
     private readonly object _coreLock = new();
     private NotifyIcon? _tray;
+    private System.Drawing.Icon? _trayIcon;
     private DispatcherTimer? _pollTimer;
     private InputWatcher? _inputWatcher;
     private IntPtr _watchedHwnd = IntPtr.Zero;
@@ -154,6 +169,21 @@ internal sealed class AppHost : System.Windows.Application
     [STAThread]
     public static void Main(string[] args)
     {
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--test-host-fixes")
+            {
+                string? outPath = null;
+                for (int j = 0; j < args.Length; j++)
+                {
+                    if ((args[j] == "--out" || args[j] == "--test-host-fixes-out") && j + 1 < args.Length)
+                        outPath = args[j + 1];
+                }
+                int code = RunHostFixesCli(outPath);
+                Environment.Exit(code);
+                return;
+            }
+        }
         var app = new AppHost(args);
         app.Run();
     }
@@ -1248,8 +1278,629 @@ internal sealed class AppHost : System.Windows.Application
         }
     }
 
-    private void SendModelControl()
+    private static readonly System.Text.RegularExpressions.Regex CodexProfileNameRegex = new(@"^\.codex(?:-[A-Za-z0-9_-]+)?$", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private sealed record CodexAccountInfo(string Profile, string Name, string Plan, string PlanLabel, string Label, string ShortLabel);
+    private static readonly object CodexAccountInfoLock = new();
+    private static readonly Dictionary<string, (long MtimeTicks, long Size, CodexAccountInfo Info)> CodexAccountInfoCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string FormatCodexPlan(string plan) => (plan ?? "").Trim().ToLowerInvariant() switch
     {
+        "prolite" or "pro" => "Pro",
+        "plus" => "Plus",
+        "team" => "Team",
+        "enterprise" => "Enterprise",
+        "free" => "Free",
+        "" => "",
+        var other => char.ToUpperInvariant(other[0]) + other[1..],
+    };
+
+    private static JsonElement? DecodeJwtPayload(string? token)
+    {
+        if (string.IsNullOrEmpty(token)) return null;
+        var parts = token.Split('.');
+        if (parts.Length < 2 || string.IsNullOrEmpty(parts[1])) return null;
+        try
+        {
+            var seg = parts[1].Replace('-', '+').Replace('_', '/');
+            var pad = seg.Length % 4;
+            if (pad == 2) seg += "==";
+            else if (pad == 3) seg += "=";
+            else if (pad != 0) return null;
+            var bytes = Convert.FromBase64String(seg);
+            var json = Encoding.UTF8.GetString(bytes);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            return doc.RootElement.Clone();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static CodexAccountInfo FallbackCodexAccountInfo(string profile)
+        => new(profile, "", "", "", profile, profile);
+
+    private static CodexAccountInfo ReadCodexAccountInfo(string profile)
+    {
+        if (string.IsNullOrEmpty(profile) || !CodexProfileNameRegex.IsMatch(profile))
+            return FallbackCodexAccountInfo(profile ?? "");
+        string authPath;
+        try
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!Directory.Exists(home)) return FallbackCodexAccountInfo(profile);
+            authPath = Path.Combine(home, profile, "auth.json");
+            if (!File.Exists(authPath))
+            {
+                lock (CodexAccountInfoLock) CodexAccountInfoCache.Remove(authPath);
+                return FallbackCodexAccountInfo(profile);
+            }
+            var fi = new FileInfo(authPath);
+            var mtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            var size = fi.Length;
+            lock (CodexAccountInfoLock)
+            {
+                if (CodexAccountInfoCache.TryGetValue(authPath, out var cached)
+                    && cached.MtimeTicks == mtimeTicks && cached.Size == size)
+                    return cached.Info;
+            }
+            using var doc = JsonDocument.Parse(File.ReadAllText(authPath, Encoding.UTF8));
+            JsonElement? idPayload = null;
+            JsonElement? acPayload = null;
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("tokens", out var toks)
+                && toks.ValueKind == JsonValueKind.Object)
+            {
+                if (toks.TryGetProperty("id_token", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                    idPayload = DecodeJwtPayload(idEl.GetString());
+                if (toks.TryGetProperty("access_token", out var acEl) && acEl.ValueKind == JsonValueKind.String)
+                    acPayload = DecodeJwtPayload(acEl.GetString());
+            }
+            var name = "";
+            if (idPayload.HasValue && idPayload.Value.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String)
+            {
+                var cleaned = System.Text.RegularExpressions.Regex.Replace(nEl.GetString() ?? "", @"[\x00-\x1f\x7f]+", " ").Trim();
+                name = cleaned;
+            }
+            var plan = "";
+            if (idPayload.HasValue
+                && idPayload.Value.TryGetProperty("https://api.openai.com/auth", out var idAuth)
+                && idAuth.ValueKind == JsonValueKind.Object
+                && idAuth.TryGetProperty("chatgpt_plan_type", out var idPlan)
+                && idPlan.ValueKind == JsonValueKind.String)
+            {
+                plan = (idPlan.GetString() ?? "").Trim().ToLowerInvariant();
+            }
+            if (string.IsNullOrEmpty(plan)
+                && acPayload.HasValue
+                && acPayload.Value.TryGetProperty("https://api.openai.com/auth", out var acAuth)
+                && acAuth.ValueKind == JsonValueKind.Object
+                && acAuth.TryGetProperty("chatgpt_plan_type", out var acPlan)
+                && acPlan.ValueKind == JsonValueKind.String)
+            {
+                plan = (acPlan.GetString() ?? "").Trim().ToLowerInvariant();
+            }
+            var planLabel = FormatCodexPlan(plan);
+            string label, shortLabel;
+            if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(planLabel))
+            {
+                label = $"{name} · {planLabel} ({profile})";
+                shortLabel = $"{name}·{planLabel}";
+            }
+            else if (!string.IsNullOrEmpty(name))
+            {
+                label = $"{name} ({profile})";
+                shortLabel = name;
+            }
+            else if (!string.IsNullOrEmpty(planLabel))
+            {
+                label = $"{planLabel} ({profile})";
+                shortLabel = $"{planLabel} ({profile})";
+            }
+            else
+            {
+                label = profile;
+                shortLabel = profile;
+            }
+            var info = new CodexAccountInfo(profile, name, plan, planLabel, label, shortLabel);
+            lock (CodexAccountInfoLock) CodexAccountInfoCache[authPath] = (mtimeTicks, size, info);
+            return info;
+        }
+        catch
+        {
+            return FallbackCodexAccountInfo(profile);
+        }
+    }
+
+    private static List<string> DiscoverLocalCodexAccounts()
+    {
+        var found = new List<string>();
+        try
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!Directory.Exists(home)) return found;
+            foreach (var dir in Directory.EnumerateDirectories(home, ".codex*"))
+            {
+                var name = Path.GetFileName(dir);
+                if (!string.IsNullOrEmpty(name) && CodexProfileNameRegex.IsMatch(name))
+                    found.Add(name);
+            }
+        }
+        catch { }
+        return found
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => string.Equals(n, ".codex", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ThenBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex AgyProfileNameRegex = new(@"^[A-Za-z0-9_-]{1,32}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static string GetAgyAccountsRoot()
+        => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SecondLook", "accounts", "agy");
+
+    private static List<string> DiscoverLocalAgyAccounts()
+    {
+        var secondary = new List<string>();
+        try
+        {
+            var root = GetAgyAccountsRoot();
+            if (Directory.Exists(root))
+            {
+                foreach (var dir in Directory.EnumerateDirectories(root))
+                {
+                    var name = Path.GetFileName(dir);
+                    if (!string.IsNullOrEmpty(name) && !string.Equals(name, "default", StringComparison.OrdinalIgnoreCase) && AgyProfileNameRegex.IsMatch(name))
+                        secondary.Add(name);
+                }
+            }
+        }
+        catch { }
+        return new[] { "default" }
+            .Concat(secondary.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
+            .ToList();
+    }
+
+    private static string? FindAgyCliPath()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        foreach (var cand in new[]
+        {
+            Environment.GetEnvironmentVariable("SECONDLOOK_AGY_CLI_PATH") ?? "",
+            Path.Combine(home, ".local", "bin", "agy.exe"),
+            Path.Combine(local, "agy", "bin", "agy.exe"),
+        })
+        {
+            if (!string.IsNullOrEmpty(cand) && File.Exists(cand)) return cand;
+        }
+        return null;
+    }
+
+    private static string? FindCodexCliPath()
+    {
+        try
+        {
+            var envCli = Environment.GetEnvironmentVariable("CODEX_APP_RUNTIME_CLI_PATH") ?? "";
+            if (!string.IsNullOrEmpty(envCli) && File.Exists(envCli)) return envCli;
+            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            var root = Path.Combine(appData, "npm", "node_modules", "@openai", "codex", "node_modules", "@openai");
+            if (Directory.Exists(root))
+            {
+                foreach (var p in Directory.EnumerateFiles(root, "codex.exe", SearchOption.AllDirectories))
+                    return p;
+            }
+        }
+        catch { }
+        return "codex.exe";
+    }
+
+    private static string FormatAgyQuotaSummary(string jsonText)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonText);
+            if (!doc.RootElement.TryGetProperty("command", out var cmd) || cmd.ValueKind != JsonValueKind.Object) return "";
+            if (!cmd.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object) return "";
+            if (!data.TryGetProperty("groups", out var groups) || groups.ValueKind != JsonValueKind.Array) return "";
+            var parts = new List<string>();
+            foreach (var g in groups.EnumerateArray())
+            {
+                var gName = g.TryGetProperty("name", out var gn) ? (gn.GetString() ?? "") : "";
+                var shortG = gName.Contains("Gemini", StringComparison.OrdinalIgnoreCase) ? "Gemini"
+                    : gName.Contains("Claude", StringComparison.OrdinalIgnoreCase) ? "Claude"
+                    : gName.Split(' ').FirstOrDefault() ?? gName;
+                if (!g.TryGetProperty("buckets", out var buckets) || buckets.ValueKind != JsonValueKind.Array) continue;
+                var bParts = new List<string>();
+                foreach (var b in buckets.EnumerateArray())
+                {
+                    var win = b.TryGetProperty("window", out var wEl) ? (wEl.GetString() ?? "") : "";
+                    if (!b.TryGetProperty("remaining_fraction", out var rfEl) || rfEl.ValueKind != JsonValueKind.Number) continue;
+                    var pct = (int)Math.Round(Math.Clamp(rfEl.GetDouble(), 0, 1) * 100);
+                    var wl = win == "weekly" ? "周" : (win == "5h" ? "5h" : win);
+                    if (!string.IsNullOrEmpty(wl)) bParts.Add($"{wl}{pct}%");
+                }
+                if (bParts.Count > 0) parts.Add($"{shortG} {string.Join("/", bParts)}");
+            }
+            return string.Join(" | ", parts);
+        }
+        catch { return ""; }
+    }
+
+    private static (string Output, int ExitCode) RunQuickCli(string exe, string args, string? userProfileOverride = null, int timeoutMs = 8000)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            if (!string.IsNullOrEmpty(userProfileOverride))
+            {
+                psi.Environment["USERPROFILE"] = userProfileOverride;
+                psi.Environment["HOME"] = userProfileOverride;
+            }
+            using var p = Process.Start(psi);
+            if (p == null) return ("", -1);
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            var stderrTask = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(timeoutMs))
+            {
+                try { p.Kill(); } catch { }
+                return ("", -2);
+            }
+            var outText = stdoutTask.GetAwaiter().GetResult();
+            _ = stderrTask.GetAwaiter().GetResult();
+            return (outText, p.ExitCode);
+        }
+        catch { return ("", -3); }
+    }
+
+    private Task RefreshAgyQuotaAsync(bool force = false)
+    {
+        if (Interlocked.CompareExchange(ref _agyQuotaRefreshing, 1, 0) != 0)
+            return Task.CompletedTask;
+        return Task.Run(() =>
+        {
+            try
+            {
+                var agyCli = FindAgyCliPath();
+                if (string.IsNullOrEmpty(agyCli)) return;
+                var disabled = new HashSet<string>(GetAccountPoolOption("AGY").Disabled ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+                foreach (var prof in DiscoverLocalAgyAccounts())
+                {
+                    if (disabled.Contains(prof)) continue;
+                    if (!force)
+                    {
+                        lock (_agyQuotaLock)
+                        {
+                            if (_agyQuotaCache.TryGetValue(prof, out var existing) && (DateTime.UtcNow - existing.UpdatedUtc).TotalSeconds < 60)
+                                continue;
+                        }
+                    }
+                    string? overrideHome = string.Equals(prof, "default", StringComparison.OrdinalIgnoreCase)
+                        ? null
+                        : Path.Combine(GetAgyAccountsRoot(), prof);
+                    var (statusOut, statusCode) = RunQuickCli(agyCli, "login --status", overrideHome, 6000);
+                    var accLabel = prof == "default" ? "默认号" : prof;
+                    var quotaSummary = "";
+                    if (statusCode == 0)
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(statusOut ?? "", @"Signed in as\s+(\S+)");
+                        if (m.Success)
+                            accLabel = prof == "default" ? $"{m.Groups[1].Value} (默认)" : $"{m.Groups[1].Value} ({prof})";
+                        var (usageOut, usageCode) = RunQuickCli(agyCli, "usage --json", overrideHome, 8000);
+                        if (usageCode == 0)
+                            quotaSummary = FormatAgyQuotaSummary(usageOut);
+                    }
+                    else
+                    {
+                        quotaSummary = "未登录";
+                    }
+                    lock (_agyQuotaLock)
+                    {
+                        _agyQuotaCache[prof] = new AgyAccountQuota(prof, accLabel, quotaSummary, DateTime.UtcNow);
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _agyQuotaRefreshing, 0);
+            }
+        });
+    }
+
+    private void LaunchIsolatedLogin(string platform, string suggestedSlug)
+    {
+        try
+        {
+            var slug = System.Text.RegularExpressions.Regex.Replace((suggestedSlug ?? "").Trim(), @"[^A-Za-z0-9_-]", "");
+            if (string.IsNullOrEmpty(slug))
+                slug = platform.ToLowerInvariant() + "-" + DateTime.Now.ToString("MMddHHmm");
+            if (string.Equals(platform, "AGY", StringComparison.OrdinalIgnoreCase))
+            {
+                var agyCli = FindAgyCliPath();
+                if (string.IsNullOrEmpty(agyCli))
+                {
+                    System.Windows.MessageBox.Show("未找到 agy.exe，无法发起隔离登录。", "另想");
+                    return;
+                }
+                var targetDir = Path.Combine(GetAgyAccountsRoot(), slug);
+                Directory.CreateDirectory(targetDir);
+                var psi = new ProcessStartInfo
+                {
+                    FileName = agyCli,
+                    Arguments = "login",
+                    UseShellExecute = false,
+                    CreateNoWindow = false,
+                };
+                psi.Environment["USERPROFILE"] = targetDir;
+                psi.Environment["HOME"] = targetDir;
+                Process.Start(psi);
+                Trace("lifecycle", "tray_action", new { action = "launch_isolated_login", platform = "AGY", profile = slug });
+            }
+            else if (string.Equals(platform, "Codex", StringComparison.OrdinalIgnoreCase))
+            {
+                var codexCli = FindCodexCliPath();
+                var dirName = slug.StartsWith(".codex-", StringComparison.OrdinalIgnoreCase) ? slug : ".codex-" + slug;
+                var targetDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), dirName);
+                Directory.CreateDirectory(targetDir);
+                var psi = new ProcessStartInfo
+                {
+                    FileName = codexCli ?? "codex.exe",
+                    Arguments = "login",
+                    UseShellExecute = false,
+                    CreateNoWindow = false,
+                };
+                psi.Environment["CODEX_HOME"] = targetDir;
+                Process.Start(psi);
+                Trace("lifecycle", "tray_action", new { action = "launch_isolated_login", platform = "Codex", profile = dirName });
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show("启动登录窗口失败：" + ex.Message, "另想");
+        }
+    }
+
+    private AccountPoolOption GetAccountPoolOption(string platform)
+    {
+        _options.AccountPools ??= new Dictionary<string, AccountPoolOption>(StringComparer.OrdinalIgnoreCase);
+        if (!_options.AccountPools.TryGetValue(platform, out var opt) || opt == null)
+        {
+            opt = new AccountPoolOption();
+            _options.AccountPools[platform] = opt;
+        }
+        return opt;
+    }
+
+    private Dictionary<string, object> BuildAccountPoolsPayload()
+    {
+        NormalizeCodexAccountOptions();
+        var dict = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        foreach (var plat in new[] { "Codex", "AGY", "Custom" })
+        {
+            var opt = GetAccountPoolOption(plat);
+            dict[plat] = new
+            {
+                mode = opt.Mode,
+                selected = opt.Selected,
+                pool = opt.Pool,
+                disabled = opt.Disabled ?? new List<string>(),
+            };
+        }
+        return dict;
+    }
+
+    private List<AccountDisplayItem> BuildAccountDisplayItems(string platform)
+    {
+        var outItems = new List<AccountDisplayItem>();
+        Dictionary<string, int> cds;
+        lock (_codexStatusLock)
+        {
+            cds = _poolStatus.TryGetValue(platform, out var st)
+                ? new Dictionary<string, int>(st.Cooldowns, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        }
+        if (string.Equals(platform, "AGY", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var prof in DiscoverLocalAgyAccounts())
+            {
+                AgyAccountQuota? q;
+                lock (_agyQuotaLock) _agyQuotaCache.TryGetValue(prof, out q);
+                var label = q?.AccountLabel ?? (prof == "default" ? "默认号" : prof);
+                var metaParts = new List<string>();
+                if (!string.IsNullOrEmpty(q?.QuotaSummary)) metaParts.Add(q.QuotaSummary);
+                var inCd = cds.TryGetValue(prof, out var remS);
+                if (inCd) metaParts.Add($"冷却 {FormatCooldownMinutes(remS)}");
+                outItems.Add(new AccountDisplayItem(prof, label, string.Join(" · ", metaParts), inCd));
+            }
+        }
+        else if (string.Equals(platform, "Codex", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var acc in DiscoverLocalCodexAccounts())
+            {
+                var info = ReadCodexAccountInfo(acc);
+                var inCd = cds.TryGetValue(acc, out var remS);
+                outItems.Add(new AccountDisplayItem(acc, info.Label, inCd ? $"冷却 {FormatCooldownMinutes(remS)}" : "", inCd));
+            }
+        }
+        return outItems;
+    }
+
+    private List<string> DefaultCodexRotatePool()
+    {
+        var disabled = new HashSet<string>(_options.CodexDisabledProfiles ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+        return DiscoverLocalCodexAccounts()
+            .Where(n => !disabled.Contains(n))
+            .OrderBy(n => string.Equals(n, ".codex", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private void SyncCodexOptionToPool()
+    {
+        var cdx = GetAccountPoolOption("Codex");
+        cdx.Mode = _options.CodexAccountMode;
+        cdx.Selected = _options.CodexSelectedProfile;
+        cdx.Pool = _options.CodexPool != null ? new List<string>(_options.CodexPool) : null;
+        cdx.Disabled = _options.CodexDisabledProfiles != null ? new List<string>(_options.CodexDisabledProfiles) : new List<string>();
+    }
+
+    private void NormalizeCodexAccountOptions()
+    {
+        _options.AccountPools ??= new Dictionary<string, AccountPoolOption>(StringComparer.OrdinalIgnoreCase);
+        var hasSavedCodexPool = _options.AccountPools.ContainsKey("Codex");
+        if (hasSavedCodexPool && _options.AccountPools["Codex"] is { } savedCdx)
+        {
+            _options.CodexAccountMode = savedCdx.Mode ?? _options.CodexAccountMode;
+            _options.CodexSelectedProfile = savedCdx.Selected ?? _options.CodexSelectedProfile;
+            _options.CodexPool = savedCdx.Pool;
+            _options.CodexDisabledProfiles = savedCdx.Disabled ?? _options.CodexDisabledProfiles;
+        }
+
+        var mode = (_options.CodexAccountMode ?? "follow").Trim().ToLowerInvariant();
+        if (mode != "follow" && mode != "pinned" && mode != "rotate") mode = "follow";
+        _options.CodexAccountMode = mode;
+
+        var sel = (_options.CodexSelectedProfile ?? "").Trim();
+        _options.CodexSelectedProfile = CodexProfileNameRegex.IsMatch(sel) ? sel : "";
+
+        var cleanDisabled = new List<string>();
+        var disabledSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_options.CodexDisabledProfiles != null)
+        {
+            foreach (var raw in _options.CodexDisabledProfiles)
+            {
+                var name = (raw ?? "").Trim();
+                if (!string.IsNullOrEmpty(name) && CodexProfileNameRegex.IsMatch(name) && disabledSet.Add(name))
+                    cleanDisabled.Add(name);
+            }
+        }
+        _options.CodexDisabledProfiles = cleanDisabled;
+
+        if (_options.CodexPool != null)
+        {
+            var clean = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in _options.CodexPool)
+            {
+                var name = (raw ?? "").Trim();
+                if (!string.IsNullOrEmpty(name) && CodexProfileNameRegex.IsMatch(name) && !disabledSet.Contains(name) && seen.Add(name))
+                    clean.Add(name);
+            }
+            _options.CodexPool = clean;
+        }
+
+        if (_options.CodexAccountMode == "pinned" && !string.IsNullOrEmpty(_options.CodexSelectedProfile) && disabledSet.Contains(_options.CodexSelectedProfile))
+        {
+            _options.CodexAccountMode = "follow";
+            _options.CodexSelectedProfile = "";
+        }
+        SyncCodexOptionToPool();
+
+        // Normalize AGY & Custom pools
+        var agy = GetAccountPoolOption("AGY");
+        var agyMode = (agy.Mode ?? "follow").Trim().ToLowerInvariant();
+        if (agyMode != "follow" && agyMode != "pinned" && agyMode != "rotate") agyMode = "follow";
+        agy.Mode = agyMode;
+        var agyDis = (agy.Disabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n) && (string.Equals(n, "default", StringComparison.OrdinalIgnoreCase) || AgyProfileNameRegex.IsMatch(n))).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        agy.Disabled = agyDis;
+        var agyDisSet = new HashSet<string>(agyDis, StringComparer.OrdinalIgnoreCase);
+        if (agy.Pool != null)
+            agy.Pool = agy.Pool.Where(n => !string.IsNullOrEmpty(n) && !agyDisSet.Contains(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (!string.IsNullOrEmpty(agy.Selected) && agyDisSet.Contains(agy.Selected))
+        {
+            agy.Selected = "";
+            if (agy.Mode == "pinned") agy.Mode = "follow";
+        }
+
+        var cust = GetAccountPoolOption("Custom");
+        var custMode = (cust.Mode ?? "follow").Trim().ToLowerInvariant();
+        cust.Mode = custMode == "rotate" ? "rotate" : "follow";
+        cust.Selected = "";
+        cust.Disabled ??= new List<string>();
+    }
+
+    private void UpdateCodexAccountSnapshot(JsonElement root)
+    {
+        if (!root.TryGetProperty("status", out var stEl) || stEl.ValueKind != JsonValueKind.Object) return;
+        if (!stEl.TryGetProperty("model_config", out var mcEl) || mcEl.ValueKind != JsonValueKind.Object) return;
+        if (mcEl.TryGetProperty("account_pools", out var apsEl) && apsEl.ValueKind == JsonValueKind.Object)
+        {
+            lock (_codexStatusLock)
+            {
+                foreach (var plat in new[] { "Codex", "AGY", "Custom" })
+                {
+                    if (!apsEl.TryGetProperty(plat, out var pe) || pe.ValueKind != JsonValueKind.Object) continue;
+                    var active = pe.TryGetProperty("active", out var ap) ? (ap.GetString() ?? "") : "";
+                    var lastUsed = pe.TryGetProperty("last_used", out var lp) ? (lp.GetString() ?? "") : "";
+                    var cds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    if (pe.TryGetProperty("cooldowns", out var cdEl) && cdEl.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in cdEl.EnumerateObject())
+                        {
+                            if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var secs) && secs > 0)
+                                cds[prop.Name] = secs;
+                        }
+                    }
+                    _poolStatus[plat] = (active, lastUsed, cds);
+                    if (plat == "Codex")
+                    {
+                        _codexActiveProfile = active;
+                        _codexLastUsedProfile = lastUsed;
+                        _codexCooldowns = cds;
+                    }
+                }
+            }
+            return;
+        }
+        if (!mcEl.TryGetProperty("codex_account", out var caEl) || caEl.ValueKind != JsonValueKind.Object) return;
+        var cActive = caEl.TryGetProperty("active_profile", out var capEl) ? (capEl.GetString() ?? "") : "";
+        var cLastUsed = caEl.TryGetProperty("last_used_profile", out var clpEl) ? (clpEl.GetString() ?? "") : "";
+        var cCds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (caEl.TryGetProperty("cooldowns", out var ccdEl) && ccdEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in ccdEl.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var secs) && secs > 0)
+                    cCds[prop.Name] = secs;
+            }
+        }
+        lock (_codexStatusLock)
+        {
+            _codexActiveProfile = cActive;
+            _codexLastUsedProfile = cLastUsed;
+            _codexCooldowns = cCds;
+            _poolStatus["Codex"] = (cActive, cLastUsed, cCds);
+        }
+    }
+
+    private static string CodexAccountModeLabel(string mode) => mode switch
+    {
+        "pinned" => "固定",
+        "rotate" => "自动轮询",
+        _ => "跟随窗口",
+    };
+
+    private static string FormatCooldownMinutes(int seconds)
+    {
+        var mins = Math.Max(1, (int)Math.Ceiling(seconds / 60.0));
+        return $"{mins}m";
+    }
+
+    private void SendModelControl(bool clearCodexCooldown = false, string? clearAccountCooldown = null)
+    {
+        SyncCodexOptionToPool();
+        NormalizeCodexAccountOptions();
         SaveOptions();
         SendToCore(new
         {
@@ -1260,6 +1911,13 @@ internal sealed class AppHost : System.Windows.Application
             agy_effort = _options.AgyEffort,
             codex_model = _options.CodexModel,
             codex_effort = _options.CodexEffort,
+            codex_account_mode = _options.CodexAccountMode,
+            codex_selected_profile = _options.CodexSelectedProfile,
+            codex_pool = _options.CodexPool,
+            codex_disabled_profiles = _options.CodexDisabledProfiles ?? new List<string>(),
+            account_pools = BuildAccountPoolsPayload(),
+            clear_codex_cooldown = clearCodexCooldown,
+            clear_account_cooldown = clearAccountCooldown,
         });
     }
 
@@ -1471,6 +2129,7 @@ internal sealed class AppHost : System.Windows.Application
         _coreStartedUtc = DateTime.UtcNow;
         Trace("lifecycle", "core_start", new { child_pid = _coreProc.Id, script, log_dir = _selfTestLogDir ?? _trace?.LogDirectory ?? "" });
         _coreIn = _coreProc.StandardInput;
+        NormalizeCodexAccountOptions();
         SendToCore(new
         {
             type = "control",
@@ -1482,6 +2141,11 @@ internal sealed class AppHost : System.Windows.Application
             agy_effort = NormalizeOptionValue(_options.AgyEffort, lowercase: true),
             codex_model = NormalizeOptionValue(_options.CodexModel),
             codex_effort = NormalizeOptionValue(_options.CodexEffort, lowercase: true),
+            codex_account_mode = _options.CodexAccountMode,
+            codex_selected_profile = _options.CodexSelectedProfile,
+            codex_pool = _options.CodexPool,
+            codex_disabled_profiles = _options.CodexDisabledProfiles ?? new List<string>(),
+            account_pools = BuildAccountPoolsPayload(),
         });
         var stdout = _coreProc.StandardOutput;
         var stderr = _coreProc.StandardError;
@@ -1558,6 +2222,7 @@ internal sealed class AppHost : System.Windows.Application
                             _ = Dispatcher.BeginInvoke(() => InvalidateTransientSurfaces(ghostOnly: false, haloReason: "session_switch"));
                         }
                     }
+                    UpdateCodexAccountSnapshot(doc.RootElement);
                     Interlocked.Increment(ref _coreStateCount);
                     _latestStateJson = line;
                     _ws?.Broadcast(line);
@@ -1795,6 +2460,9 @@ internal sealed class AppHost : System.Windows.Application
                     receipt_id = rid, mode, source, ok = true, can_undo = true,
                     via_paste = change.ViaPaste, rich = change.Rich,
                     elapsed_ms = swAdopt.ElapsedMilliseconds, reason = "", message = okMsg,
+                    proof_status = _draftBridge.LastProofResult.Status.ToString(),
+                    saw_expected_once = _draftBridge.LastProofResult.SawExpectedOnce,
+                    resolve_count = _draftBridge.LastResolveCount,
                     before = change.Before, after = change.After, text,
                     client_req_id = clientReqId, revision, draft_version = draftVer,
                 }, sessionId: adoptSid, opinionId: oid);
@@ -1903,6 +2571,9 @@ internal sealed class AppHost : System.Windows.Application
                     receipt_id = rid, mode, source, ok = false, can_undo = false,
                     via_paste = false, rich = false,
                     elapsed_ms = swAdopt.ElapsedMilliseconds, reason, message = failMsg, text,
+                    proof_status = _draftBridge.LastProofResult.Status.ToString(),
+                    saw_expected_once = _draftBridge.LastProofResult.SawExpectedOnce,
+                    resolve_count = _draftBridge.LastResolveCount,
                     client_req_id = clientReqId, revision,
                 }, sessionId: adoptSid, opinionId: oid);
                 EmitReceipt(rid, oid, "adopt", false, false, failMsg, adoptSid, source, reason: reason, clientReqId: clientReqId, revision: revision);
@@ -2524,8 +3195,8 @@ internal sealed class AppHost : System.Windows.Application
                         && trCdx.TryGetProperty("realtime", out _) && trCdx.TryGetProperty("handin", out _)
                         && trCdx.TryGetProperty("draft", out _) && trCdx.TryGetProperty("consult", out _)
                         && mcEl.TryGetProperty("effective_routes", out var erEl) && erEl.ValueKind == JsonValueKind.Object
-                        && catEl.TryGetProperty("AGY", out var agyCat) && agyCat.ValueKind == JsonValueKind.Array && agyCat.GetArrayLength() > 0
-                        && catEl.TryGetProperty("Codex", out var cdxCat) && cdxCat.ValueKind == JsonValueKind.Array && cdxCat.GetArrayLength() > 0)
+                        && catEl.TryGetProperty("AGY", out var agyCat) && agyCat.ValueKind == JsonValueKind.Array
+                        && catEl.TryGetProperty("Codex", out var cdxCat) && cdxCat.ValueKind == JsonValueKind.Array)
                     {
                         var defaultOpt = new V2Options { PlatformTaskRoutes = CreateDefaultPlatformTaskRoutes() };
                         var rtJson = JsonSerializer.Serialize(defaultOpt);
@@ -2828,6 +3499,9 @@ internal sealed class AppHost : System.Windows.Application
                 && !sMsg.Contains("SECRET_TOK_XYZ", StringComparison.Ordinal)
                 && !sMsg.Contains("RAW_TOK", StringComparison.Ordinal);
             result["js_error_sanitized_ok"] = jsErrSanitizeOk;
+            var hostFixesDict = RunHostFixesChecks();
+            bool hostFixesOk = hostFixesDict.TryGetValue("all_ok", out var hfOk) && hfOk is true;
+            result["host_fixes_ok"] = hostFixesOk;
 
             var jsErrList = _jsErrors.ToArray();
             bool migratedExists = File.Exists(_optionsV2Path);
@@ -2920,7 +3594,7 @@ internal sealed class AppHost : System.Windows.Application
                 && backdropMathOk && backdropLiveToneOk
                 && rotOk && token1 != token2
                 && reconnOk && reg2Ok && badToken403 && badOrigin403 && largeOk
-                && statePreservedAfterReload && draftProofOk && placeholderEmptyOk && imeGuardOk && quoteMatchSafetyOk && loftM0ToM3Ok && multiComposerBindingOk && jsErrSanitizeOk && v2ModelConfigOk && taskRouteConfigOk && receiptSessionIdOk && traceLogOk
+                && statePreservedAfterReload && draftProofOk && placeholderEmptyOk && imeGuardOk && quoteMatchSafetyOk && loftM0ToM3Ok && multiComposerBindingOk && jsErrSanitizeOk && hostFixesOk && v2ModelConfigOk && taskRouteConfigOk && receiptSessionIdOk && traceLogOk
                 && migratedExists && jsErrList.Length == 0;
             result["all_ok"] = allOk;
             exitCode = allOk ? 0 : 1;
@@ -3083,24 +3757,298 @@ internal sealed class AppHost : System.Windows.Application
             current[plat] = bucket;
         }
         var currentApis = _options.CustomApis!.Select(a => a.Clone()).ToList();
-        var win = new TaskRouteWindow(current, currentApis, ReadCombinedModelCatalog(), (savedRoutes, savedApis) =>
+        var currentPools = new Dictionary<string, AccountPoolOption>(StringComparer.OrdinalIgnoreCase);
+        NormalizeCodexAccountOptions();
+        foreach (var plat in new[] { "AGY", "Codex", "Custom" })
+            currentPools[plat] = GetAccountPoolOption(plat).Clone();
+        _ = RefreshAgyQuotaAsync(force: false).ContinueWith(_ =>
         {
-            _options.PlatformTaskRoutes = savedRoutes;
-            _options.CustomApis = savedApis;
-            EnsureTaskRoutesNormalized();
-            EnsureCustomApisNormalized();
-            SendModelControl();
-            Trace("lifecycle", "tray_action", new
+            Dispatcher.InvokeAsync(() =>
             {
-                action = "save_task_routes",
-                task_routes = BuildTaskRoutesPayload(),
-                custom_apis = BuildCustomApisPayload(includeSecret: false),
+                if (_taskRouteWin != null && _taskRouteWin.IsLoaded)
+                    _taskRouteWin.RefreshAccountPoolRows();
             });
         });
+        var win = new TaskRouteWindow(
+            current,
+            currentApis,
+            ReadCombinedModelCatalog(),
+            (savedRoutes, savedApis, savedPools) =>
+            {
+                _options.PlatformTaskRoutes = savedRoutes;
+                _options.CustomApis = savedApis;
+                _options.AccountPools = savedPools;
+                if (savedPools.TryGetValue("Codex", out var cdxOpt) && cdxOpt != null)
+                {
+                    _options.CodexAccountMode = cdxOpt.Mode;
+                    _options.CodexSelectedProfile = cdxOpt.Selected;
+                    _options.CodexPool = cdxOpt.Pool;
+                    _options.CodexDisabledProfiles = cdxOpt.Disabled;
+                }
+                EnsureTaskRoutesNormalized();
+                EnsureCustomApisNormalized();
+                NormalizeCodexAccountOptions();
+                SendModelControl();
+                Trace("lifecycle", "tray_action", new
+                {
+                    action = "save_task_routes",
+                    task_routes = BuildTaskRoutesPayload(),
+                    custom_apis = BuildCustomApisPayload(includeSecret: false),
+                });
+            },
+            currentPools,
+            BuildAccountDisplayItems,
+            LaunchIsolatedLogin,
+            () => RefreshAgyQuotaAsync(force: true));
         win.Closed += (_, _) => { if (ReferenceEquals(_taskRouteWin, win)) _taskRouteWin = null; };
         _taskRouteWin = win;
         win.Show();
         win.Activate();
+    }
+
+    internal static (System.Drawing.Icon Icon, bool Owned, string Source) LoadTrayIcon()
+    {
+        try
+        {
+            using var stream = typeof(AppHost).Assembly.GetManifestResourceStream("SecondLook.AppIcon.ico");
+            if (stream != null)
+            {
+                var target = SystemInformation.SmallIconSize;
+                return (new System.Drawing.Icon(stream, target), true, "embedded_ico");
+            }
+        }
+        catch { }
+        try
+        {
+            var procPath = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(procPath))
+            {
+                var associated = System.Drawing.Icon.ExtractAssociatedIcon(procPath);
+                if (associated != null)
+                    return (associated, true, "exe_associated");
+            }
+        }
+        catch { }
+        return (System.Drawing.SystemIcons.Application, false, "system_default");
+    }
+
+    private void PopulateCodexAccountMenu(ToolStripMenuItem root)
+    {
+        NormalizeCodexAccountOptions();
+        _ = RefreshAgyQuotaAsync(force: false);
+        var available = DiscoverLocalCodexAccounts();
+        var agyAvailable = DiscoverLocalAgyAccounts();
+        var agyOpt = GetAccountPoolOption("AGY");
+        var agyDisabled = new HashSet<string>(agyOpt.Disabled ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+        var custOpt = GetAccountPoolOption("Custom");
+        var disabledSet = new HashSet<string>(_options.CodexDisabledProfiles ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+        var effPool = _options.CodexPool ?? DefaultCodexRotatePool();
+        var enabledAccounts = available.Where(acc => !disabledSet.Contains(acc)).ToList();
+        var disabledAccounts = available.Where(acc => disabledSet.Contains(acc)).ToList();
+        string activeProf;
+        string lastUsedProf;
+        Dictionary<string, int> cooldowns;
+        Dictionary<string, int> agyCooldowns;
+        Dictionary<string, int> custCooldowns;
+        lock (_codexStatusLock)
+        {
+            activeProf = _codexActiveProfile;
+            lastUsedProf = _codexLastUsedProfile;
+            cooldowns = new Dictionary<string, int>(_codexCooldowns, StringComparer.OrdinalIgnoreCase);
+            agyCooldowns = _poolStatus.TryGetValue("AGY", out var ast) ? new Dictionary<string, int>(ast.Cooldowns, StringComparer.OrdinalIgnoreCase) : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            custCooldowns = _poolStatus.TryGetValue("Custom", out var cst) ? new Dictionary<string, int>(cst.Cooldowns, StringComparer.OrdinalIgnoreCase) : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        root.DropDownItems.Clear();
+
+        // AGY summary (expand switcher only when >= 2 local AGY accounts exist)
+        var agyItems = BuildAccountDisplayItems("AGY");
+        var curAgy = agyItems.FirstOrDefault(x => string.Equals(x.Id, agyOpt.Mode == "pinned" ? agyOpt.Selected : "default", StringComparison.OrdinalIgnoreCase)) ?? agyItems.FirstOrDefault();
+        var agyLine = curAgy != null
+            ? $"AGY：{curAgy.Label}{(string.IsNullOrEmpty(curAgy.Meta) ? "" : " · " + curAgy.Meta)}"
+            : "AGY：待读取额度";
+        root.DropDownItems.Add(new ToolStripMenuItem(agyLine) { Enabled = false });
+        if (agyAvailable.Count >= 2)
+        {
+            var agySub = new ToolStripMenuItem($"AGY 账号策略（{CodexAccountModeLabel(agyOpt.Mode)}）");
+            var agyFollow = new ToolStripMenuItem("跟随默认") { Checked = agyOpt.Mode == "follow" };
+            agyFollow.Click += (_, _) => { agyOpt.Mode = "follow"; SendModelControl(); };
+            var agyRotate = new ToolStripMenuItem("撞限自动轮询") { Checked = agyOpt.Mode == "rotate" };
+            agyRotate.Click += (_, _) => { agyOpt.Mode = "rotate"; SendModelControl(); };
+            agySub.DropDownItems.Add(agyFollow);
+            agySub.DropDownItems.Add(agyRotate);
+            agySub.DropDownItems.Add(new ToolStripSeparator());
+            foreach (var it in agyItems.Where(x => !agyDisabled.Contains(x.Id)))
+            {
+                var idCopy = it.Id;
+                var pinAgy = new ToolStripMenuItem($"固定：{it.Label}") { Checked = agyOpt.Mode == "pinned" && string.Equals(agyOpt.Selected, idCopy, StringComparison.OrdinalIgnoreCase) };
+                pinAgy.Click += (_, _) => { agyOpt.Mode = "pinned"; agyOpt.Selected = idCopy; SendModelControl(); };
+                agySub.DropDownItems.Add(pinAgy);
+            }
+            root.DropDownItems.Add(agySub);
+        }
+        root.DropDownItems.Add(new ToolStripSeparator());
+
+        // Codex section
+        var displayActive = !string.IsNullOrEmpty(activeProf)
+            ? ReadCodexAccountInfo(activeProf).Label
+            : (_options.CodexAccountMode == "rotate" ? "无可用账号" : (!string.IsNullOrEmpty(lastUsedProf) ? ReadCodexAccountInfo(lastUsedProf).Label : "待解析"));
+        root.DropDownItems.Add(new ToolStripMenuItem($"Codex：{displayActive}（{CodexAccountModeLabel(_options.CodexAccountMode)}）") { Enabled = false });
+        if (cooldowns.Count > 0)
+        {
+            var cdText = string.Join("、", cooldowns.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).Select(kv => $"{ReadCodexAccountInfo(kv.Key).ShortLabel}({FormatCooldownMinutes(kv.Value)})"));
+            root.DropDownItems.Add(new ToolStripMenuItem($"冷却中：{cdText}") { Enabled = false });
+        }
+        root.DropDownItems.Add(new ToolStripSeparator());
+
+        var followItem = new ToolStripMenuItem("跟随当前窗口（默认）") { Checked = _options.CodexAccountMode == "follow" };
+        followItem.Click += (_, _) =>
+        {
+            _options.CodexAccountMode = "follow";
+            SendModelControl();
+            Trace("lifecycle", "tray_action", new { action = "codex_account_mode", mode = "follow" });
+        };
+        root.DropDownItems.Add(followItem);
+
+        var rotateItem = new ToolStripMenuItem("撞限自动轮询") { Checked = _options.CodexAccountMode == "rotate" };
+        rotateItem.Click += (_, _) =>
+        {
+            if (_options.CodexPool == null)
+                _options.CodexPool = DefaultCodexRotatePool();
+            _options.CodexAccountMode = "rotate";
+            SendModelControl();
+            Trace("lifecycle", "tray_action", new { action = "codex_account_mode", mode = "rotate", pool = _options.CodexPool });
+        };
+        root.DropDownItems.Add(rotateItem);
+
+        foreach (var acc in enabledAccounts)
+        {
+            var accCopy = acc;
+            var accInfo = ReadCodexAccountInfo(accCopy);
+            var cdSuffix = cooldowns.TryGetValue(accCopy, out var remS) ? $"（冷却 {FormatCooldownMinutes(remS)}）" : "";
+            var pinItem = new ToolStripMenuItem($"固定：{accInfo.Label}{cdSuffix}")
+            {
+                Checked = _options.CodexAccountMode == "pinned" && string.Equals(_options.CodexSelectedProfile, accCopy, StringComparison.OrdinalIgnoreCase),
+            };
+            pinItem.Click += (_, _) =>
+            {
+                _options.CodexAccountMode = "pinned";
+                _options.CodexSelectedProfile = accCopy;
+                SendModelControl();
+                Trace("lifecycle", "tray_action", new { action = "codex_account_mode", mode = "pinned", selected = accCopy });
+            };
+            root.DropDownItems.Add(pinItem);
+        }
+
+        root.DropDownItems.Add(new ToolStripSeparator());
+        var poolMenu = new ToolStripMenuItem("配置轮询池顺序");
+        var orderLabel = effPool.Count > 0 ? string.Join(" → ", effPool.Select(p => ReadCodexAccountInfo(p).ShortLabel)) : "（已清空）";
+        poolMenu.DropDownItems.Add(new ToolStripMenuItem($"顺序：{orderLabel}") { Enabled = false });
+        poolMenu.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var acc in enabledAccounts)
+        {
+            var accCopy = acc;
+            var accInfo = ReadCodexAccountInfo(accCopy);
+            var inPool = effPool.Any(x => string.Equals(x, accCopy, StringComparison.OrdinalIgnoreCase));
+            var accItem = new ToolStripMenuItem(accInfo.Label) { Checked = inPool };
+            var toggleItem = new ToolStripMenuItem(inPool ? "移出轮询池" : "加入轮询池");
+            toggleItem.Click += (_, _) =>
+            {
+                var next = new List<string>(_options.CodexPool ?? DefaultCodexRotatePool());
+                if (inPool)
+                    next.RemoveAll(x => string.Equals(x, accCopy, StringComparison.OrdinalIgnoreCase));
+                else
+                    next.Add(accCopy);
+                _options.CodexPool = next;
+                SendModelControl();
+                Trace("lifecycle", "tray_action", new { action = "codex_pool_toggle", account = accCopy, enabled = !inPool, pool = next });
+            };
+            var topItem = new ToolStripMenuItem("置为首位（最优先）");
+            topItem.Click += (_, _) =>
+            {
+                var next = new List<string>(_options.CodexPool ?? DefaultCodexRotatePool());
+                next.RemoveAll(x => string.Equals(x, accCopy, StringComparison.OrdinalIgnoreCase));
+                next.Insert(0, accCopy);
+                _options.CodexPool = next;
+                SendModelControl();
+                Trace("lifecycle", "tray_action", new { action = "codex_pool_move_top", account = accCopy, pool = next });
+            };
+            var disableItem = new ToolStripMenuItem("停用此账号（隐藏且不轮询）");
+            disableItem.Click += (_, _) =>
+            {
+                var nextDisabled = new List<string>(_options.CodexDisabledProfiles ?? new List<string>());
+                if (!nextDisabled.Any(x => string.Equals(x, accCopy, StringComparison.OrdinalIgnoreCase)))
+                    nextDisabled.Add(accCopy);
+                _options.CodexDisabledProfiles = nextDisabled;
+                if (_options.CodexPool != null)
+                    _options.CodexPool.RemoveAll(x => string.Equals(x, accCopy, StringComparison.OrdinalIgnoreCase));
+                if (_options.CodexAccountMode == "pinned" && string.Equals(_options.CodexSelectedProfile, accCopy, StringComparison.OrdinalIgnoreCase))
+                {
+                    _options.CodexAccountMode = "follow";
+                    _options.CodexSelectedProfile = "";
+                }
+                SendModelControl();
+                Trace("lifecycle", "tray_action", new { action = "codex_account_disable", account = accCopy, disabled = nextDisabled });
+            };
+            accItem.DropDownItems.Add(toggleItem);
+            accItem.DropDownItems.Add(topItem);
+            accItem.DropDownItems.Add(new ToolStripSeparator());
+            accItem.DropDownItems.Add(disableItem);
+            poolMenu.DropDownItems.Add(accItem);
+        }
+        if (disabledAccounts.Count > 0)
+        {
+            poolMenu.DropDownItems.Add(new ToolStripSeparator());
+            var disabledMenu = new ToolStripMenuItem("已停用账号");
+            foreach (var acc in disabledAccounts)
+            {
+                var accCopy = acc;
+                var accInfo = ReadCodexAccountInfo(accCopy);
+                var restoreItem = new ToolStripMenuItem($"恢复启用：{accInfo.Label}");
+                restoreItem.Click += (_, _) =>
+                {
+                    var nextDisabled = new List<string>(_options.CodexDisabledProfiles ?? new List<string>());
+                    nextDisabled.RemoveAll(x => string.Equals(x, accCopy, StringComparison.OrdinalIgnoreCase));
+                    _options.CodexDisabledProfiles = nextDisabled;
+                    SendModelControl();
+                    Trace("lifecycle", "tray_action", new { action = "codex_account_restore", account = accCopy, disabled = nextDisabled });
+                };
+                disabledMenu.DropDownItems.Add(restoreItem);
+            }
+            poolMenu.DropDownItems.Add(disabledMenu);
+        }
+        root.DropDownItems.Add(poolMenu);
+
+        var validCustomCount = (_options.CustomApis ?? new List<CustomApiOption>()).Count(a => !string.IsNullOrWhiteSpace(a.BaseUrl));
+        if (validCustomCount >= 2)
+        {
+            root.DropDownItems.Add(new ToolStripSeparator());
+            var custRotateItem = new ToolStripMenuItem("自定义 API：撞限自动切同模型备用") { Checked = custOpt.Mode == "rotate" };
+            custRotateItem.Click += (_, _) =>
+            {
+                custOpt.Mode = custOpt.Mode == "rotate" ? "follow" : "rotate";
+                SendModelControl();
+            };
+            root.DropDownItems.Add(custRotateItem);
+        }
+
+        root.DropDownItems.Add(new ToolStripSeparator());
+        var refreshAgyItem = new ToolStripMenuItem("刷新 AGY 额度");
+        refreshAgyItem.Click += (_, _) => { _ = RefreshAgyQuotaAsync(force: true); };
+        root.DropDownItems.Add(refreshAgyItem);
+
+        var anyCooldown = cooldowns.Count > 0 || agyCooldowns.Count > 0 || custCooldowns.Count > 0;
+        var resetCdItem = new ToolStripMenuItem("重置全部额度冷却") { Enabled = anyCooldown };
+        resetCdItem.Click += (_, _) =>
+        {
+            SendModelControl(clearCodexCooldown: true, clearAccountCooldown: "all");
+            Trace("lifecycle", "tray_action", new { action = "account_reset_cooldown_all" });
+        };
+        root.DropDownItems.Add(resetCdItem);
+
+        var manageItem = new ToolStripMenuItem("管理账号与路由…");
+        manageItem.Click += (_, _) => Dispatcher.Invoke(OpenTaskRouteWindow);
+        root.DropDownItems.Add(manageItem);
     }
 
     private void SetupTray()
@@ -3109,6 +4057,10 @@ internal sealed class AppHost : System.Windows.Application
         menu.Items.Add("打开另想讨论 (Ctrl+Alt+L / J)", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "open_consult" }); Dispatcher.Invoke(() => _overlay?.OpenConsult()); });
         menu.Items.Add("审阅当前草稿 (Ctrl+Alt+K)", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "review_draft" }); Dispatcher.Invoke(TriggerReviewDraft); });
         menu.Items.Add("任务路由配置…", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "open_task_routes" }); Dispatcher.Invoke(OpenTaskRouteWindow); });
+        var codexAcctMenu = new ToolStripMenuItem("账号与额度");
+        codexAcctMenu.DropDownOpening += (_, _) => PopulateCodexAccountMenu(codexAcctMenu);
+        PopulateCodexAccountMenu(codexAcctMenu);
+        menu.Items.Add(codexAcctMenu);
         var pinItem = new ToolStripMenuItem("切其他软件时保持显示") { CheckOnClick = true, Checked = _options.PinVisible };
         pinItem.Click += (_, _) =>
         {
@@ -3122,7 +4074,10 @@ internal sealed class AppHost : System.Windows.Application
         menu.Items.Add("重置另想位置", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "reset_position" }); Dispatcher.Invoke(() => _overlay?.ResetFreePosition()); });
         menu.Items.Add("刷新前端界面", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "refresh_ui" }); Dispatcher.Invoke(() => _overlay?.NavigateFresh()); });
         menu.Items.Add("退出", null, (_, _) => { Trace("lifecycle", "tray_action", new { action = "exit" }); Dispatcher.Invoke(Shutdown); });
-        _tray = new NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "另想 v3", ContextMenuStrip = menu, Visible = true };
+        var (trayIcon, owned, source) = LoadTrayIcon();
+        _trayIcon = owned ? trayIcon : null;
+        _tray = new NotifyIcon { Icon = trayIcon, Text = "另想 v3", ContextMenuStrip = menu, Visible = true };
+        Trace("lifecycle", "tray_icon_loaded", new { source, width = trayIcon.Width, height = trayIcon.Height });
     }
 
     private void CleanupResources()
@@ -3147,6 +4102,7 @@ internal sealed class AppHost : System.Windows.Application
         }
         _ws?.Dispose();
         if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
+        if (_trayIcon != null) { _trayIcon.Dispose(); _trayIcon = null; }
         try { if (_coreProc is { HasExited: false }) _coreProc.Kill(true); } catch { }
         _trace?.FlushAndDispose(500);
         _trace = null;
@@ -3156,5 +4112,470 @@ internal sealed class AppHost : System.Windows.Application
     {
         CleanupResources();
         base.OnExit(e);
+    }
+
+    private sealed class FakeValuePattern : Interop.UIAutomationClient.IUIAutomationValuePattern
+    {
+        public string Value { get; set; } = "";
+        public void SetValue(string val) => Value = val;
+        public string CurrentValue => Value;
+        public int CurrentIsReadOnly => 0;
+        public string CachedValue => Value;
+        public int CachedIsReadOnly => 0;
+    }
+
+    private sealed class FakeDraftBridge : DraftBridge
+    {
+        private readonly IntPtr _targetHwnd = new(0x1001);
+        private readonly IntPtr _otherHwnd = new(0x2002);
+        private readonly FakeValuePattern _val = new();
+        private readonly Anchor _baseAnchor;
+        private readonly Queue<Func<string>> _verifySteps = new();
+
+        public string EditorText { get => _val.Value; set => _val.Value = value; }
+        public string? DocTextOverride { get; set; }
+        public bool Focused { get; set; } = true;
+        public bool InTargetWindow { get; set; } = true;
+        public bool ImeActive { get; set; }
+        public bool MultiComposer { get; set; }
+        public bool RichMode { get; set; }
+        public string ClipText { get; set; } = "";
+        public uint ClipSeqValue { get; set; } = 100;
+        public bool ClipboardWriteShouldFail { get; set; }
+        public bool ExternalClipboardChangeOnWrite { get; set; }
+        public int PasteDispatchCount { get; private set; }
+        public int UnicodeDispatchCount { get; private set; }
+        public int UndoDispatchCount { get; private set; }
+        public int InternalClipCallbackCount { get; private set; }
+        public int ClipboardWriteCount { get; private set; }
+        public Action<string>? OnPaste { get; set; }
+        public Action<string>? OnUnicode { get; set; }
+        public Action? OnUndo { get; set; }
+        public int ReadFastCalls { get; private set; }
+        public int ResolveHookCount { get; private set; }
+
+        public FakeDraftBridge(string initialText, string platform = "AGY")
+        {
+            _val.Value = initialText;
+            _baseAnchor = new Anchor(_targetHwnd, platform, "1.2.3", 100, 900, 800, 960, "测试会话", initialText)
+            {
+                ValueTail = "",
+                SessionId = "test-sid",
+            };
+            OnInternalClipboardWrite = () => InternalClipCallbackCount++;
+        }
+
+        public Anchor BaseAnchor => _baseAnchor;
+        public void EnqueueVerifyRead(Func<string> fn) => _verifySteps.Enqueue(fn);
+
+        internal override IntPtr Foreground() => InTargetWindow ? _targetHwnd : _otherHwnd;
+        internal override bool IsImeComposing(IntPtr hwnd) => ImeActive;
+        internal override bool SetForeground(IntPtr hwnd) => InTargetWindow;
+        internal override bool TryFocusElement(Interop.UIAutomationClient.IUIAutomationElement el) { Focused = true; return true; }
+        internal override bool HasKeyboardFocus(Interop.UIAutomationClient.IUIAutomationElement el) => Focused;
+        internal override bool CheckMultiComposer(IntPtr hwnd) => MultiComposer;
+        internal override bool HasRichChip(Interop.UIAutomationClient.IUIAutomationElement el, string raw) => RichMode;
+        internal override uint ClipboardSeq() => ClipSeqValue;
+
+        internal override bool WriteClipboardText(string text, CancellationToken token, out uint seq)
+        {
+            seq = 0;
+            if (token.IsCancellationRequested || ClipboardWriteShouldFail) return false;
+            ClipboardWriteCount++;
+            ClipText = text;
+            ClipSeqValue++;
+            seq = ClipSeqValue;
+            OnInternalClipboardWrite?.Invoke();
+            if (ExternalClipboardChangeOnWrite)
+            {
+                ClipText = "外部变化";
+                ClipSeqValue++;
+            }
+            return true;
+        }
+
+        internal override Snapshot? Read(Anchor source, IntPtr panel, bool focused = false)
+        {
+            if (source.Text == null || string.IsNullOrWhiteSpace(source.Page) || !InTargetWindow) return null;
+            if (focused && !Focused) return null;
+            var box = Resolve(source, focused, out _);
+            if (box == null || !DraftEdit.SameEditor(source, box)) return null;
+            string raw = _val.Value;
+            if (NativeBox.ValueTailOf(raw) != box.ValueTail && box.ValueTail != null) return null;
+            if (!RichMode && NativeBox.CleanComposerText(raw) != box.Text) return null;
+            return new Snapshot(box, null!, _val, raw, RichMode);
+        }
+
+        internal override Anchor? Resolve(Anchor source, bool focused, out Interop.UIAutomationClient.IUIAutomationElement? el)
+        {
+            el = null;
+            if (!InTargetWindow) return null;
+            if (focused && !Focused) return null;
+            ResolveHookCount++;
+            return source with { Text = NativeBox.CleanComposerText(_val.Value), ValueTail = NativeBox.ValueTailOf(_val.Value) };
+        }
+
+        internal new Change? Apply(Anchor source, IntPtr panel, string extra, Change? undo, CancellationToken token,
+                                   string mode = "append", Action<BridgeStep>? onStep = null, Action<string>? onReason = null)
+        {
+            ResolveHookCount = 0;
+            PasteDispatchCount = 0;
+            UnicodeDispatchCount = 0;
+            UndoDispatchCount = 0;
+            return base.Apply(source, panel, extra, undo, token, mode, onStep, onReason);
+        }
+
+        internal override bool SendChord(IntPtr targetWindow, ushort vkMod, ushort vkKey, bool extended = false)
+        {
+            const ushort VK_CONTROL = 0x11, VK_V = 0x56, VK_Z = 0x5A, VK_END = 0x23;
+            if (vkMod == VK_CONTROL && vkKey == VK_END) return true;
+            if (vkMod == VK_CONTROL && vkKey == VK_V)
+            {
+                PasteDispatchCount++;
+                OnPaste?.Invoke(ClipText);
+                return true;
+            }
+            if (vkMod == VK_CONTROL && vkKey == VK_Z)
+            {
+                UndoDispatchCount++;
+                OnUndo?.Invoke();
+                return true;
+            }
+            return false;
+        }
+
+        internal override bool SendUnicodePayload(IntPtr targetWindow, string text, CancellationToken token)
+        {
+            UnicodeDispatchCount++;
+            OnUnicode?.Invoke(text);
+            return true;
+        }
+
+        internal override Snapshot? ReadFast(Snapshot basis, IntPtr panel, bool focused = false, bool forVerify = false)
+        {
+            ReadFastCalls++;
+            if (!InTargetWindow) return null;
+            if (focused && !Focused) return null;
+            if (forVerify && _verifySteps.Count > 0)
+            {
+                string stepVal = _verifySteps.Dequeue()();
+                if (stepVal == "__DESYNC__") return null;
+                var boxS = basis.Box with { Text = NativeBox.CleanComposerText(stepVal), ValueTail = NativeBox.ValueTailOf(stepVal) };
+                return new Snapshot(boxS, basis.Element, _val, stepVal, basis.Rich);
+            }
+            if (forVerify && DocTextOverride != null)
+            {
+                string cv = NativeBox.CleanComposerText(_val.Value);
+                string cd = NativeBox.CleanComposerText(DocTextOverride);
+                DocTextOverride = null;
+                if (!string.Equals(cv, cd, StringComparison.Ordinal)) return null;
+            }
+            string raw = _val.Value;
+            var box = basis.Box with { Text = NativeBox.CleanComposerText(raw), ValueTail = NativeBox.ValueTailOf(raw) };
+            return new Snapshot(box, basis.Element, _val, raw, basis.Rich);
+        }
+    }
+
+    internal static int RunHostFixesCli(string? outPath)
+    {
+        var report = RunHostFixesChecks();
+        string json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
+        if (!string.IsNullOrWhiteSpace(outPath))
+        {
+            var dir = Path.GetDirectoryName(outPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(outPath, json, Encoding.UTF8);
+        }
+        Console.WriteLine(json);
+        return (report.TryGetValue("all_ok", out var ok) && ok is true) ? 0 : 1;
+    }
+
+    internal static Dictionary<string, object?> RunHostFixesChecks()
+    {
+        var checks = new Dictionary<string, bool>();
+        var details = new Dictionary<string, object?>();
+        var view = new OverlayWindow.NativeRect { Left = 0, Top = 0, Right = 1920, Bottom = 1032 };
+        var comp = new[] { new OverlayWindow.NativeRect { Left = 200, Top = 860, Right = 1200, Bottom = 1000 } };
+
+        // A1. Long history: 2500 offscreen nodes + latest visible reply at bottom
+        var longNodes = new List<DesktopSense.QuoteTextNode>(2505);
+        for (int i = 0; i < 2500; i++)
+            longNodes.Add(new($"历史旧消息 #{i}", new() { Left = 120, Top = -3000 - i * 24, Right = 520, Bottom = -2980 - i * 24 }, true, $"old-{i}", $"old-{i}"));
+        longNodes.Add(new("将写入 Antigravity、Codex、Claude · 应用前自动备份", new() { Left = 120, Top = 520, Right = 680, Bottom = 544 }, false, "p-latest", "p-latest"));
+        checks["quote_long_history_2500_tail_ok"] =
+            DesktopSense.EvaluateUniqueTextNodeCandidate("将写入 Antigravity、Codex、Claude · 应用前自动备份", longNodes, view, comp, out var a1r, out var a1reason)
+            && a1r.Count == 1 && a1r[0].Top == 520 && a1reason == "";
+
+        // A2. Real WebView2 counterexample: y=213, x=98..152 / 152..224 / 224..314, zero gap
+        var wvNodes = new[]
+        {
+            new DesktopSense.QuoteTextNode("这里的", new() { Left = 98, Top = 213, Right = 152, Bottom = 235 }, false, "p-wv", "p-wv"),
+            new DesktopSense.QuoteTextNode("原文标记", new() { Left = 152, Top = 213, Right = 224, Bottom = 235 }, false, "p-wv", "p-wv"),
+            new DesktopSense.QuoteTextNode("需要复核。", new() { Left = 224, Top = 213, Right = 314, Bottom = 235 }, false, "p-wv", "p-wv"),
+        };
+        checks["quote_real_webview2_inline_strong_ok"] =
+            DesktopSense.EvaluateUniqueTextNodeCandidate("这里的原文标记需要复核。", wvNodes, view, comp, out var a2r, out var a2reason)
+            && a2r.Count == 1 && a2r[0].Left == 98 && a2r[0].Right == 314 && a2r[0].Top == 213 && a2reason == "";
+
+        // A2b. Real WebView2 <strong> where immediate parent differs, same blockKey, exact tight horizontal gap (0px)
+        var wvDiffParent = new[]
+        {
+            new DesktopSense.QuoteTextNode("这里的", new() { Left = 98, Top = 213, Right = 152, Bottom = 235 }, false, "p-wv", "blk-p"),
+            new DesktopSense.QuoteTextNode("原文标记", new() { Left = 152, Top = 213, Right = 224, Bottom = 235 }, false, "strong-1", "blk-p"),
+            new DesktopSense.QuoteTextNode("需要复核。", new() { Left = 224, Top = 213, Right = 314, Bottom = 235 }, false, "p-wv", "blk-p"),
+        };
+        checks["quote_real_webview2_strong_diff_parent_same_block_ok"] =
+            DesktopSense.EvaluateUniqueTextNodeCandidate("这里的原文标记需要复核。", wvDiffParent, view, comp, out var a2br, out var a2breason)
+            && a2br.Count == 1 && a2br[0].Left == 98 && a2br[0].Right == 314 && a2br[0].Top == 213 && a2breason == "";
+
+        // A2c. Mixed duplicate (1 intact + 1 diff-parent same-block tight <strong>) MUST reject as ambiguous
+        var wvMixedDup = new[]
+        {
+            new DesktopSense.QuoteTextNode("这里的原文标记需要复核。", new() { Left = 98, Top = 160, Right = 314, Bottom = 182 }, false, "p-1", "blk-1"),
+            new DesktopSense.QuoteTextNode("这里的", new() { Left = 98, Top = 213, Right = 152, Bottom = 235 }, false, "p-2", "blk-2"),
+            new DesktopSense.QuoteTextNode("原文标记", new() { Left = 152, Top = 213, Right = 224, Bottom = 235 }, false, "strong-2", "blk-2"),
+            new DesktopSense.QuoteTextNode("需要复核。", new() { Left = 224, Top = 213, Right = 314, Bottom = 235 }, false, "p-2", "blk-2"),
+        };
+        // Same-block different-parent with loose gap (16px) MUST NOT splice
+        var wvLooseGap = new[]
+        {
+            new DesktopSense.QuoteTextNode("这里的", new() { Left = 98, Top = 213, Right = 152, Bottom = 235 }, false, "col-1", "blk-row"),
+            new DesktopSense.QuoteTextNode("原文标记", new() { Left = 168, Top = 213, Right = 240, Bottom = 235 }, false, "col-2", "blk-row"),
+        };
+        checks["quote_reject_mixed_dup_and_loose_gap_ok"] =
+            !DesktopSense.EvaluateUniqueTextNodeCandidate("这里的原文标记需要复核。", wvMixedDup, view, comp, out _, out var a2cr1) && a2cr1 == "ambiguous"
+            && !DesktopSense.EvaluateUniqueTextNodeCandidate("这里的原文标记", wvLooseGap, view, comp, out _, out var a2cr2) && a2cr2 == "not_found";
+
+        // A3. Real log deb6711b21 counterexample: inline <code> split across 3 nodes
+        var codeNodes = new[]
+        {
+            new DesktopSense.QuoteTextNode("检索 ", new() { Left = 100, Top = 300, Right = 140, Bottom = 322 }, false, "p-deb", "p-deb"),
+            new DesktopSense.QuoteTextNode("judge", new() { Left = 140, Top = 300, Right = 190, Bottom = 322 }, false, "p-deb", "p-deb"),
+            new DesktopSense.QuoteTextNode(" 命中 8 个选项", new() { Left = 190, Top = 300, Right = 320, Bottom = 322 }, false, "p-deb", "p-deb"),
+        };
+        checks["quote_inline_code_split_ok"] =
+            DesktopSense.EvaluateUniqueTextNodeCandidate("检索 judge 命中 8 个选项", codeNodes, view, comp, out var a3r, out var a3reason)
+            && a3r.Count == 1 && a3r[0].Left == 100 && a3r[0].Right == 320 && a3reason == "";
+
+        // A4. Reject cross-line splicing even under same parent (defeats sibling <div>跨段开头</div><div>跨段结尾</div> false match)
+        var siblingDivNodes = new[]
+        {
+            new DesktopSense.QuoteTextNode("跨段开头", new() { Left = 100, Top = 179, Right = 210, Bottom = 205 }, false, "p-div", "p-div"),
+            new DesktopSense.QuoteTextNode("跨段结尾", new() { Left = 100, Top = 213, Right = 210, Bottom = 239 }, false, "p-div", "p-div"),
+        };
+        checks["quote_reject_cross_line_sibling_div_ok"] =
+            !DesktopSense.EvaluateUniqueTextNodeCandidate("跨段开头跨段结尾", siblingDivNodes, view, comp, out _, out var a4reason)
+            && a4reason == "not_found";
+
+        // A5. High-DPI 150% normal multi-line paragraph height=190px
+        var dpiNodes = new[]
+        {
+            new DesktopSense.QuoteTextNode("这是一段高DPI下四到五行折行显示的正常回复正文内容，高度约为190像素。", new() { Left = 100, Top = 260, Right = 620, Bottom = 450 }, false, "p-dpi", "p-dpi"),
+        };
+        checks["quote_hidpi_190px_paragraph_ok"] =
+            DesktopSense.EvaluateUniqueTextNodeCandidate("这是一段高DPI下四到五行折行显示的正常回复正文内容，高度约为190像素。", dpiNodes, view, comp, out var a5r, out var a5reason)
+            && a5r.Count == 1 && a5reason == "";
+
+        // A6. Reject cross-paragraph splicing
+        var crossParaNodes = new[]
+        {
+            new DesktopSense.QuoteTextNode("这里的", new() { Left = 98, Top = 213, Right = 152, Bottom = 235 }, false, "p-1", "p-1"),
+            new DesktopSense.QuoteTextNode("原文标记", new() { Left = 152, Top = 213, Right = 224, Bottom = 235 }, false, "p-2", "p-2"),
+        };
+        checks["quote_reject_cross_paragraph_ok"] =
+            !DesktopSense.EvaluateUniqueTextNodeCandidate("这里的原文标记", crossParaNodes, view, comp, out _, out var a6reason)
+            && a6reason == "not_found";
+
+        // A7. Reject duplicates (same node twice, two locations, single + inline split)
+        var dupMixed = new[]
+        {
+            new DesktopSense.QuoteTextNode("这里的原文标记需要复核。", new() { Left = 100, Top = 180, Right = 320, Bottom = 202 }, false, "p-a", "p-a"),
+            new DesktopSense.QuoteTextNode("这里的", new() { Left = 100, Top = 240, Right = 154, Bottom = 262 }, false, "p-b", "p-b"),
+            new DesktopSense.QuoteTextNode("原文标记", new() { Left = 154, Top = 240, Right = 226, Bottom = 262 }, false, "p-b", "p-b"),
+            new DesktopSense.QuoteTextNode("需要复核。", new() { Left = 226, Top = 240, Right = 316, Bottom = 262 }, false, "p-b", "p-b"),
+        };
+        var dupSameNode = new[]
+        {
+            new DesktopSense.QuoteTextNode("重复原文。中间。重复原文。", new() { Left = 100, Top = 180, Right = 400, Bottom = 202 }, false, "p-s", "p-s"),
+        };
+        checks["quote_reject_ambiguous_ok"] =
+            !DesktopSense.EvaluateUniqueTextNodeCandidate("这里的原文标记需要复核。", dupMixed, view, comp, out _, out var a7r1) && a7r1 == "ambiguous"
+            && !DesktopSense.EvaluateUniqueTextNodeCandidate("重复原文", dupSameNode, view, comp, out _, out var a7r2) && a7r2 == "ambiguous";
+
+        // A8. Reject in-composer inline split
+        var compNodes = new[]
+        {
+            new DesktopSense.QuoteTextNode("草稿里的", new() { Left = 240, Top = 900, Right = 310, Bottom = 922 }, false, "p-c", "p-c"),
+            new DesktopSense.QuoteTextNode("原文标记", new() { Left = 310, Top = 900, Right = 382, Bottom = 922 }, false, "p-c", "p-c"),
+        };
+        checks["quote_reject_in_composer_ok"] =
+            !DesktopSense.EvaluateUniqueTextNodeCandidate("草稿里的原文标记", compNodes, view, comp, out _, out var a8reason)
+            && a8reason == "in_composer";
+
+        // A9. Reject offscreen & out-of-viewport
+        var offNodes = new[]
+        {
+            new DesktopSense.QuoteTextNode("离屏句子第一段", new() { Left = 100, Top = 200, Right = 260, Bottom = 222 }, true, "p-o", "p-o"),
+            new DesktopSense.QuoteTextNode("第二段", new() { Left = 260, Top = 200, Right = 320, Bottom = 222 }, true, "p-o", "p-o"),
+            new DesktopSense.QuoteTextNode("滚出屏幕外的段落", new() { Left = 100, Top = 1500, Right = 320, Bottom = 1522 }, false, "p-o2", "p-o2"),
+        };
+        checks["quote_reject_offscreen_ok"] =
+            !DesktopSense.EvaluateUniqueTextNodeCandidate("离屏句子第一段第二段", offNodes, view, comp, out _, out var a9r1) && a9r1 == "offscreen"
+            && !DesktopSense.EvaluateUniqueTextNodeCandidate("滚出屏幕外的段落", offNodes, view, comp, out _, out var a9r2) && a9r2 == "offscreen";
+
+        // A10. Scroll drift debounce (380ms continuous stability)
+        List<OverlayWindow.NativeRect>? pend = null;
+        DateTime? since = null;
+        var t0 = new DateTime(2026, 12, 24, 7, 45, 0, DateTimeKind.Utc);
+        var sr1 = new[] { new OverlayWindow.NativeRect { Left = 100, Top = 213, Right = 314, Bottom = 235 } };
+        var sr2 = new[] { new OverlayWindow.NativeRect { Left = 100, Top = 245, Right = 314, Bottom = 267 } };
+        checks["quote_scroll_debounce_ok"] =
+            !StepHiddenQuoteStability(true, sr1, ref pend, ref since, t0)
+            && !StepHiddenQuoteStability(true, sr2, ref pend, ref since, t0.AddMilliseconds(350))
+            && !StepHiddenQuoteStability(true, sr2, ref pend, ref since, t0.AddMilliseconds(600))
+            && StepHiddenQuoteStability(true, sr2, ref pend, ref since, t0.AddMilliseconds(750));
+
+        // B1. 81-char AGY append: fast (1 resolve, <150ms), option A direct overwrite, undoable
+        const string extra81 = "就按推荐方案改后台启动脚本并冷启复核一次，保留一键切回开启的参数；不过文档和结论别写“彻底省心”或覆盖全部悬停截图，按这次实测过的提示框和截图工具如实写范围就行。";
+        var b1 = new FakeDraftBridge("原稿第一句。");
+        b1.OnPaste = pasted => b1.EditorText = b1.EditorText + pasted;
+        var swB1 = Stopwatch.StartNew();
+        var ch1 = b1.Apply(b1.BaseAnchor, IntPtr.Zero, extra81, null, CancellationToken.None, "append");
+        swB1.Stop();
+        checks["write_81char_fast_option_a_ok"] =
+            ch1 != null
+            && b1.ResolveHookCount == 1
+            && swB1.ElapsedMilliseconds < 150
+            && b1.PasteDispatchCount == 1
+            && b1.UnicodeDispatchCount == 0
+            && b1.ClipText == "\n" + extra81
+            && b1.InternalClipCallbackCount == 1
+            && b1.LastProofResult.Status == ProofStatus.Confirmed
+            && b1.EditorText == "原稿第一句。\n" + extra81;
+        details["write_81char_elapsed_ms"] = swB1.ElapsedMilliseconds;
+        details["write_81char_resolve_count"] = b1.ResolveHookCount;
+
+        // B2. Single-frame TextPattern/ValuePattern desync tolerated without false failure
+        var b2 = new FakeDraftBridge("原有草稿");
+        b2.OnPaste = pasted => { b2.EditorText = b2.EditorText + pasted; b2.DocTextOverride = "原有草稿"; };
+        var ch2 = b2.Apply(b2.BaseAnchor, IntPtr.Zero, "追加一句", null, CancellationToken.None, "append");
+        checks["write_single_frame_desync_ok"] =
+            ch2 != null && b2.LastProofResult.Status == ProofStatus.Confirmed && b2.PasteDispatchCount == 1;
+
+        // B3. External clipboard sequence change before Ctrl+V -> abort safely without pasting wrong text
+        var b3 = new FakeDraftBridge("原有草稿");
+        b3.ExternalClipboardChangeOnWrite = true;
+        var ch3 = b3.Apply(b3.BaseAnchor, IntPtr.Zero, "追加内容", null, CancellationToken.None, "append");
+        checks["write_external_seq_change_abort_ok"] =
+            ch3 == null && b3.PasteDispatchCount == 0 && b3.ClipText == "外部变化";
+
+        // B4. Clipboard write unavailable (before Ctrl+V dispatched) -> clean Unicode fallback
+        var b4 = new FakeDraftBridge("原有草稿");
+        b4.ClipboardWriteShouldFail = true;
+        b4.OnUnicode = txt => b4.EditorText = b4.EditorText + txt;
+        var ch4 = b4.Apply(b4.BaseAnchor, IntPtr.Zero, "直输追加", null, CancellationToken.None, "append");
+        checks["write_clip_busy_unicode_fallback_ok"] =
+            ch4 != null && b4.PasteDispatchCount == 0 && b4.UnicodeDispatchCount == 1;
+
+        // B5. Dispatched Ctrl+V then editor instantly cleared (like 15:25:07 Enter send) -> NO blind resend!
+        var b5 = new FakeDraftBridge("原有草稿");
+        b5.OnPaste = pasted =>
+        {
+            b5.EnqueueVerifyRead(() => "原有草稿" + pasted);
+            b5.EnqueueVerifyRead(() => ""); // user pressed Enter!
+        };
+        string b5Reason = "";
+        var ch5 = b5.Apply(b5.BaseAnchor, IntPtr.Zero, extra81, null, CancellationToken.None, "append", onReason: r => b5Reason = r);
+        checks["write_sent_cleared_no_resend_ok"] =
+            ch5 == null && b5.PasteDispatchCount == 1 && b5.UnicodeDispatchCount == 0
+            && b5.LastProofResult.Status == ProofStatus.ChangedUnexpectedly
+            && b5.LastProofResult.SawExpectedOnce;
+        details["b5_reason"] = b5Reason;
+
+        // B6. Paste truly not applied (reads unchanged every time) -> ok=false, NotApplied, no resend!
+        var b6 = new FakeDraftBridge("原有草稿");
+        b6.OnPaste = _ => { };
+        var ch6 = b6.Apply(b6.BaseAnchor, IntPtr.Zero, "未落盘建议", null, CancellationToken.None, "append");
+        checks["write_not_applied_no_false_ok"] =
+            ch6 == null && b6.PasteDispatchCount == 1 && b6.UnicodeDispatchCount == 0
+            && b6.LastProofResult.Status == ProofStatus.NotApplied;
+
+        // B7. HARD COUNTEREXAMPLE: Editor replaced entire original draft with ONLY the suggestion -> REJECT!
+        var b7 = new FakeDraftBridge("必须保留的原稿内容");
+        b7.OnPaste = pasted => b7.EditorText = pasted.TrimStart('\n');
+        var ch7 = b7.Apply(b7.BaseAnchor, IntPtr.Zero, "只剩建议了", null, CancellationToken.None, "append");
+        checks["write_reject_replaced_original_ok"] =
+            ch7 == null && b7.PasteDispatchCount == 1 && b7.UnicodeDispatchCount == 0
+            && b7.LastProofResult.Status == ProofStatus.ChangedUnexpectedly;
+
+        // B8. HARD COUNTEREXAMPLE: Suggestion inserted TWICE -> REJECT!
+        var b8 = new FakeDraftBridge("必须保留的原稿内容");
+        b8.OnPaste = pasted => b8.EditorText = b8.EditorText + pasted + pasted;
+        var ch8 = b8.Apply(b8.BaseAnchor, IntPtr.Zero, "重复一次", null, CancellationToken.None, "append");
+        checks["write_reject_duplicated_ok"] =
+            ch8 == null && b8.PasteDispatchCount == 1 && b8.UnicodeDispatchCount == 0
+            && b8.LastProofResult.Status == ProofStatus.ChangedUnexpectedly;
+
+        // B9. HARD COUNTEREXAMPLE: Suggestion inserted in WRONG position (prepended before original) -> REJECT!
+        var b9 = new FakeDraftBridge("必须保留的原稿内容");
+        b9.OnPaste = pasted => b9.EditorText = pasted.TrimStart('\n') + "\n" + b9.EditorText;
+        var ch9 = b9.Apply(b9.BaseAnchor, IntPtr.Zero, "写错位置", null, CancellationToken.None, "append");
+        checks["write_reject_wrong_position_ok"] =
+            ch9 == null && b9.PasteDispatchCount == 1 && b9.UnicodeDispatchCount == 0
+            && b9.LastProofResult.Status == ProofStatus.ChangedUnexpectedly;
+
+        // B10. Guards: IME active / left window / draft edited before write -> reject with 0 clipboard writes
+        var b10a = new FakeDraftBridge("原稿"); b10a.ImeActive = true;
+        var b10b = new FakeDraftBridge("原稿"); b10b.InTargetWindow = false;
+        var b10c = new FakeDraftBridge("原稿");
+        var staleAnchor = b10c.BaseAnchor with { Text = "旧原稿" };
+        checks["write_safety_guards_ok"] =
+            b10a.Apply(b10a.BaseAnchor, IntPtr.Zero, "测试", null, CancellationToken.None) == null && b10a.ClipboardWriteCount == 0
+            && b10b.Apply(b10b.BaseAnchor, IntPtr.Zero, "测试", null, CancellationToken.None) == null && b10b.ClipboardWriteCount == 0
+            && b10c.Apply(staleAnchor, IntPtr.Zero, "测试", null, CancellationToken.None) == null && b10c.ClipboardWriteCount == 0;
+
+        // B11. Rich insertion strict check: preserves original & rejects dropped/duplicated/wrong-pos
+        checks["write_strict_rich_helper_ok"] =
+            DraftBridge.MatchesStrictRichInsertion("原稿\uFFFC", "原稿\uFFFC\n新增建议", "新增建议")
+            && !DraftBridge.MatchesStrictRichInsertion("原稿\uFFFC", "新增建议", "新增建议")
+            && !DraftBridge.MatchesStrictRichInsertion("原稿\uFFFC", "原稿\uFFFC\n新增建议\n新增建议", "新增建议")
+            && !DraftBridge.MatchesStrictRichInsertion("原稿\uFFFC", "新增建议\n原稿\uFFFC", "新增建议");
+
+        // B12. Apply -> Undo round-trip + reject undo after user continued editing
+        var b12 = new FakeDraftBridge("初始草稿");
+        b12.OnPaste = pasted => b12.EditorText = b12.EditorText + pasted;
+        var applied = b12.Apply(b12.BaseAnchor, IntPtr.Zero, "可撤回建议", null, CancellationToken.None, "append");
+        b12.OnUndo = () => b12.EditorText = "初始草稿";
+        var undone = applied != null ? b12.Apply(applied.Next, IntPtr.Zero, "", applied, CancellationToken.None) : null;
+        var b12Edited = new FakeDraftBridge("初始草稿\n可撤回建议用户继续写了");
+        var undoRejected = applied != null ? b12Edited.Apply(applied.Next, IntPtr.Zero, "", applied, CancellationToken.None) : null;
+        checks["write_undo_roundtrip_and_guard_ok"] =
+            applied != null && undone != null && b12.EditorText == "初始草稿" && b12.UndoDispatchCount == 1
+            && undoRejected == null && b12Edited.UndoDispatchCount == 0;
+
+        // C1. Embedded tray icon resource loads cleanly at system small-icon DPI size
+        var (loadedIcon, iconOwned, iconSource) = LoadTrayIcon();
+        try
+        {
+            checks["tray_icon_embedded_resource"] =
+                (iconSource == "embedded_ico" || iconSource == "exe_associated" || iconSource == "system_default") && loadedIcon.Width > 0 && loadedIcon.Height > 0;
+            details["tray_icon_source"] = iconSource;
+            details["tray_icon_size"] = $"{loadedIcon.Width}x{loadedIcon.Height}";
+        }
+        finally
+        {
+            if (iconOwned) loadedIcon.Dispose();
+        }
+
+        bool allOk = checks.Values.All(v => v);
+        var result = new Dictionary<string, object?>
+        {
+            ["all_ok"] = allOk,
+            ["passed"] = checks.Values.Count(v => v),
+            ["total"] = checks.Count,
+            ["checks"] = checks,
+            ["details"] = details,
+        };
+        return result;
     }
 }

@@ -2,14 +2,31 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+_TEST_LOG_DIR = tempfile.TemporaryDirectory(prefix='slv2-mirror-log-')
+_ORIG_LOG_ENV = os.environ.get('SECONDLOOK_LOG_DIR')
+os.environ['SECONDLOOK_LOG_DIR'] = _TEST_LOG_DIR.name
+
+
+def _cleanup_test_log_dir() -> None:
+    if _ORIG_LOG_ENV is None:
+        os.environ.pop('SECONDLOOK_LOG_DIR', None)
+    else:
+        os.environ['SECONDLOOK_LOG_DIR'] = _ORIG_LOG_ENV
+    _TEST_LOG_DIR.cleanup()
+
+
+atexit.register(_cleanup_test_log_dir)
 
 CORE_DIR = Path(__file__).resolve().parents[1] / 'core'
 if str(CORE_DIR) not in sys.path:
@@ -93,6 +110,29 @@ class RemoteMirrorTests(unittest.TestCase):
         m3 = remote_mirror.match_snapshot_session(snap, 'AGY', long_title[:50])
         self.assertIsNotNone(m3)
         self.assertEqual(m3['id'], 'sid-1')
+
+    def test_02b_match_snapshot_session_codex_markdown_normalized(self) -> None:
+        snap = {
+            'sessions': {
+                'agy-1': {
+                    'id': 'agy-1',
+                    'platform': 'AGY',
+                    'title': '你将作为 AI Core Studio 的前端与交互主设计师，与后端/桌面壳侧（AGY）并行协作，打造一款精致…',
+                    'updated_at': 300.0,
+                },
+                'cdx-1': {
+                    'id': 'cdx-1',
+                    'platform': 'Codex',
+                    'title': '你将作为 **AI Core Studio** 的前端与交互主设计师，与后端/桌面壳侧（AGY）并行协作，打造一款精致…',
+                    'updated_at': 200.0,
+                },
+            }
+        }
+        plain_query = '你将作为 AI Core Studio 的前端与交互主设计师，与后端/桌面壳侧（AGY）并行协作，打造一款精致…'
+        matched = remote_mirror.match_snapshot_session(snap, 'Codex', plain_query)
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched['id'], 'cdx-1')
+        self.assertEqual(matched['platform'], 'Codex')
 
     def test_03_server_subprocess_streams_initial_and_live_updates_and_writes_watch_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -205,7 +245,7 @@ class RemoteMirrorTests(unittest.TestCase):
                 # 2. 收到远端快照 -> 前端直接看到 remote=True 与卡片，但本地 store 与 nudge 完全干净
                 eng._on_mirror_event({
                     'kind': 'snapshot',
-                    'host': 'PEER-HOST-A',
+                    'host': 'CHINAMI-FFF2OVT',
                     'query_title': 'Office Task A',
                     'found': True,
                     'session': {
@@ -253,11 +293,11 @@ class RemoteMirrorTests(unittest.TestCase):
                 asyncio.run(eng.bind_snapshot({'platform': 'AGY', 'title': 'Office Task B', 'text': ''}))
                 self.assertEqual(fake_cli.watched[-1], ('AGY', 'Office Task B'))
                 eng._on_mirror_event({
-                    'kind': 'snapshot', 'host': 'PEER-HOST-A', 'query_title': 'Office Task A',
+                    'kind': 'snapshot', 'host': 'CHINAMI-FFF2OVT', 'query_title': 'Office Task A',
                     'found': True, 'session': {'id': '22222222-2222-2222-2222-222222222222', 'platform': 'AGY', 'title': 'Office Task A', 'opinions': []},
                 })
                 eng._on_mirror_event({
-                    'kind': 'snapshot', 'host': 'PEER-HOST-A', 'query_title': 'Office Task B',
+                    'kind': 'snapshot', 'host': 'CHINAMI-FFF2OVT', 'query_title': 'Office Task B',
                     'found': True, 'session': {'id': '33333333-3333-3333-3333-333333333333', 'platform': 'AGY', 'title': 'Office Task B', 'focus_label': '观察 B', 'opinions': []},
                 })
                 asyncio.run(eng.poll_tick())
@@ -315,6 +355,88 @@ class RemoteMirrorTests(unittest.TestCase):
                 live = remote_mirror.read_json_safe(remote_mirror.mirror_live_path(mirror_dir))
                 self.assertIsNotNone(live)
                 self.assertIn('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', live['sessions'])
+            finally:
+                locator.match_live_thread = orig_match
+
+    def test_06_companion_engine_codex_remote_mirror_and_new_chat_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            emitted: list[dict] = []
+            fake_cli = _FakeMirrorClient()
+            eng = companion.CompanionEngine(
+                emitted.append,
+                nudge_dir=base / 'nudge',
+                discussions_dir=base / 'disc',
+                mirror_data_dir=base / 'mirror',
+                enable_remote_mirror=True,
+                mirror_client=fake_cli,
+            )
+            orig_match = locator.match_live_thread
+            local_tr = base / 'local_cdx.jsonl'
+            local_tr.write_text('', encoding='utf-8')
+
+            def _fake_match(prov: str, title: str, profile=None):
+                if prov == 'Codex' and title == 'Local Codex Chat':
+                    return {
+                        'provider': 'Codex',
+                        'id': 'cccccccc-cccc-cccc-cccc-cccccccccccc',
+                        'title': title,
+                        'path': str(local_tr),
+                        'cwd': str(base),
+                        'model': 'codex-alpha',
+                        'profile': '.codex',
+                    }
+                return None
+
+            locator.match_live_thread = _fake_match
+            try:
+                # 1. Codex NEW_CHAT placeholders must never trigger remote mirror watch
+                for placeholder in ('新聊天', 'New thread', 'New chat'):
+                    asyncio.run(eng.bind_snapshot({'platform': 'Codex', 'title': placeholder, 'text': ''}))
+                self.assertEqual(fake_cli.watched, [])
+
+                # 2. Remote Codex title missing locally starts mirror watch and renders mirrored state
+                remote_title = 'Office Codex Task Alpha'
+                asyncio.run(eng.bind_snapshot({'platform': 'Codex', 'title': remote_title, 'text': ''}))
+                self.assertEqual(fake_cli.watched, [('Codex', remote_title)])
+                eng._on_mirror_event({
+                    'kind': 'snapshot',
+                    'host': 'OFFICE-PC',
+                    'query_title': remote_title,
+                    'found': True,
+                    'session': {
+                        'id': 'dddddddd-dddd-dddd-dddd-dddddddddddd',
+                        'platform': 'Codex',
+                        'title': remote_title,
+                        'focus_label': '检查 Codex 远端进度',
+                        'thinking': False,
+                        'turn_id': 'cdx-7',
+                        'opinions': [{
+                            'opinion_id': 'opCdx', 'track': 'observe', 'origin': 'main', 'audience': 'user',
+                            'turn_id': 'cdx-7', 'priority': 'normal', 'stance': 'diverge', 'revision': 'rev99999',
+                            'summary': '远端 Codex 建议', 'lead': '先复测再提交', 'body': '细节',
+                            'quotes': [], 'anchor_rect': None, 'draft_phrasing': '', 'suggested_append': '',
+                            'can_adopt': False, 'updated_at': 200.0,
+                        }],
+                    },
+                })
+                asyncio.run(eng.poll_tick())
+                st = eng.snapshot_state()
+                self.assertTrue(st['session']['bound'])
+                self.assertTrue(st['session']['remote'])
+                self.assertEqual(st['session']['platform'], 'Codex')
+                self.assertEqual(st['session']['id'], 'dddddddd-dddd-dddd-dddd-dddddddddddd')
+                self.assertEqual(st['status']['focus_label'], '远端镜像 · 检查 Codex 远端进度')
+                self.assertEqual(len(st['opinions']), 1)
+
+                # 3. Switching back to local Codex session exits mirror and pauses client
+                paused_before = fake_cli.paused_count
+                asyncio.run(eng.bind_snapshot({'platform': 'Codex', 'title': 'Local Codex Chat', 'text': ''}))
+                self.assertEqual(fake_cli.paused_count, paused_before + 1)
+                st_local = eng.snapshot_state()
+                self.assertTrue(st_local['session']['bound'])
+                self.assertNotIn('remote', st_local['session'])
+                self.assertEqual(st_local['session']['id'], 'cccccccc-cccc-cccc-cccc-cccccccccccc')
             finally:
                 locator.match_live_thread = orig_match
 

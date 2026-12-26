@@ -4,7 +4,7 @@ Design goals:
 - Zero cloud/Drive exposure of Work sessions: live snapshots stay in local %LocalAppData%/SecondLook/mirror-live.json.
 - Zero extra LLM tokens on the viewer machine: mirrors opinions/focus/thinking computed by the peer machine.
 - PTY-safe framing: 100-column wrapped Base64 frames with explicit seq tokens, immune to 220-col terminal wrapping.
-- Lazy lifecycle: starts only when an AGY window title is missing locally; keeps warm 180s on switch-back; cleans up cleanly.
+- Lazy lifecycle: starts only when an AGY or Codex window title is missing locally; keeps warm 180s on switch-back; cleans up cleanly.
 """
 from __future__ import annotations
 
@@ -112,9 +112,7 @@ def extract_frames(captured: str, after_seq: int = -1) -> list[tuple[int, dict]]
     return sorted(by_seq.items(), key=lambda x: x[0])
 
 
-def _title_matches(cand_title: str, target_title: str) -> bool:
-    c = (cand_title or '').strip()
-    t = (target_title or '').strip()
+def _raw_title_matches(c: str, t: str) -> bool:
     if not c or not t:
         return False
     if c == t:
@@ -128,6 +126,23 @@ def _title_matches(cand_title: str, target_title: str) -> bool:
         if len(prefix) >= 12 and c.startswith(prefix):
             return True
     return False
+
+
+def _title_matches(cand_title: str, target_title: str) -> bool:
+    c = (cand_title or '').strip()
+    t = (target_title or '').strip()
+    if _raw_title_matches(c, t):
+        return True
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    try:
+        import locator  # noqa: E402
+        nc = locator.normalize_display_title(c)
+        nt = locator.normalize_display_title(t)
+    except Exception:
+        return False
+    return _raw_title_matches(nc, nt)
 
 
 def match_snapshot_session(snapshot: dict | None, platform: str, title: str) -> dict | None:
@@ -188,7 +203,7 @@ def _fallback_session_from_logs(platform: str, title: str, data_dir: Path) -> di
         sys.path.insert(0, str(here))
     try:
         import locator  # noqa: E402
-        found = locator.match_live_thread(platform, title)
+        found = locator.match_live_thread_for_mirror(platform, title)
     except Exception:
         return None
     if not found:
@@ -699,9 +714,9 @@ class RemoteMirrorClient:
 
         # Launch remote mirror server with a compact, machine-agnostic command
         launch = (
-            '$p=$env:SECONDLOOK_REMOTE_MIRROR_PATH;'
-            'if(-not $p -or -not (Test-Path $p)){$p="$env:LOCALAPPDATA\\SecondLook\\app-v2\\core\\remote_mirror.py"};'
-            'ai-python -I -B -X utf8 $p --serve'
+            '$p="$env:LOCALAPPDATA\\SecondLook\\app-v2\\core\\remote_mirror.py";'
+            'if(Test-Path $p){ai-python -I -B -X utf8 $p --serve}'
+            'else{Write-Output "__SL_MISSING_REMOTE_MIRROR__"}'
         )
         if not self._send_line(launch):
             self._teardown_channel()

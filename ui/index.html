@@ -619,23 +619,19 @@ html.host,html.host body{background:transparent;color-scheme:light}
 #stage #undo:not(.edited) #back{color:#7771a0;background:none;opacity:.82}
 #stage #undo:not(.edited) #back:hover{color:#5149c9}
 @media(max-width:860px){#stage #composer #undo:not(.edited){bottom:10px;right:52px}}
-/* Reserve the focus line before a receipt arrives so the title never jumps. */
-.host #stage #side .by #tapSignal{
- font-size:12px;color:var(--accent);line-height:22px;padding-top:1px;white-space:nowrap
-}
-.host #stage #side .by #tapSignal:not(:empty):before{content:'·';opacity:.75;margin-right:7px}
 .host #stage #side #reading .by.stackFocus{
  display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto auto;
  align-items:start;column-gap:7px;row-gap:1px;padding-right:0;line-height:1.65
 }
-.host #stage #side .by.stackFocus .div{display:none}
+.host #stage #side .by.stackFocus .div{visibility:hidden}
 .host #stage #side .by.stackFocus #tapHistory{grid-row:1;grid-column:2}
 .host #stage #side .by.stackFocus #flow{
  grid-column:1/-1;grid-row:2;padding:0;line-height:1.62;letter-spacing:.01em;text-wrap:pretty
 }
-.host #reading.lightNote #actions,.host #reading.lightNote #passage:not(:has(.headerRest:not(:empty))){display:none!important}
-.host #reading.lightNote #passage>:not(.headerRest){display:none!important}
-.host #reading.lightNote #passage .headerRest{cursor:pointer}
+.host .expanded #stage #side #reading .by{flex-wrap:nowrap}
+.host .expanded #stage #side #reading .by #flow{
+ height:var(--focus-height);overflow:auto;scrollbar-width:none
+}
 .host #stage #side #reading #overview{overflow:clip}
 .host #reading :is(#threadTitle,.headerRest):empty,.host body:not(.talking) #threadTitle{display:none}
 .host #stage #side #threadTitle,.host #stage #side .headerRest{
@@ -646,9 +642,6 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side #focusRest{color:var(--muted);font-size:13px}
 .host #stage #side #overview :is(#flow,#headline,#threadTitle).carry{overflow:clip;max-height:var(--pinned)}
 
-.host #reading.lightNote #headline{cursor:pointer}
-.host #reading.lightNote #threadText:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
-#tapSignal:empty{display:none}
 .host #side #reading.reviewing>:not(#tapLog){display:none!important}
 #tapLog{color:var(--body);font-size:14px;line-height:1.7;overflow-wrap:anywhere;padding-bottom:5px}
 #tapLog .tapTitle{display:flex;align-items:center;justify-content:space-between;font-size:13px;color:var(--muted)}
@@ -656,15 +649,12 @@ html.host,html.host body{background:transparent;color-scheme:light}
 #tapLog details{padding:10px 0;border-top:1px solid color-mix(in srgb,var(--muted) 16%,transparent)}
 #tapLog summary{cursor:pointer;color:var(--letters)}
 #tapLog small{color:var(--muted);font-size:12px;display:block;margin-left:16px}
+#tapLog small.failed{color:var(--letters);font-weight:600}
 #tapLog p{white-space:pre-wrap;margin:7px 0 0 16px}
-.host #stage .passing #flow{color:var(--accent);animation:tapArrive .45s ease-out both}
 /* Keep the focus and silk present through a handover. Only the lines being
    replaced recede. Layout, pointer targets and the native hit mask stay put. */
-.host #stage #reading.finishing :is(#insight,#passage,#actions),
 .host #stage #reading.yielding :is(#insight,#passage,#actions){animation:finishReading .32s ease-in both}
-.host #stage #reading:is(.finishing,.yielding) #tapSignal{animation:finishReading .32s ease-in both}
 @keyframes finishReading{to{opacity:.06}}
-@keyframes tapArrive{from{opacity:0;transform:translateY(5px)}}
 
 /* Discussion shares the observation type and colour scale. Only its transcript scrolls. */
 .host .talking #stage #side #reading:not(.reviewing){
@@ -676,7 +666,7 @@ html.host,html.host body{background:transparent;color-scheme:light}
 }
 .host .talking #stage #side .by :is(.star,.div){margin-top:0}
 .host .talking #stage #side .by #flow{flex:1;line-height:1.6}
-.host .talking #stage #side :is(.qhead,#tapSignal){display:none}
+.host .talking #stage #side .qhead{display:none}
 .host .talking #stage #side #passage{
  display:block;flex:0 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;
  overflow-anchor:none;mask-image:linear-gradient(transparent,#000 var(--fade-in,0px),#000 calc(100% - var(--fade-out,0px)),transparent)
@@ -876,19 +866,18 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side #turnHome .div{margin:0}
 .host #stage #side #turnHome #historyMark{align-self:center}
 .host #stage #side #turnHome .star{margin:0}
-.host #stage #side #tapHistory:not([role]),.host .talking #stage #side #tapHistory{display:none}
-.host #stage #side #tapHistory[role]{
- display:inline-flex;align-items:center;min-height:24px;min-width:21px;justify-content:center;justify-self:end;
- flex:none;color:var(--muted);user-select:none
+.host .talking #stage #side #tapHistory{display:none}
+.host #stage #side #tapHistory{
+ display:inline-flex;align-items:center;height:24px;width:21px;justify-content:center;justify-self:end;
+ margin-left:auto;flex:none;color:var(--muted);user-select:none;cursor:pointer
 }
-.host #stage #side #tapHistory:not(.signalling):after{
+.host #stage #side #tapHistory:not([role]){visibility:hidden}
+.host #stage #side #tapHistory:after{
  content:'';width:12px;height:12px;border-radius:50%;
  background:radial-gradient(circle,currentColor 1px,transparent 2px 4px,currentColor 5px,transparent 6px);
  opacity:.66;transition:transform .22s var(--ease)
 }
-.host #stage #side #tapHistory.unread:after{color:var(--accent);filter:drop-shadow(0 0 3px currentColor)}
 .host #stage #side #tapHistory:is(:hover,:focus-visible):after{transform:scale(1.24)}
-.host #stage #side #tapHistory:is(:hover,:focus-visible) #tapSignal{text-decoration:underline;text-underline-offset:3px}
 
 .host #stage #side #historyMark{display:inline-flex;position:relative;flex:none;width:21px;align-self:flex-start}
 .host #stage #side #turnHome:is(:hover,:focus-visible) .star{filter:drop-shadow(0 0 4px #9185fa)}
@@ -911,7 +900,18 @@ html.host,html.host body{background:transparent;color-scheme:light}
 .host #stage #side .by #clearDiscussion:disabled{color:var(--muted);cursor:default}
 .host #stage #side .by #discussionResult{font-size:12px;line-height:24px;color:var(--quiet-ink);white-space:nowrap}
 .host #discussionResult:empty,.host body:not(.talking) #discussionResult{display:none}
-.host #stage #side #reading #headline[aria-controls]{cursor:auto}
+.host #stage #side #reading #headline[aria-controls]{cursor:pointer}
+.host #stage #side #reading #headline[aria-controls]:after{
+ content:'⌄';display:inline-block;margin-left:.4em;vertical-align:2px;font-size:13px;color:var(--muted)
+}
+.host #stage #side #reading #headline[aria-expanded=true]:after{transform:rotate(180deg)}
+.host body:not(.talking) #stage #side #passage #tip:is(:has([data-append]),[aria-busy=true]){margin-top:28px}
+.host body:not(.talking) #tip [data-append]:after,
+.host body:not(.talking) #tip[aria-busy=true] .phrase:after{
+ content:'＋ 追加到草稿';position:absolute;top:-17px;left:0;white-space:nowrap;
+ color:var(--accent);font-size:12px;font-weight:500
+}
+.host body:not(.talking) #tip[aria-busy=true] .phrase:after{content:'正在追加…'}
 .host #stage #side #reading #headline[aria-controls]:is(:hover,:focus-visible){text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--accent) 36%,transparent);text-underline-offset:4px}
 .host #stage #side #reading.card #actions:has(#meta:empty):has(#other[hidden]):not(:has(>#nextSummary)){display:none}
 .host #stage #side #reading.card #actions #meta:empty{display:none}
@@ -967,10 +967,10 @@ html.host,html.host body{background:transparent;color-scheme:light}
 <aside id="side" aria-label="另想">
 <div id="artboard"><canvas id="silk" aria-hidden="true"></canvas></div>
 <div id="reading" aria-label="另想的实时观察">
-<section id="tapLog" hidden aria-label="本次会话的轻拍"><div class="tapTitle">最近的轻拍<button id="tapBack" type="button">返回</button></div><div id="tapRows"></div></section>
+<section id="tapLog" hidden aria-label="本次会话的轻拍"><div class="tapTitle">本次会话的轻拍<button id="tapBack" type="button">返回</button></div><div id="tapRows"></div></section>
 <div id="pages"><div id="overview">
 <div class="by">
-<button id="turnHome" type="button" aria-controls="dialog askBox" aria-expanded="false"><span id="historyMark" aria-hidden="true"><svg class="star" viewBox="0 0 24 24" fill="currentColor"><path d="M10.6 1.6Q11.9 11.2 21 12.6Q11.9 13.8 10.6 23.6Q9.3 14.1.3 12.6Q9.1 11.2 10.6 1.6"/><path d="M19 0Q19.4 4.2 24 5Q19.6 5.4 19 10Q18.2 5.6 14 5Q18.3 4.4 19 0"/></svg></span><b>另想</b><span class="div"></span></button><span id="flow" aria-live="polite"></span><span id="tapHistory"><span id="tapSignal" role="status"></span></span>
+<button id="turnHome" type="button" aria-controls="dialog askBox" aria-expanded="false"><span id="historyMark" aria-hidden="true"><svg class="star" viewBox="0 0 24 24" fill="currentColor"><path d="M10.6 1.6Q11.9 11.2 21 12.6Q11.9 13.8 10.6 23.6Q9.3 14.1.3 12.6Q9.1 11.2 10.6 1.6"/><path d="M19 0Q19.4 4.2 24 5Q19.6 5.4 19 10Q18.2 5.6 14 5Q18.3 4.4 19 0"/></svg></span><b>另想</b><span class="div"></span></button><span id="flow" aria-live="polite"></span><span id="tapHistory" title="回看轻拍"></span>
 </div>
 <div id="insight"><div id="threadText" tabindex="-1" aria-label="另想的判断和说明" aria-live="polite"><h1 id="headline"></h1><div id="growth"><div id="reason"></div></div></div></div>
 </div><div id="passage"><div id="lead"></div>
@@ -1279,7 +1279,7 @@ function anchorHeader(){
  const keep=Math.min(76,Math.max(42,available*.34));
  const budget=available-keep;
  const extra=byline.offsetHeight-focusLine.offsetHeight;
- pinLines(focusLine,label,budget-extra-(name.textContent?36:0));
+ if(!has('expanded')||label.textContent)pinLines(focusLine,label,budget-extra-(name.textContent?36:0));
  pinLines(name,words,budget-byline.offsetHeight-8)
 }
 function layoutReading(){
@@ -1335,19 +1335,27 @@ function manualRead(event){
 const byline=focusLine.parentElement;
 const measureFocus=document.createElement('canvas').getContext('2d');
 function arrangeFocus(){
- if(!live||!byline.offsetWidth)return;
+ if(!live||has('expanded')||!byline.offsetWidth)return;
  const style=getComputedStyle(focusLine);
  measureFocus.font=style.fontWeight+' '+style.fontSize+' '+style.fontFamily;
  measureFocus.letterSpacing='.2px';
- // Keep room for a late receipt on light notes. A normal card can use the full line.
- const reserved=isLight(N.item)||holdingTap()?204:tapBook?.size?114:96;
+ // The corner control keeps the same footprint when the first note arrives.
+ const reserved=$('#turnHome').offsetWidth+tapTrace.offsetWidth+2*parseFloat(getComputedStyle(byline).columnGap);
  const split=!has('talking')&&(byline.offsetWidth<310||lastStatus.includes('\n')||measureFocus.measureText(lastStatus).width>byline.offsetWidth-reserved);
  byline.classList.toggle('stackFocus',split)
 }
 function statusText(next){
  if(lastStatus===next)return;
  lastStatus=next;
- focusLine.textContent=next;arrangeFocus()
+ focusLine.textContent=next;
+ if(live&&has('expanded')){
+  focusLine.scrollTop=0;
+  if(focusLine.scrollHeight>focusLine.clientHeight+1)focusLine.title=next;
+  else focusLine.removeAttribute('title')
+ }else arrangeFocus();
+ if(live&&N.focus&&next===N.focus&&!N.restoring&&!reduced.matches&&!focusLine.getAnimations().length){
+  focusLine.animate([{opacity:.55},{opacity:1}],{duration:220,easing:'ease-out'})
+ }
 }
 // Suggestions belong to a particular draft, session and decision revision.
 const ghost=$('#ghost'),mirror=$('#mirror');
@@ -1484,7 +1492,7 @@ function retireObservation(talking){
   stopText(prose);prose.replaceChildren();claimed.replaceChildren();headLine.textContent=lead.textContent=continuation='';resetFold();report()
  };
  insight.inert=true;
- if(talking||!headLine.textContent||reduced.matches||live&&(tap?.passing||reading.classList.contains('released'))){clearTimeout(retiring);erase();return}
+ if(talking||!headLine.textContent||reduced.matches||live&&reading.classList.contains('released')){clearTimeout(retiring);erase();return}
  insight.classList.add('receding');retiring=setTimeout(erase,490)
 }
 const lead=$('#lead');
@@ -1512,7 +1520,6 @@ function fitLead(brief){
 }
 function explain(item){
  if(live){
-  if(isLight(item)){lead.textContent=continuation='';return}
   // Only the engine's short lead belongs in the overview. Legacy bodies may lack this prefix.
   const brief=(item.lead||item.reason||'').trim(),full=(item.body||'').trim();
   fitLead(brief===item.summary?'':brief);
@@ -1547,16 +1554,9 @@ function observe(item,focus,thinking,quiet,attending){
  N.thinking=thinking;N.divided=item?.stance==='diverge'&&!quiet;
  c('quiet',quiet&&!talking);c('deliberating',thinking&&!quiet);
  c('contrary',N.divided);c('alight',!!item&&!quiet&&!talking);
- if(live&&lastStatus===focus&&reading.classList.contains('lightNote')!==isLight(item))arrangeFocus();
  statusText(focus);markOther();
  const visible=!!item&&!quiet&&!talking;
- if(live){
-  const light=visible&&isLight(item);
-  reading.classList.toggle('card',visible);
-  reading.classList.toggle('lightNote',light);
-  $('#threadText').setAttribute('aria-label',light?'回看这条提醒':'另想的判断和说明');
-  if(light)$('#threadText').setAttribute('role','button');else $('#threadText').removeAttribute('role')
- }
+ if(live)reading.classList.toggle('card',visible);
  if(visible){
   clearTimeout(retiring);retiring=0;
   const insight=$('#insight');
@@ -1601,7 +1601,13 @@ function step(n){
 function reveal(){s.folded=false;manual=true;updateStatus();touch()}
 function setEvidence(open,highlight=true){
  if(has('expanded')===open)return;
+ // Keep the evidence under the reader's eyes when a longer thought arrives.
+ if(open)focusLine.style.setProperty('--focus-height',focusLine.getBoundingClientRect().height+'px');
  c('expanded',open);c('rest',!open);
+ if(!open){
+  focusLine.removeAttribute('title');
+  arrangeFocus()
+ }
  clearTimeout(restTimer);cancelDwell();stopReading();manualReading=false;
  passage.scrollTop=0;
  if(!open)clearQuote();else if(highlight)requestQuote();
@@ -1610,11 +1616,11 @@ function setEvidence(open,highlight=true){
 function toggleEvidence(){
  if(!tapLog.hidden||has('talking')||!N.item||hostComposing()||paused)return;
  setEvidence(!has('expanded'));
- liveMeta();layoutReading();paintTap();report()
+ liveMeta();layoutReading();syncReading();report()
 }
 function setDetail(open){
  if(live){
-  if(!open&&has('expanded')){setEvidence(false);liveMeta();layoutReading();paintTap()}
+  if(!open&&has('expanded')){setEvidence(false);liveMeta();layoutReading();syncReading()}
   return
  }
  if(has('expanded')!==open)wake(1200);
@@ -1654,7 +1660,6 @@ function retreat(){
  restTimer=setTimeout(()=>{
   if(!has('expanded')||has('talking')||onWords()||quoteZone?.hovered&&quoteZone.id===N.item?.opinion_id)return;
   if(readerEngaged()){retreat();return}
-  if(holdingTap()&&!atReadingEnd()){queueReading();return}
   setDetail(false)
  },1450)
 }
@@ -1669,6 +1674,7 @@ reading.addEventListener('pointerout',e=>{
  if(e.target.closest('#threadText,.by,#other,#meta,#tip')&&!e.relatedTarget?.closest?.('#threadText,.by,#other,#meta,#tip'))retreat()
 });
 function resetReading(){
+ focusLine.removeAttribute('title');
  clearTimeout(retiring);retiring=0;resetFold();
  $('#insight').classList.remove('receding');
  clearTimeout(restTimer);
@@ -1749,7 +1755,7 @@ function markPresence(info){
  }
  const line=info.rects?.at(-1);
  if(!fly||info.reverified||!validRect(line)||!canFly()||!silkPose||!tapLog.hidden||
-    has('talking')||s.folded||tap||flight?.spec.kind==='return')return true;
+    has('talking')||s.folded||flight?.spec.kind==='return')return true;
  const {cx,cy,scaleX,scaleY}=silkPose,box=$('#silk').getBoundingClientRect();
  const left=motion.dx<=0,dir=left?-1:1;
  const inset=Math.min(44*(info.dpi_scale||1),.8*(line.right-line.left));
@@ -1799,14 +1805,8 @@ let quoteZone=null,quoteHover=0,originDwell=0;
 function setQuotePresence(info){
  if(!live||!info||!N.bound||asleep)return;
  if(api?.registerQuoteMark&&!markPresence(info))return;
- if(!tapLog.hidden||tap?.passing||has('talking')||s.folded)return;
+ if(!tapLog.hidden||has('talking')||s.folded)return;
  if(info.session_id&&info.session_id!==JSON.parse(N.key)[1])return;
- if(holdingTap()){
-  if(quoteZone?.id===info.opinion_id&&(!info.hovered||info.scrolling||!info.visible)){
-   quoteZone=null;retreat();paintTap()
-  }
-  return
- }
  const record=ranked().find(o=>o.opinion_id===info.opinion_id);
  if(!record||(info.revision&&record.revision!==info.revision))return;
  const same=quoteZone?.id===record.opinion_id&&quoteZone?.revision===record.revision;
@@ -2127,7 +2127,7 @@ window.addEventListener('resize',()=>{
 
 // WebView2 integration. Session changes invalidate every outstanding interaction.
 const api=window.SecondLookHost;
-const nativeState={socket:null,bound:false,key:'',status:{},records:[],item:null,chosen:'',thoughts:new Map(),
+const nativeState={socket:null,bound:false,remote:false,key:'',status:{},focus:'',records:[],item:null,chosen:'',thoughts:new Map(),
  discussions:[],thread:'',active:new Map(),thinking:false,attention:false,divided:false,pending:null,
  writes:[],received:new Set(),lastEvent:'',lastQuote:'',shown:'',connected:false,selected:null};
 const N=nativeState,meta=$('#meta'),claimed=$('#claimed'),tip=$('#tip');
@@ -2152,7 +2152,7 @@ function restoreImePanel(){
  clearTimeout(ime.returnTimer);
  ime.returnTimer=0;ime.away=false;c('imeAway',false);
  syncMarks();
- showReviewNotice();reportBounds();layoutReading();paintTap();wake(520)
+ showReviewNotice();reportBounds();layoutReading();syncReading();wake(520)
 }
 function syncIme(){
  if(ime.local){
@@ -2167,7 +2167,7 @@ function syncIme(){
    clearQuote();dimSource();spring.tx=spring.ty=0
   }
   c('imeAway',true);
-  reportBounds();paintTap();return
+  reportBounds();syncReading();return
  }
  if(!ime.away||ime.returnTimer)return;
  ime.returnTimer=setTimeout(restoreImePanel,650)
@@ -2225,7 +2225,15 @@ function reportBounds(){
 }
 function sendLive(msg){
  if(ime.local||hostComposing()||!N.connected||N.socket?.readyState!==WebSocket.OPEN)return false;
- N.socket.send(JSON.stringify(msg));return true
+ const payload=JSON.stringify(msg);
+ // UiBridgeServer closes the connection on frames over 4 MiB. Measure
+ // serialized UTF-8, including JSON escapes, before committing the draft.
+ const limit=4*1024*1024;
+ if(payload.length*3>limit&&new TextEncoder().encode(payload).byteLength>limit){
+  notice(msg.type==='ask'?'消息太长，已保留在输入框里，请分段发送':'内容太长，未能发送');
+  return false
+ }
+ N.socket.send(payload);return true
 }
 function reviewNotice(packet){
  const id=N.bound?JSON.parse(N.key)[1]:'unbound';
@@ -2246,7 +2254,7 @@ function showReviewNotice(){
 }
 let toolsFar=null,toolsParked=false,toolRestTimer=0;
 function settleTools(){
- const away=(toolsFar??(has('resting')&&!tapBook?.size))&&!coarse.matches&&!has('talking')&&tapLog.hidden&&
+ const away=(toolsFar??has('resting'))&&!coarse.matches&&!has('talking')&&tapLog.hidden&&
   !$('#side').matches(':focus-within')&&!reading.matches(':hover')&&!silkZone.matches(':hover');
  if(away===has('awayTools'))return;
  clearTimeout(toolRestTimer);
@@ -2292,7 +2300,7 @@ function bindConversation(){
  side.addEventListener('pointerenter',()=>{if(conversation.peek)stopLeave()});
 }
 function canPeek(){
- return !N.item&&!tap&&!has('talking')&&!s.folded&&!paused&&!N.status.quiet&&tapLog.hidden&&
+ return !N.item&&!has('talking')&&!s.folded&&!paused&&!N.status.quiet&&tapLog.hidden&&
   !!N.thread&&!!(question.value||currentDiscussion().length||consultBusy())
 }
 let dragPoint=null;
@@ -2334,10 +2342,18 @@ const other=$('#other'),secondView={
 const secondIdea=['请先按订单号查支付结果，再决定是否重试。','也查一下超时后的支付状态。',/支付|扣款|超时|重试|网关/];
 function draftIdea(){return current===0&&s.alt?secondIdea:ideas[current]}
 // Optional, version-bound delivery information. No inference from ranking, elapsed time or model activity.
-const tapTrace=$('#tapHistory'),tapSignal=$('#tapSignal'),tapLog=$('#tapLog'),tapRows=$('#tapRows');
-const tapLabels={sent:'已向主 AI 发出轻拍',received:'主 AI 已收到提醒',checking:'主 AI 正在核查'};
-const tapBooks=new Map();
-let tapBook=null,tap=null,nudgeTimer=0,reviewTop=null;
+const tapTrace=$('#tapHistory'),tapLog=$('#tapLog'),tapRows=$('#tapRows');
+const tapLabels={
+ queued:'等待发送',sent:'已向主 AI 发出轻拍',received:'主 AI 已收到提醒',checking:'主 AI 正在核查',
+ checked:'主 AI 已核查',verified:'主 AI 已核查'
+};
+const tapFailures={
+ failed:'发送失败',dropped:'已丢弃，未送达',evicted:'队列已满，未送达',
+ undelivered:'未送达',not_delivered:'未送达',expired:'已过期，未送达',error:'投递异常'
+};
+const tapProgress=Object.keys(tapLabels);
+const tapBooks=new Map(),lightStreams=new Map();
+let tapBook=null,reviewTop=null;
 function readingPosition(){
  return {key:readingKey,outer:reading.scrollTop,body:passage.scrollTop,
   expanded:has('expanded'),manual:manualReading}
@@ -2348,22 +2364,14 @@ function restorePosition(mark){
  reading.scrollTop=mark.outer;passage.scrollTop=mark.body;
  softenEdges();queueReading()
 }
-function tapEntry(item){
- return item&&tapBook?.get(versionKey(item))
-}
-function openTapLog(open,target=null){
- if(open)stopInk();
+function openTapLog(open){
  if(open===!tapLog.hidden)return;
  if(open){
-  tapTrace.classList.remove('unread');
+  stopInk();
   reviewTop=readingPosition();
   cancelDwell();clearQuote();clearTimeout(restTimer);
   tapRows.replaceChildren();
-  for(const row of [...tapBook.values()].reverse().filter(r=>r.summary).slice(0,8))addRow(row);
-  if(target){
-   if(!target.node)addRow(target,true);
-   target.node.detail.open=true
-  }
+  for(const row of [...tapBook.values()].reverse())addRow(row);
  }else{
   for(const row of tapBook?.values()||[])delete row.node;
   tapRows.replaceChildren()
@@ -2372,19 +2380,19 @@ function openTapLog(open,target=null){
  tapTrace.setAttribute('aria-expanded',String(open));
  tapTrace.setAttribute('aria-label',open?'返回实时观察':'回看轻拍');
  if(open){
-  reading.scrollTop=0;stopReading();liveMeta();
-  if(target)target.node.detail.scrollIntoView({block:'start',behavior:'instant'})
- }
- else{
+  reading.scrollTop=0;stopReading();liveMeta()
+ }else{
   liveRender();
   restorePosition(reviewTop);reviewTop=null
  }
- paintTap();report()
+ syncReading();report()
 }
 function enableHistory(enabled){
+ if(enabled===tapTrace.hasAttribute('role'))return;
  if(enabled){
   tapTrace.tabIndex=0;tapTrace.setAttribute('role','button');tapTrace.setAttribute('aria-controls','tapLog');
-  tapTrace.setAttribute('aria-label','回看轻拍')
+  tapTrace.setAttribute('aria-label',tapLog.hidden?'回看轻拍':'返回实时观察');
+  tapTrace.setAttribute('aria-expanded',String(!tapLog.hidden))
  }else{
   for(const key of ['tabindex','role','aria-controls','aria-label','aria-expanded'])tapTrace.removeAttribute(key)
  }
@@ -2392,64 +2400,47 @@ function enableHistory(enabled){
 tapTrace.onclick=()=>{if(tapTrace.hasAttribute('role')&&!ime.away)openTapLog(true)};
 tapTrace.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();tapTrace.click()}};
 $('#tapBack').onclick=()=>openTapLog(false);
-function cancelTap(){
- clearTimeout(nudgeTimer);nudgeTimer=0;tap=null;reading.classList.remove('passing','finishing')
-}
 function bindTapBook(key){
  for(const row of tapBook?.values()||[])delete row.node;
  for(const s of lightStreams.values())if(s.row)discardRow(s.row);
- lightStreams.clear();nextLight=null;
- cancelTap();tapLog.hidden=true;reading.classList.remove('reviewing');tapRows.replaceChildren();
- enableHistory(false);tapTrace.classList.remove('unread');
- tapSignal.textContent='';
+ lightStreams.clear();
+ tapLog.hidden=true;reading.classList.remove('reviewing');tapRows.replaceChildren();
+ enableHistory(false);
  tapBook=key?(tapBooks.get(key)||new Map()):null;
  if(tapBook){
   tapBooks.delete(key);tapBooks.set(key,tapBook);
   if(tapBooks.size>12)tapBooks.delete(tapBooks.keys().next().value)
  }
 }
-// A light note is a presentation target, not a delivery receipt. Its row exists
-// before the hook runs. Only version-matched status frames can advance the badge.
+// Internal observations never enter the card queue, including during streaming.
 function isLight(item){return item?.audience==='ai'}
-const lightStreams=new Map();
-let nextLight=null;
-function lightBlocked(item){
- if(asleep||paused||N.status.quiet||s.folded||has('talking')||!tapLog.hidden||has('expanded'))return true;
- const turn=N.status.current_turn_id||item.turn_id;
- if(turn&&item.turn_id&&turn!==item.turn_id)return true;
- const protectedCard=o=>o&&!isLight(o)&&o.track!=='consult'&&(o.origin==='draft'||
-  o.priority==='risk'&&(turn?o.turn_id===turn:o===N.item)&&
-  !N.writes.some(w=>w.source==='opinion'&&w.id===o.opinion_id&&w.revision===o.revision));
- return protectedCard(selectRecord())||ranked().some(o=>o.priority==='risk'&&protectedCard(o))||
-  [...N.thoughts.values()].some(protectedCard)
+function syncHistory(){
+ enableHistory(!!tapBook?.size&&!asleep&&!paused&&!has('quiet')&&!has('talking')&&!s.folded)
 }
-function makeLight(item,row){
- return {ai:true,key:row.key,row,item,focus:N.status.focus_label||'在你身边',remaining:4500,runningSince:null}
-}
-function offerLight(item,row){
- if(lightBlocked(item)){
-  if(tapLog.hidden&&!asleep&&!paused&&!N.status.quiet&&(!N.status.current_turn_id||item.turn_id===N.status.current_turn_id))
-   tapTrace.classList.add('unread');
-  return
- }
- const note=makeLight(item,row);
- if(tap){
-  if(!nextLight||(nextLight.item.updated_at||0)<=(item.updated_at||0))nextLight=note
- }else{
-  clearQuote();quoteZone=null;tap=note
- }
+function updatePhase(row,status){
+ if(!status||status.revision!==row.revision)return;
+ const phase=typeof status.phase==='string'?status.phase.trim():'';
+ const next=tapProgress.indexOf(phase),prev=tapProgress.indexOf(row.phase);
+ // Ignore late progress frames, but surface failures and unfamiliar outcomes.
+ if(next>=0&&next<prev)return;
+ if(Object.hasOwn(tapFailures,row.phase)&&phase==='queued')return;
+ if(row.phase===phase)return;
+ row.phase=phase;updateHistory(row)
 }
 function updateHistory(row){
  if(!row.node)return;
  const {title,badge,body}=row.node;
  if(title.textContent!==row.summary)title.textContent=row.summary;
- const label=tapLabels[row.phase]||'面向主 AI';
+ const failed=Object.hasOwn(tapFailures,row.phase);
+ badge.classList.toggle('failed',failed);
+ const label=failed?tapFailures[row.phase]:row.phase==null?(row.revision?'尚无送达回执':'正在记录'):
+  Object.hasOwn(tapLabels,row.phase)?tapLabels[row.phase]:'状态未知'+(row.phase?'（'+row.phase+'）':'');
  if(badge.textContent!==label)badge.textContent=label;
  if(body.textContent!==row.body)body.textContent=row.body
 }
 function setRowContent(row,item){
  row.summary=item.summary;
- const body=item.body||item.lead||'';
+ const body=[item.lead&&!item.body?.startsWith(item.lead)?item.lead:'',item.body].filter(Boolean).join('\n');
  const quotes=(item.quotes||[]).filter(q=>typeof q==='string'&&q.trim()&&!body.includes(q));
  row.body=[body,...quotes.map(q=>'「'+q+'」')].filter(Boolean).join('\n\n');
  updateHistory(row)
@@ -2462,21 +2453,14 @@ function addRow(row,first=false){
  if(first)tapRows.prepend(detail);else tapRows.append(detail)
 }
 function registerRow(item,key){
- const row={key,opinion_id:item.opinion_id,turn_id:item.turn_id,revision:item.revision,phase:''};
+ const row={key,revision:item.revision};
  setRowContent(row,item);tapBook.set(key,row);
  if(!tapLog.hidden)addRow(row,true);
+ if(tapBook.size===1)syncHistory();
  return row
 }
 function discardRow(row){
  row.node?.detail.remove();delete row.node;tapBook.delete(row.key)
-}
-function syncLight(note,item,row){
- if(!note||note.row!==row)return;
- if(note.item.summary!==item.summary){
-  if(note===tap)pauseLight();
-  note.remaining=4500
- }
- note.item=item;note.key=row.key
 }
 function readLightStream(msg){
  if(!tapBook)return;
@@ -2484,117 +2468,45 @@ function readLightStream(msg){
  let stream=lightStreams.get(id);
  if(!stream&&!msg.delta)return;
  if(!stream){
-  stream={...msg,track:'observe',text:'',previous:N.records.find(o=>o.opinion_id===id)?.revision};
+  stream={turn_id:msg.turn_id,text:''};
   lightStreams.set(id,stream)
  }
  stream.text+=msg.delta||'';stream.done=!!msg.done;
  const cut=stream.text.indexOf('\n');
  const summary=(cut<0?stream.text:stream.text.slice(0,cut)).trim();
  if(!summary)return;
- const item={audience:'ai',opinion_id:id,origin:stream.origin,turn_id:stream.turn_id,priority:stream.priority,
-  track:'observe',summary,body:cut<0?'':stream.text.slice(cut+1).trimStart(),complete:cut>=0||stream.done};
- if(!stream.row){
-  stream.row=registerRow(item,versionKey(item));
-  offerLight(item,stream.row)
- }else{
-  setRowContent(stream.row,item);
-  syncLight(tap,item,stream.row);syncLight(nextLight,item,stream.row)
- }
- if(tap?.row===stream.row){
-  N.item=item;liveRender()
- }else paintTap()
+ const item={opinion_id:id,turn_id:stream.turn_id,summary,body:cut<0?'':stream.text.slice(cut+1).trimStart()};
+ if(stream.row)setRowContent(stream.row,item);
+ else stream.row=registerRow(item,versionKey(item))
 }
-function promoteStream(item){
- const stream=lightStreams.get(item.opinion_id);
- if(!stream||stream.turn_id!==item.turn_id||stream.previous===item.revision&&!stream.done)return null;
- lightStreams.delete(item.opinion_id);
- if(!stream.row)return null;
- const row=stream.row;
- const existing=tapBook.get(versionKey(item));
- if(existing&&existing!==row){
-  if(tap?.row===row)cancelTap();
-  if(nextLight?.row===row)nextLight=null;
-  discardRow(row);
-  return existing
- }
- tapBook.delete(row.key);row.key=versionKey(item);row.revision=item.revision;tapBook.set(row.key,row);
- setRowContent(row,item);
- syncLight(tap,item,row);syncLight(nextLight,item,row);
- return row
-}
-function forgetLightStream(id){
- const stream=lightStreams.get(id);
- if(!stream)return;
- lightStreams.delete(id);
- if(stream.row){
-  if(tap?.row===stream.row)cancelTap();
-  if(nextLight?.row===stream.row)nextLight=null;
-  discardRow(stream.row)
- }
-}
-function currentLight(note){
- const item=note.item;
- return (!N.status.current_turn_id||!item.turn_id||item.turn_id===N.status.current_turn_id)&&
-  (item.revision?N.records.some(o=>isLight(o)&&versionKey(o)===note.key):lightStreams.get(item.opinion_id)?.row===note.row)
-}
-function startNextLight(){
- const next=nextLight;nextLight=null;
- if(next&&currentLight(next)&&!lightBlocked(next.item))tap=next
-}
-function trimHistory(){
- const current=new Set(N.records.map(versionKey));
- const rows=[...tapBook.values()].reverse();
- for(const row of rows.slice(8)){
-  if(tap?.row===row||nextLight?.row===row||row.node?.detail.open)continue;
-  if(current.has(row.key)){
-   row.body=row.summary='';row.node?.detail.remove();delete row.node
-  }else if(![...lightStreams.values()].some(s=>s.row===row))discardRow(row)
- }
-}
-function readTaps(restoring){
+function readTaps(items){
  if(!tapBook)return;
- if(tap&&!tap.ai&&!tap.passing&&!N.records.some(o=>versionKey(o)===tap.key))cancelTap();
- const incoming=[];
- for(const item of N.records){
-  if(item.origin!=='main'||item.track!=='observe'||!item.opinion_id||!item.revision||!item.summary)continue;
-  const status=item.nudge_status,key=versionKey(item);
-  const confirmed=status?.revision===item.revision&&Object.hasOwn(tapLabels,status.phase);
-  if(item.audience==='user'){
-   const pending=lightStreams.get(item.opinion_id);
-   if(pending&&pending.previous!==item.revision)forgetLightStream(item.opinion_id);
-   continue
+ for(const item of items){
+  if(!item.opinion_id||!item.revision||!item.summary)continue;
+  // A user-facing hand-in can also have its own delivery receipt.
+  // Mirror only that revision, without moving it out of the reading queue.
+  if(!isLight(item)&&(item.track!=='observe'||item.origin!=='main'||item.nudge_status?.revision!==item.revision))continue;
+  const key=versionKey(item),stream=isLight(item)&&lightStreams.get(item.opinion_id);
+  let row=tapBook.get(key);
+  // Reuse the open details element. A snapshot of an older revision can
+  // arrive while the replacement is still streaming.
+  if(stream?.row&&stream.turn_id===item.turn_id&&!row){
+   row=stream.row;lightStreams.delete(item.opinion_id);
+   tapBook.delete(row.key);row.key=key;row.revision=item.revision;tapBook.set(key,row);
+   setRowContent(row,item)
   }
-  if(!isLight(item)&&!confirmed)continue;
-  let row=isLight(item)&&promoteStream(item)||tapBook.get(key);
-  if(!row){
-   row=registerRow(item,key);
-   if(isLight(item))incoming.push([item,row]);
-   else if(!restoring&&!tap&&!asleep&&!paused&&!N.status.quiet&&!has('talking')&&!s.folded&&
-    (N.item?.opinion_id===item.opinion_id&&(!N.item.revision||versionKey(N.item)===key)||!N.item&&!N.records.some(o=>o!==item&&o.track==='observe'))){
-    tap={key,row,passing:false}
-   }
-  }
-  if(confirmed&&Object.keys(tapLabels).indexOf(status.phase)>Object.keys(tapLabels).indexOf(row.phase)){
-   row.phase=status.phase;updateHistory(row)
+  if(!row)row=registerRow(item,key);
+  updatePhase(row,item.nudge_status)
+ }
+ for(const [id,stream] of lightStreams){
+  if(stream.done||N.status.current_turn_id&&stream.turn_id&&stream.turn_id!==N.status.current_turn_id){
+   if(stream.row)discardRow(stream.row);
+   lightStreams.delete(id)
   }
  }
- for(const [id,s] of lightStreams){
-  if(s.done||!N.thinking||N.status.current_turn_id&&s.turn_id&&s.turn_id!==N.status.current_turn_id)forgetLightStream(id)
- }
- if(tap?.ai&&!currentLight(tap))cancelTap();
- if(nextLight&&!currentLight(nextLight))nextLight=null;
- if(!tap)startNextLight();
- for(const [item,row] of incoming.sort(([a],[b])=>(b.updated_at||0)-(a.updated_at||0)))offerLight(item,row);
- trimHistory()
-}
-function holdingTap(){
- return !!tap&&!tap.passing&&!!N.item&&versionKey(N.item)===tap.key
 }
 function atReadingEnd(){
  return readingGap()<=1
-}
-function safeToRetire(){
- return holdingTap()&&readyToLeave()
 }
 let readingPress=null;
 function readyToLeave(){
@@ -2628,13 +2540,10 @@ function cancelRecall(){
 function pastReminder(){
  const saved=sequence.saved?.last;
  if(saved&&N.status.current_turn_id&&saved.turn_id!==N.status.current_turn_id)return saved;
- const row=[...(tapBook?.values()||[])].reverse().find(r=>r.summary&&!r.noRecall&&r.revision);
- if(!row)return null;
- return {opinion_id:row.opinion_id,turn_id:row.turn_id,revision:row.revision,summary:row.summary,body:row.body,
-  archived:true,historyLabel:tapLabels[row.phase]||'面向主 AI'}
+ return null
 }
 function lastReminder(){
- if(N.item||tap||!N.connected||!N.bound||paused||has('talking')||s.folded||N.status.quiet||
+ if(N.item||!N.connected||!N.bound||paused||has('talking')||s.folded||N.status.quiet||
     !tapLog.hidden)return null;
  const current=new Map(ranked().map(o=>[versionKey(o),o]));
  for(const key of [...sequence.done].reverse())if(current.has(key))return current.get(key);
@@ -2708,7 +2617,7 @@ function keepReadingDuringStream(stream){
 }
 function nextJudgment(){
  // undefined holds the current card. null is a completed pass, including a single card.
- if(tap||!N.connected||!N.item?.revision||isLight(N.item)||
+ if(!N.connected||!N.item?.revision||isLight(N.item)||
     !reading.classList.contains('card')||!readyToLeave()||N.thoughts.has(N.item.opinion_id))return;
  if(N.item.archived||sequence.done.has(versionKey(N.item))){
   if(!toolsFar&&silkZone.matches(':hover'))return;
@@ -2771,91 +2680,16 @@ function handover(){
  }
  wake(650)
 }
-function pauseLight(){
- if(!tap?.ai)return;
- if(tap.runningSince!=null){
-  tap.remaining=Math.max(0,tap.remaining-performance.now()+tap.runningSince);
-  tap.runningSince=null
- }
- clearTimeout(nudgeTimer);nudgeTimer=0;reading.classList.remove('finishing')
-}
-function timeLight(){
- if(!safeToRetire()||!tap.item.revision&&!tap.item.complete||document.hidden){
-  pauseLight();return
- }
- if(nudgeTimer)return;
- const note=tap;
- // Count actual reading time after the title has settled, excluding all pauses.
- const entering=[...headLine.getAnimations(),...$('#threadText').getAnimations()].filter(a=>a.playState==='running'&&a.effect.getTiming().iterations!==Infinity);
- if(entering.length){
-  if(!note.waiting){
-   note.waiting=true;
-   Promise.allSettled(entering.map(a=>a.finished)).then(()=>{note.waiting=false;if(tap===note)paintTap()})
-  }
-  return
- }
- const finish=()=>{
-  if(tap!==note)return;
-  if(!safeToRetire()||document.hidden){pauseLight();return}
-  cancelTap();startNextLight();selectLiveItem();handover()
- };
- note.runningSince=performance.now();
- nudgeTimer=setTimeout(()=>{
-  if(tap!==note)return;
-  if(reduced.matches||!safeToRetire()){finish();return}
-  reading.classList.add('finishing');nudgeTimer=setTimeout(finish,340)
- },note.remaining)
-}
-function paintTap(){
- paceJudgments();
- const visible=!asleep&&!paused&&!has('quiet')&&!has('talking')&&!s.folded;
- enableHistory(visible&&!!tapBook?.size);
- const label=visible&&tapLog.hidden&&holdingTap()&&tap.row.phase?tapLabels[tap.row.phase]:'';
- if(tapSignal.textContent!==label)tapSignal.textContent=label;
- tapTrace.classList.toggle('signalling',!!label);
- reading.classList.toggle('passing',!!tap?.passing);
- if(tap?.passing)return;
- if(tap?.ai){timeLight();return}
- if(!safeToRetire()){
-  clearTimeout(nudgeTimer);nudgeTimer=0;reading.classList.remove('finishing');return
- }
- if(nudgeTimer)return;
- const visibleText=headLine.textContent+lead.textContent+prose.textContent+tip.textContent;
- const dwell=Math.min(6500,Math.max(2000,visibleText.length*85));
- const finish=()=>{
-  nudgeTimer=0;
-  reading.classList.remove('finishing');
-  if(!safeToRetire())return;
-  tap.passing=true;withdraw();clearQuote();cancelDwell();
-  N.chosen='';N.item=null;reading.scrollTop=0;handover();
-  nudgeTimer=setTimeout(()=>{
-   cancelTap();startNextLight();selectLiveItem();handover();
-   if(N.item)discovery()
-  },1900)
- };
- nudgeTimer=setTimeout(()=>{
-  if(reduced.matches||!safeToRetire()){finish();return}
-  // Fade the actual last lines before resetting the scroll surface for the progress label.
-  reading.classList.add('finishing');
-  nudgeTimer=setTimeout(finish,340)
- },dwell)
+function syncReading(){
+ paceJudgments();syncHistory()
 }
 function selectLiveItem(){
- if(tap?.ai){
-  if(asleep||!tapLog.hidden||!lightBlocked(tap.item)){N.item=tap.item;return}
-  cancelTap()
- }
- if(tap?.passing){N.item=null;return}
- if(tap){
-  const held=N.records.find(item=>versionKey(item)===tap.key);
-  if(held){N.item=held;return}
- }
  N.item=selectRecord();
  const ongoing=[...N.thoughts.values()].find(r=>r.summary);
  if(ongoing&&!keepReadingDuringStream(ongoing)&&(!N.item||ongoing.priority==='risk'||N.item.opinion_id===ongoing.opinion_id||!has('expanded')&&N.item.priority!=='risk'))N.item=ongoing;
 }
 function ranked(){
- const ordered=N.records.filter(o=>o.track!=='consult'&&!isLight(o)&&o.summary&&!tapEntry(o));
+ const ordered=N.records.filter(o=>o.track!=='consult'&&!isLight(o)&&o.summary);
  return ordered.sort((a,b)=>Number(b.priority==='risk')-Number(a.priority==='risk')||
    (Number(b.updated_at)||0)-(Number(a.updated_at)||0))
 }
@@ -2931,7 +2765,7 @@ function visibleJudgments(){
 function markOther(){
  const items=live&&N.item?visibleJudgments():[];
  const enabled=!!N.item&&!N.item.archived&&!isLight(N.item)&&!has('talking')&&!paused&&!has('quiet')&&(live||!has('typing'))&&
-  (live?(!N.thoughts.has(N.item.opinion_id)&&items.length>(holdingTap()?0:1)):current===0&&s.step===2);
+  (live?(!N.thoughts.has(N.item.opinion_id)&&items.length>1):current===0&&s.step===2);
  if(live)previewNext(items,enabled);
  if(other.hidden===enabled)other.hidden=!enabled;
  if(!enabled){clearTimeout(swapDelay);swapLock=false}
@@ -2948,7 +2782,7 @@ function cycleItem(selected=null){
   if(live){
    const target=ranked().find(o=>o.opinion_id===next?.opinion_id);
    if(!target||versionKey(target)!==versionKey(next))return;
-   cancelTap();N.chosen=target.opinion_id;N.item=target;liveRender();requestQuote()
+   N.chosen=target.opinion_id;N.item=target;liveRender();requestQuote()
   }else{
    clearGhost();s.alt=!s.alt;currentOrigin();updateStatus();shine()
   }
@@ -2979,12 +2813,12 @@ function liveReset(keepFocus=false,key=''){
  reviewTop=null;
  clearTimeout(quoteHover);quoteZone=null;
  clearQuote();ambientRisk=false;
- if(N.key)hostDrafts.set(N.key,{text:question.value,thread:N.thread,hadHistory:hasDiscussions()});
+ if(N.key&&!N.remote)hostDrafts.set(N.key,{text:question.value,thread:N.thread,hadHistory:hasDiscussions()});
  if(has('talking')&&!keepFocus&&!conversation.peek&&!conversation.away)api?.focus(false);
  stopLeave();stopJoin();conversation.away=conversation.peek=false;
  $('#threadOrigin').replaceChildren();$('#threadTitle').replaceChildren();
  resetReading();cancelDwell();
- Object.assign(N,{records:[],item:null,chosen:'',pending:null,writes:[],received:new Set(),lastEvent:'',shown:'',divided:false,thread:'',discussions:[],attention:false,thinking:false,selected:null});
+ Object.assign(N,{focus:'',records:[],item:null,chosen:'',pending:null,writes:[],received:new Set(),lastEvent:'',shown:'',divided:false,thread:'',discussions:[],attention:false,thinking:false,selected:null});
  N.thoughts.clear();N.active.clear();motion.glowFor=motion.forkIn=motion.releaseFor=0;
  snap(motion,'dissolve',0);snap(motion,'light',0);
  delete meta.dataset.key;meta.replaceChildren();tip.replaceChildren();claimed.replaceChildren();$('#messages').replaceChildren();
@@ -3163,14 +2997,13 @@ function liveMeta(){
  showEvidence(prose.hidden?'':continuation);
  const canExpand=details&&!hostComposing()&&!paused&&!has('talking')&&!has('quiet');
  if(canExpand){
+  headLine.tabIndex=0;headLine.setAttribute('role','button');
   headLine.setAttribute('aria-controls','reason');
   headLine.setAttribute('aria-expanded',String(!prose.hidden))
  }else{
-  headLine.removeAttribute('aria-controls');headLine.removeAttribute('aria-expanded')
+  headLine.removeAttribute('aria-controls');headLine.removeAttribute('aria-expanded');
+  headLine.removeAttribute('tabindex');headLine.removeAttribute('role')
  }
- if(canExpand||tap?.ai&&holdingTap()){
-  headLine.tabIndex=0;headLine.setAttribute('role','button')
- }else{headLine.removeAttribute('tabindex');headLine.removeAttribute('role')}
  if(controls===meta.dataset.key&&tip.textContent===text)return;
  meta.dataset.key=controls;meta.replaceChildren();
  renderPhrase(text,allowed?t:null,undo);
@@ -3266,7 +3099,7 @@ function syncClearDiscussion(){
  const show=has('talking')&&!conversation.peek&&N.bound&&hasDiscussions()&&!!N.sessionId;
  const busy=!!clearPending||[...clearing.values()].some(r=>r.session===N.sessionId)||
   !N.connected||ime.local||hostComposing()||ime.away||asleep||
-  !!submittedQuestion||N.active.size>0||N.thinking;
+  !!submittedQuestion||N.active.size>0||!!N.status.thinking;
  if(clearConfirm&&(!show||busy||clearConfirm.key!==N.key||clearConfirm.history!==JSON.stringify(N.discussions))){
   clearTimeout(confirmTimer);clearConfirm=null
  }
@@ -3362,7 +3195,7 @@ function currentDiscussion(){
  return N.discussions.find(t=>t.thread_id===N.thread)?.messages||[]
 }
 function consultBusy(){
- return !!submittedQuestion||N.active.has(N.thread)||(N.thinking&&currentDiscussion().at(-1)?.role==='user')
+ return !!submittedQuestion||N.active.has(N.thread)||(N.status.thinking&&currentDiscussion().at(-1)?.role==='user')
 }
 function updateComposer(){
  syncClearDiscussion()
@@ -3407,12 +3240,9 @@ function liveRender(){
  const item=N.item;
  c('paused',paused);c('typing',hostComposing());
  const anchor=item?.quotes?.find(x=>typeof x==='string'&&x.trim())?.trim();
- const keepFocus=item&&lastStatus&&N.shown===item.opinion_id&&
-  (holdingTap()||has('expanded')||item.origin==='draft'&&lightStreams.size);
- const focus=item?.archived?'回看 · '+item.historyLabel:tap?.ai?tap.focus:tap?.passing?tapLabels[tap.row.phase]:keepFocus?lastStatus:
-  !item&&!N.thinking&&N.records.some(tapEntry)?'在你身边':
-  N.thinking&&st.focus_label?st.focus_label:anchor?'核对「'+anchor+'」':st.focus_label||'在你身边';
- const label=!N.connected?'正在连接':paused?'已暂停':st.quiet?'已静默':!N.bound?'等待绑定会话':has('talking')?conversation.focus:s.folded?'已收起':focus;
+ const focus=N.focus||(anchor?'核对「'+anchor+'」':'在你身边');
+ const label=!N.connected?'正在连接':paused?'已暂停':st.quiet?'已静默':!N.bound?'等待绑定会话':
+  has('talking')?N.focus||conversation.focus:s.folded?'已收起':item?.archived?'回看 · '+(N.focus||item.historyLabel):focus;
  if(!has('talking')&&tapLog.hidden){
   const key=JSON.stringify([N.key,item?versionKey(item):label]);
   if(key!==readingKey||hidden)setEvidence(false);
@@ -3420,7 +3250,7 @@ function liveRender(){
  }
  observe(item,label,N.thinking,hidden,N.bound);
  if(has('talking'))renderConsult();
- liveMeta();layoutReading();paintTap();syncResting();report()
+ liveMeta();layoutReading();syncReading();syncResting();report()
 }
 // Compare material judgments, ignoring a revision refresh with the same substance.
 const visits=new Map();
@@ -3440,46 +3270,54 @@ function checkReturn(){
  }
 }
 function liveState(msg){
- const session=msg.session||{},key=session.bound?JSON.stringify([session.platform,session.id]):'';
+ const session=msg.session||{},remote=!!session.bound&&session.remote===true;
+ // A mirrored copy of a local session has no discussion history of its own.
+ const key=session.bound?JSON.stringify(remote?[session.platform,session.id,'remote',session.remote_host]:[session.platform,session.id]):'';
  const changed=N.key!==key;
  N.restoring=changed;
  if(changed){
   if(!asleep)rememberVisible();returnRoom();liveReset(!!msg.status?.ime_composing,key);N.key=key;bindTapBook(key);hostTone='';
   const saved=hostDrafts.get(key);paintTone();question.value=s.q=saved?.text||'';N.thread=saved?.thread||''
  }
+ N.remote=remote;
  N.platform=session.platform;N.sessionId=typeof session.id==='string'?session.id.trim():'';
- N.bound=!!key;N.status=msg.status||{};readEnvironment(N.status);readEnvironment(msg);paused=!!N.status.paused;N.thinking=!!N.status.thinking;
+ N.bound=!!key;N.status=msg.status||{};readEnvironment(N.status);readEnvironment(msg);paused=!!N.status.paused;
+ const focus=N.status.focus_label;
+ if(N.bound&&typeof focus==='string')N.focus=focus.trim()||N.focus;
  ime.snapshot=!!N.status.ime_composing;syncIme();
  const hadHistory=changed?hostDrafts.get(key)?.hadHistory:hasDiscussions();
- N.records=N.bound?msg.opinions||[]:[];N.discussions=N.bound?msg.discussions||[]:[];
+ const opinions=N.bound?msg.opinions||[]:[];
+ const internal=opinions.filter(isLight);
+ N.records=opinions.filter(o=>!isLight(o));N.discussions=N.bound?msg.discussions||[]:[];
+ const hadStream=lightStreams.size>0;
+ readTaps(opinions);
  if((hadHistory||pendingClear())&&Array.isArray(msg.discussions)&&!hasDiscussions())clearedHistory();
  if(submittedQuestion&&currentDiscussion().slice(submittedQuestion.after).some(
     m=>m.role==='user'&&m.content===submittedQuestion.text))submittedQuestion=null;
  const event=msg.last_event,eventKey=JSON.stringify(event||null);
  const last=sequence.saved?.last;
  const withdrawn=eventKey!==N.lastEvent&&['dismissed','retracted'].includes(event?.kind);
- if(withdrawn)for(const row of tapBook?.values()||[])if(row.opinion_id===event.opinion_id)row.noRecall=true;
  if(last&&((withdrawn&&event.opinion_id===last.opinion_id)||
     N.records.some(o=>o.opinion_id===last.opinion_id&&versionKey(o)!==versionKey(last))))sequence.saved.last=null;
- const fresh=!changed&&eventKey!==N.lastEvent&&event?.kind==='opinion';
- const streamed=fresh&&(N.thoughts.has(event.opinion_id)||lightStreams.has(event.opinion_id));
- const lightEvent=fresh&&N.records.some(o=>o.opinion_id===event.opinion_id&&isLight(o));
+ const lightEvent=isLight(event)||internal.some(o=>o.opinion_id===event?.opinion_id);
+ const fresh=!changed&&!lightEvent&&eventKey!==N.lastEvent&&event?.kind==='opinion';
+ const streamed=fresh&&N.thoughts.has(event.opinion_id);
  if(!changed&&eventKey!==N.lastEvent&&event){
   if(event.kind==='retracted'&&event.reason==='self_corrected'&&event.opinion_id===N.item?.opinion_id){
    withdraw()
   }
  }
- if(fresh&&!lightEvent&&(event.priority==='risk'||!has('expanded')))N.chosen='';
+ if(fresh&&(event.priority==='risk'||!has('expanded')))N.chosen='';
  N.lastEvent=eventKey;
- for(const [id,r] of N.thoughts)if(r.done||!N.thinking)N.thoughts.delete(id);
- for(const [id,r] of N.active)if(r.done||!N.thinking)N.active.delete(id);
+ const background=lightEvent||!fresh&&(hadStream||internal.length>0);
+ const settled=!N.status.thinking&&!background;
+ for(const [id,r] of N.thoughts)if(r.done||settled||!N.status.thinking&&N.records.some(o=>o.opinion_id===id))N.thoughts.delete(id);
+ for(const [id,r] of N.active)if(r.done||settled)N.active.delete(id);
+ N.thinking=!!(N.thoughts.size||N.active.size||has('talking')&&N.status.thinking&&consultBusy());
  syncClearDiscussion();
- readTaps(changed);
  const available=new Set(ranked().map(versionKey));
- if(!available.has(sequence.pin)||event?.priority==='risk')sequence.pin='';
- if(paused||N.status.quiet){
-  cancelTap();if(!tapLog.hidden)openTapLog(false)
- }
+ if(!available.has(sequence.pin)||fresh&&event.priority==='risk')sequence.pin='';
+ if((paused||N.status.quiet)&&!tapLog.hidden)openTapLog(false);
  selectLiveItem();
  syncMarks(fresh?event.opinion_id:null);
  if(hostComposing()||N.status.quiet||paused||!N.item||quoteKey&&!quoteKey.includes(JSON.stringify(N.item.revision)))clearQuote();
@@ -3488,11 +3326,20 @@ function liveState(msg){
  if(fresh||N.thinking&&has('idle'))touch();
  liveRender();
  N.restoring=false;
- if(changed){touch();checkReturn()}
+ if(changed){
+  touch();checkReturn();
+  // Refresh hover after the old session's pressed wording leaves the layout.
+  if(N.item&&readerEngaged())requestAnimationFrame(paceJudgments)
+ }
  if(fresh&&event.opinion_id===N.item?.opinion_id&&!N.status.editor_has_text&&!quoteKey)requestQuote(true)
 }
 function liveDelta(msg){
- if(!N.bound||!msg.opinion_id||paused||N.status.quiet)return;
+ if(!N.bound||!msg.opinion_id)return;
+ if(isLight(msg)){
+  if(!msg.turn_id||!N.status.current_turn_id||msg.turn_id===N.status.current_turn_id)readLightStream(msg);
+  return
+ }
+ if(paused||N.status.quiet)return;
  wake();
  if(msg.track==='consult'){
   let r=N.active.get(msg.thread_id);
@@ -3501,15 +3348,6 @@ function liveDelta(msg){
   N.active.set(msg.thread_id,r);renderConsult();return
  }
  if(msg.track!=='observe')return;
- if(isLight(msg)){
-  if(msg.turn_id&&N.status.current_turn_id&&msg.turn_id!==N.status.current_turn_id)return;
-  readLightStream(msg);return
- }
- if(msg.audience==='user'){
-  forgetLightStream(msg.opinion_id);
-  if(tap?.ai&&tap.item.opinion_id===msg.opinion_id)cancelTap();
-  if(nextLight?.item.opinion_id===msg.opinion_id)nextLight=null
- }
  const id=msg.opinion_id,r=N.thoughts.get(id)||{opinion_id:id,turn_id:msg.turn_id,origin:msg.origin,audience:msg.audience,text:'',summary:'',body:'',quotes:[]};
  r.text+=msg.delta||'';r.done=!!msg.done;r.priority=msg.priority;r.stance=msg.stance;
  N.thoughts.set(id,r);
@@ -3519,10 +3357,9 @@ function liveDelta(msg){
  r.summary=(newline<0?r.text:r.text.slice(0,newline)).trim();
  r.body=newline<0?'':r.text.slice(newline+1).trimStart();
  if(!r.summary)return;
- if(tap?.ai&&lightBlocked(tap.item))cancelTap();
- if(tap)return;
  if(keepReadingDuringStream(r))return;
  if(N.item&&N.item.opinion_id!==id&&r.priority!=='risk'&&(N.item.priority==='risk'||has('expanded')))return;
+ N.thinking=true;
  if(first&&!has('talking')){touch();discovery()}
  N.item=r;liveRender()
 }
@@ -3550,12 +3387,11 @@ function liveConsult(peek=false){
  clearTimeout(quoteHover);quoteZone=null;
  if(ime.away)resetIme();
  if(!N.bound||paused){notice(paused?'另想已暂停':'请先绑定会话');api?.focus(false);return}
+ if(N.remote){if(!peek)notice('远端镜像只读，请在原设备上讨论');return}
  if(!tapLog.hidden)openTapLog(false);
- nextLight=null;
- if(tap){cancelTap();selectLiveItem()}
  if(has('talking')){if(!peek)engageConversation();return}
  conversation.peek=peek;conversation.away=false;
- conversation.focus=lastStatus||N.status.focus_label||'在你身边';
+ conversation.focus=lastStatus||N.focus||'在你身边';
  // Both views use the same scroll surface. Remember the card before discussion clears it.
  cardPosition=reading.classList.contains('card')&&!isLight(N.item)&&N.item?.revision?readingPosition():null;
  setDetail(false);s.folded=false;stopReading();manualReading=false;
@@ -3594,7 +3430,7 @@ function liveClose(passive=false){
 function liveAsk(){
  if(ime.local||hostComposing()||pendingClear())return;
  const prompt=question.value.trim();
- if(!prompt||!N.bound||paused||!has('talking')||!N.thread||consultBusy())return;
+ if(!prompt||!N.bound||N.remote||paused||!has('talking')||!N.thread||consultBusy())return;
  const angle='free';
  if(sendLive({type:'ask',prompt,angle,thread_id:N.thread})){
   submittedQuestion={text:prompt,after:currentDiscussion().length};question.value=s.q='';grow(question);question.focus({preventScroll:true});
@@ -3653,9 +3489,10 @@ function receiveWrite(packet){
    const write=N.writes.find(w=>w.rid===rid);
    if(write)write.canUndo=false
   }
-  notice(String(packet.message||'草稿未更新，请核对当前建议'))
+  const unconfirmed=packet.action==='adopt'&&(packet.reason||packet.message)==='写后校验未确认一致';
+  notice(unconfirmed?'未能确认是否已追加，请先查看输入框，避免重复':String(packet.message||'草稿未更新，请核对当前建议'))
  }
- liveMeta();paintTap();report()
+ liveMeta();syncReading();report()
 }
 function connectHost(){
  bindTools();bindIme();bindRecall();
@@ -3663,7 +3500,6 @@ function connectHost(){
  $('#dialog .qhead').remove();$('#welcome').remove();$('#askBox .inline').remove();
  overview.insertAdjacentHTML('beforeend','<div id="threadTitle" role="heading" aria-level="1"></div>');
  passage.insertAdjacentHTML('afterbegin','<div id="focusRest" class="headerRest" aria-hidden="true"></div><div id="titleRest" class="headerRest" aria-hidden="true"></div>');
- $('#titleRest').onclick=()=>{if(!has('talking')&&tap?.ai&&holdingTap())openTapLog(true,tap.row)};
  $('#messages').insertAdjacentHTML('beforebegin','<div id="threadOrigin"></div>');
  question.placeholder=' ';question.setAttribute('aria-description','回车发送，Shift 加回车换行');
  bindConversation();bindClearDiscussion();
@@ -3676,7 +3512,7 @@ function connectHost(){
  const regions=new ResizeObserver(()=>{fitRoom();has('talking')?reportBounds():report()});
  // Native cropping follows the outer edge of each visible surface.
  for(const node of [reading,draftResult,silkZone,$('#askBox'),$('#notice')])regions.observe(node,{box:'border-box'});
- const layout=new ResizeObserver(()=>{layoutReading();paintTap()});
+ const layout=new ResizeObserver(()=>{layoutReading();syncReading()});
  for(const node of [reading,overview,passage,focusLine,headLine,lead,tip,meta,other,$('#threadTitle'),$('#messages')])layout.observe(node);
  // Changing the row's display mode while delivering its own size notification
  // causes an undelivered ResizeObserver update. Only width affects wrapping.
@@ -3694,36 +3530,35 @@ function connectHost(){
   pointerRest=performance.now()+3200;
   stopReading();queueReading()
  },{passive:true});
- const checkTap=()=>{
+ const checkReading=()=>{
   if(!tapLog.hidden)return;
-  paintTap()
+  syncReading()
  };
  // A press can outlive hover (touch, capture or a drag outside the panel).
- reading.addEventListener('pointerdown',e=>{readingPress=e.pointerId;checkTap()},true);
+ reading.addEventListener('pointerdown',e=>{readingPress=e.pointerId;checkReading()},true);
  const release=e=>{
   if(e.pointerId!=null&&e.pointerId!==readingPress)return;
-  readingPress=null;checkTap()
+  readingPress=null;checkReading()
  };
  for(const type of ['pointerup','pointercancel','blur'])window.addEventListener(type,release);
- reading.addEventListener('pointerenter',checkTap);
- reading.addEventListener('pointerleave',()=>{queueReading();checkTap()});
- reading.addEventListener('scroll',checkTap,{passive:true,capture:true});
- reading.addEventListener('focusin',checkTap);
- reading.addEventListener('focusout',()=>requestAnimationFrame(checkTap));
+ reading.addEventListener('pointerenter',checkReading);
+ reading.addEventListener('pointerleave',()=>{queueReading();checkReading()});
+ reading.addEventListener('scroll',checkReading,{passive:true,capture:true});
+ reading.addEventListener('focusin',checkReading);
+ reading.addEventListener('focusout',()=>requestAnimationFrame(checkReading));
  document.addEventListener('selectionchange',()=>{
   if(selectingText())cancelPhrase();
-  checkTap();queueReading()
+  checkReading();queueReading()
  });
  for(const event of ['pointerdown','pointercancel','keydown','wheel','visibilitychange','compositionstart'])
   document.addEventListener(event,cancelPhrase,{capture:true,passive:true});
  window.addEventListener('blur',cancelPhrase);
  reading.addEventListener('focusout',()=>requestAnimationFrame(()=>queueReading()));
  reduced.addEventListener('change',()=>{stopReading();queueReading()});
- document.addEventListener('visibilitychange',checkTap);
+ document.addEventListener('visibilitychange',checkReading);
  headLine.onclick=e=>{
   if(e.altKey||getSelection().toString())return;
-  if(tap?.ai&&holdingTap())openTapLog(true,tap.row);
-  else if(headLine.hasAttribute('aria-controls'))toggleEvidence()
+  if(headLine.hasAttribute('aria-controls'))toggleEvidence()
  };
  $('#threadText').addEventListener('keydown',e=>{
   if(!e.repeat&&['Enter',' '].includes(e.key)){e.preventDefault();headLine.click()}
@@ -3735,7 +3570,10 @@ function connectHost(){
  });
  tip.addEventListener('pointerenter',()=>clearTimeout(pendingQuote));
  reading.addEventListener('pointerleave',clearQuote);
- window.SecondLook={setPresence,setBackdrop:readEnvironment,setVisible,setQuotePresence,openConsult:liveConsult,collapse:()=>{s.folded=true;liveClose()},setPlacement:mode=>{document.body.dataset.placement=mode;regionsKey='';report()}};
+ // The native shortcut activates the overlay before calling us. A click on
+ // the panel itself does not, so it must not trigger a focus switch.
+ function openConsult(){if(N.remote&&N.bound&&!paused)api?.focus(false);liveConsult()}
+ window.SecondLook={setPresence,setBackdrop:readEnvironment,setVisible,setQuotePresence,openConsult,collapse:()=>{s.folded=true;liveClose()},setPlacement:mode=>{document.body.dataset.placement=mode;regionsKey='';report()}};
  liveRender();report();
  if(!api||location.hostname!=='secondlook.ui'||!Number.isInteger(port)||port<1||port>65535||!/^[a-f\d]{64}$/i.test(token||'')){
   statusText('等待桌面连接');return
@@ -3832,7 +3670,7 @@ function clearQuote(){
 }
 function requestQuote(auto=false){
  if(api?.registerQuoteMark)return;
- if(!live||ime.away||asleep||!tapLog.hidden||tap)return;
+ if(!live||ime.away||asleep||!tapLog.hidden)return;
  clearTimeout(pendingQuote);
  if(!N.bound||hostComposing()||N.status.quiet||paused||s.folded||has('talking'))return;
  if(quoteZone?.id===N.item?.opinion_id&&!quoteZone.visible)return;
@@ -4305,8 +4143,6 @@ function syncVisible(){
    stopJoin();if(has('talking')&&!ime.local)liveClose(true);
    if(!tapLog.hidden)openTapLog(false);
    readingPress=null;
-   if(tap?.ai)pauseLight();
-   else if(tap){cancelTap();selectLiveItem();liveRender()}
    pauseSequence()
    stopReading();liveMeta()
   }
@@ -4317,8 +4153,7 @@ function syncVisible(){
  }else{
   prior=frameDue=0;lastW=0;touch();showReviewNotice();report();
   if(live){
-   if(tap?.ai&&lightBlocked(tap.item)){cancelTap();selectLiveItem();liveRender()}
-   syncMarks();liveMeta();paintTap();checkReturn();queueReading()
+   syncMarks();liveMeta();syncReading();checkReturn();queueReading()
   }
  }
 }

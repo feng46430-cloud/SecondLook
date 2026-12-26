@@ -157,5 +157,6 @@ module.exports=async function checkConsult(page,packet){
  assert.ok(progress.start&&progress.seen===10&&progress.step<10&&progress.end<=1,JSON.stringify(progress));
  await fit();
  console.log('PASS: independent discussion, stream formatting, IME, history, hit regions, draft isolation, automatic reading',progress);
+ await require('./discussionEdges.cjs')(page,packet);
  await require('./clearDiscussions.cjs')(page,packet);
 };

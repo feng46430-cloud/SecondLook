@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using Interop.UIAutomationClient;
 
 namespace SecondLook;
@@ -332,6 +333,187 @@ internal static class DesktopSense
         return text.Replace("`", "").Replace("**", "").Trim();
     }
 
+    internal readonly record struct QuoteTextNode(
+        string Name,
+        OverlayWindow.NativeRect Rect,
+        bool IsOffscreen,
+        string ParentKey = "",
+        string BlockKey = "");
+
+    private static string StripInlineMarkdownWithMap(string text, List<int>? sourceIndices, List<int>? srcNodeMap, List<int>? outNodeMap)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '`') continue;
+            if (c == '*' && i + 1 < text.Length && text[i + 1] == '*') { i++; continue; }
+            sb.Append(c);
+            if (sourceIndices != null && outNodeMap != null && srcNodeMap != null)
+            {
+                outNodeMap.Add(srcNodeMap[sourceIndices[i]]);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static bool AreNodesInlineAdjacent(QuoteTextNode a, QuoteTextNode b)
+    {
+        if (a.IsOffscreen || b.IsOffscreen) return false;
+        int ah = a.Rect.Bottom - a.Rect.Top;
+        int bh = b.Rect.Bottom - b.Rect.Top;
+        if (ah <= 0 || bh <= 0) return false;
+
+        // Strictly SAME visible line only — cross-line splicing stays forbidden so sibling <div> blocks never merge.
+        int vOverlap = Math.Min(a.Rect.Bottom, b.Rect.Bottom) - Math.Max(a.Rect.Top, b.Rect.Top);
+        int minH = Math.Min(ah, bh);
+        if (vOverlap < minH * 0.45) return false;
+
+        int hGap = b.Rect.Left - a.Rect.Right;
+        bool hasBothParents = !string.IsNullOrEmpty(a.ParentKey) && !string.IsNullOrEmpty(b.ParentKey);
+        bool sameParent = hasBothParents && string.Equals(a.ParentKey, b.ParentKey, StringComparison.Ordinal);
+        if (!hasBothParents || sameParent)
+            return hGap >= -6 && hGap <= 40;
+
+        // Different immediate parents (e.g. <strong> inside <p>): allow ONLY when sharing the same block container
+        // AND tightly abutting on the exact same line (-2..3px horizontal gap).
+        bool hasBothBlocks = !string.IsNullOrEmpty(a.BlockKey) && !string.IsNullOrEmpty(b.BlockKey);
+        bool sameBlock = hasBothBlocks && string.Equals(a.BlockKey, b.BlockKey, StringComparison.Ordinal);
+        return sameBlock && hGap >= -2 && hGap <= 3;
+    }
+
+    private static List<OverlayWindow.NativeRect> MergeNodesToLineRects(
+        IReadOnlyList<QuoteTextNode> run,
+        IReadOnlyList<int> hitNodeIndices,
+        OverlayWindow.NativeRect viewRect)
+    {
+        var raw = new List<OverlayWindow.NativeRect>();
+        int prevNode = -1;
+        for (int i = 0; i < hitNodeIndices.Count; i++)
+        {
+            int ni = hitNodeIndices[i];
+            if (ni == prevNode) continue;
+            prevNode = ni;
+            var r = run[ni].Rect;
+            var clipped = new OverlayWindow.NativeRect
+            {
+                Left = Math.Max(viewRect.Left, r.Left),
+                Top = Math.Max(viewRect.Top, r.Top),
+                Right = Math.Min(viewRect.Right, r.Right),
+                Bottom = Math.Min(viewRect.Bottom, r.Bottom),
+            };
+            if (clipped.Right - clipped.Left < 4 || clipped.Bottom - clipped.Top < 4) continue;
+            if (raw.Count > 0)
+            {
+                var last = raw[^1];
+                int lastH = last.Bottom - last.Top;
+                int curH = clipped.Bottom - clipped.Top;
+                int vOverlap = Math.Min(last.Bottom, clipped.Bottom) - Math.Max(last.Top, clipped.Top);
+                int hGap = clipped.Left - last.Right;
+                if (vOverlap >= Math.Min(lastH, curH) * 0.45 && hGap >= -8 && hGap <= 44)
+                {
+                    raw[^1] = new OverlayWindow.NativeRect
+                    {
+                        Left = Math.Min(last.Left, clipped.Left),
+                        Top = Math.Min(last.Top, clipped.Top),
+                        Right = Math.Max(last.Right, clipped.Right),
+                        Bottom = Math.Max(last.Bottom, clipped.Bottom),
+                    };
+                    continue;
+                }
+            }
+            raw.Add(clipped);
+        }
+        return raw;
+    }
+
+    private static List<(int Start, int Length)> FindAllNonOverlappingMatches(string haystack, string needle)
+    {
+        var matches = new List<(int Start, int Length)>();
+        if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle)) return matches;
+        int pos = 0;
+        while (pos <= haystack.Length - needle.Length)
+        {
+            int idx = haystack.IndexOf(needle, pos, StringComparison.Ordinal);
+            if (idx < 0) break;
+            matches.Add((idx, needle.Length));
+            pos = idx + needle.Length;
+        }
+        return matches;
+    }
+
+    private static List<List<QuoteTextNode>> BuildInlineRuns(IReadOnlyList<QuoteTextNode> nodes)
+    {
+        var runs = new List<List<QuoteTextNode>>();
+        if (nodes.Count == 0) return runs;
+        var cur = new List<QuoteTextNode> { nodes[0] };
+        for (int i = 1; i < nodes.Count; i++)
+        {
+            if (AreNodesInlineAdjacent(cur[^1], nodes[i]))
+            {
+                cur.Add(nodes[i]);
+            }
+            else
+            {
+                runs.Add(cur);
+                cur = new List<QuoteTextNode> { nodes[i] };
+            }
+        }
+        runs.Add(cur);
+        return runs;
+    }
+
+    private static int CountMatchesInNodeGroup(IReadOnlyList<QuoteTextNode> nodes, string rawClean, string normClean)
+    {
+        if (nodes.Count == 0) return 0;
+        var runs = new List<List<QuoteTextNode>>();
+        var cur = new List<QuoteTextNode> { nodes[0] };
+        for (int i = 1; i < nodes.Count; i++)
+        {
+            var prev = cur[^1];
+            var next = nodes[i];
+            bool sameGroup =
+                (!string.IsNullOrEmpty(prev.ParentKey) && prev.ParentKey == next.ParentKey)
+                || (!string.IsNullOrEmpty(prev.BlockKey) && prev.BlockKey == next.BlockKey);
+            if (sameGroup)
+                cur.Add(next);
+            else
+            {
+                runs.Add(cur);
+                cur = new List<QuoteTextNode> { next };
+            }
+        }
+        runs.Add(cur);
+        int total = 0;
+        for (int ri = 0; ri < runs.Count; ri++)
+        {
+            var sb = new StringBuilder();
+            for (int ni = 0; ni < runs[ri].Count; ni++)
+                sb.Append(runs[ri][ni].Name);
+            string joined = sb.ToString();
+            var hits = FindAllNonOverlappingMatches(joined, rawClean);
+            if (hits.Count == 0 && normClean.Length >= 4 && !string.Equals(normClean, rawClean, StringComparison.Ordinal))
+            {
+                hits = FindAllNonOverlappingMatches(StripInlineMarkdownForMatch(joined), normClean);
+            }
+            if (hits.Count > 0) total += hits.Count;
+            else
+            {
+                // Single-node scan inside group in case geometry was broken
+                for (int ni = 0; ni < runs[ri].Count; ni++)
+                {
+                    string nm = runs[ri][ni].Name;
+                    int c = FindAllNonOverlappingMatches(nm, rawClean).Count;
+                    if (c == 0 && normClean.Length >= 4 && !string.Equals(normClean, rawClean, StringComparison.Ordinal))
+                        c = FindAllNonOverlappingMatches(StripInlineMarkdownForMatch(nm), normClean).Count;
+                    total += c;
+                }
+            }
+        }
+        return total;
+    }
+
     internal static bool EvaluateUniqueTextNodeCandidate(
         string quote,
         IReadOnlyList<(string Name, OverlayWindow.NativeRect Rect, bool IsOffscreen)> nodes,
@@ -352,6 +534,20 @@ internal static class DesktopSense
         out List<OverlayWindow.NativeRect> clippedRects,
         out string reason)
     {
+        var typed = new List<QuoteTextNode>(nodes.Count);
+        for (int i = 0; i < nodes.Count; i++)
+            typed.Add(new QuoteTextNode(nodes[i].Name, nodes[i].Rect, nodes[i].IsOffscreen));
+        return EvaluateUniqueTextNodeCandidate(quote, typed, viewRect, composerRects, out clippedRects, out reason);
+    }
+
+    internal static bool EvaluateUniqueTextNodeCandidate(
+        string quote,
+        IReadOnlyList<QuoteTextNode> nodes,
+        OverlayWindow.NativeRect viewRect,
+        IReadOnlyList<OverlayWindow.NativeRect>? composerRects,
+        out List<OverlayWindow.NativeRect> clippedRects,
+        out string reason)
+    {
         clippedRects = new List<OverlayWindow.NativeRect>();
         reason = "not_found";
         if (string.IsNullOrWhiteSpace(quote)) { reason = "empty_quote"; return false; }
@@ -359,98 +555,309 @@ internal static class DesktopSense
         string normClean = StripInlineMarkdownForMatch(rawClean);
         if (rawClean.Length < 2 && normClean.Length < 2) { reason = "quote_too_short"; return false; }
 
-        int hits = 0;
-        OverlayWindow.NativeRect hitRect = default;
-        string matchedNode = "";
-        bool sawComposer = false;
-        bool sawOffscreen = false;
+        var visibleNodes = new List<QuoteTextNode>(Math.Min(nodes.Count, 256));
+        var composerNodes = new List<QuoteTextNode>();
+        var offscreenNodes = new List<QuoteTextNode>();
 
         for (int i = 0; i < nodes.Count; i++)
         {
-            var (name, cr, offscreen) = nodes[i];
-            if (string.IsNullOrWhiteSpace(name)) continue;
-            int exactFirst = name.IndexOf(rawClean, StringComparison.Ordinal);
-            bool exactHit = exactFirst >= 0;
-            bool exactDupInNode = exactHit && name.LastIndexOf(rawClean, StringComparison.Ordinal) != exactFirst;
-            bool normHit = false;
-            bool normDupInNode = false;
-            if (!exactHit && normClean.Length >= 4 && !string.Equals(normClean, rawClean, StringComparison.Ordinal))
-            {
-                string normNode = StripInlineMarkdownForMatch(name);
-                int nf = normNode.IndexOf(normClean, StringComparison.Ordinal);
-                if (nf >= 0)
-                {
-                    normHit = true;
-                    normDupInNode = normNode.LastIndexOf(normClean, StringComparison.Ordinal) != nf;
-                }
-            }
-            if (!exactHit && !normHit) continue;
-            if (exactDupInNode || normDupInNode)
-            {
-                reason = "ambiguous";
-                return false;
-            }
-
-            if (offscreen) { sawOffscreen = true; continue; }
+            var n = nodes[i];
+            if (string.IsNullOrWhiteSpace(n.Name)) continue;
+            var cr = n.Rect;
             int cw = cr.Right - cr.Left;
             int ch = cr.Bottom - cr.Top;
-            // Reject degenerate or huge container rects so we never paint a giant band across the screen.
-            if (cw < 6 || ch < 6 || ch > 160) continue;
 
-            if (cr.Right <= viewRect.Left + 4
+            if (n.IsOffscreen
+                || cr.Right <= viewRect.Left + 4
                 || cr.Left >= viewRect.Right - 4
                 || cr.Bottom <= viewRect.Top + 4
                 || cr.Top >= viewRect.Bottom - 4)
             {
-                sawOffscreen = true;
+                offscreenNodes.Add(n);
                 continue;
             }
+            if (cw < 4 || ch < 6 || ch > 240) continue;
 
             if (IsInsideAnyComposer(cr, composerRects))
             {
-                sawComposer = true;
+                composerNodes.Add(n);
+                continue;
+            }
+            visibleNodes.Add(n);
+        }
+
+        var runs = BuildInlineRuns(visibleNodes);
+        int hits = 0;
+        List<OverlayWindow.NativeRect>? hitLineRects = null;
+        string matchedSingleNode = "";
+        bool matchedIsSingleNode = false;
+        bool sawTooBroad = false;
+
+        for (int ri = 0; ri < runs.Count; ri++)
+        {
+            var run = runs[ri];
+            var sb = new StringBuilder();
+            var charToNode = new List<int>();
+            var rawIdxList = new List<int>();
+            var nodeBoundarySet = new HashSet<int>();
+            for (int ni = 0; ni < run.Count; ni++)
+            {
+                if (ni > 0) nodeBoundarySet.Add(sb.Length);
+                string nm = run[ni].Name;
+                for (int ci = 0; ci < nm.Length; ci++)
+                {
+                    rawIdxList.Add(sb.Length);
+                    charToNode.Add(ni);
+                    sb.Append(nm[ci]);
+                }
+            }
+            string joined = sb.ToString();
+            var matchSpans = FindAllNonOverlappingMatches(joined, rawClean);
+            List<int> activeMap = charToNode;
+
+            if (matchSpans.Count == 0 && normClean.Length >= 4 && !string.Equals(normClean, rawClean, StringComparison.Ordinal))
+            {
+                var normMap = new List<int>(joined.Length);
+                string normJoined = StripInlineMarkdownWithMap(joined, rawIdxList, charToNode, normMap);
+                matchSpans = FindAllNonOverlappingMatches(normJoined, normClean);
+                activeMap = normMap;
+            }
+
+            if (matchSpans.Count == 0 && run.Count > 1 && normClean.Length >= 4)
+            {
+                // Lossless alignment only for a single whitespace difference right at inline node boundaries.
+                var normNoEdgeSb = new StringBuilder(joined.Length);
+                var normNoEdgeMap = new List<int>(joined.Length);
+                for (int ci = 0; ci < joined.Length; ci++)
+                {
+                    char c = joined[ci];
+                    if (c == '`') continue;
+                    if (c == '*' && ci + 1 < joined.Length && joined[ci + 1] == '*') { ci++; continue; }
+                    if (c == ' ' && (nodeBoundarySet.Contains(ci) || nodeBoundarySet.Contains(ci + 1))) continue;
+                    normNoEdgeSb.Append(c);
+                    normNoEdgeMap.Add(charToNode[ci]);
+                }
+                string quoteNoEdge = normClean.Replace(" ", "");
+                // Only accept exact boundary-space collapse when the character sequences match strictly.
+                string rawCollapsed = normNoEdgeSb.ToString();
+                if (quoteNoEdge.Length >= 4 && rawCollapsed.Contains(quoteNoEdge, StringComparison.Ordinal))
+                {
+                    var probe = FindAllNonOverlappingMatches(rawCollapsed, quoteNoEdge);
+                    if (probe.Count > 0)
+                    {
+                        matchSpans = probe;
+                        activeMap = normNoEdgeMap;
+                    }
+                }
+            }
+
+            if (matchSpans.Count > 1)
+            {
+                reason = "ambiguous";
+                return false;
+            }
+            if (matchSpans.Count == 0) continue;
+
+            var (start, len) = matchSpans[0];
+            var covered = new List<int>();
+            for (int k = start; k < start + len && k < activeMap.Count; k++)
+            {
+                if (covered.Count == 0 || covered[^1] != activeMap[k])
+                    covered.Add(activeMap[k]);
+            }
+            if (covered.Count == 0) continue;
+
+            var lineRects = MergeNodesToLineRects(run, covered, viewRect);
+            if (lineRects.Count == 0 || lineRects.Count > 6)
+            {
+                sawTooBroad = true;
+                continue;
+            }
+            bool heightOk = true;
+            for (int li = 0; li < lineRects.Count; li++)
+            {
+                if (lineRects[li].Bottom - lineRects[li].Top > 240
+                    || lineRects[li].Right - lineRects[li].Left < 6
+                    || lineRects[li].Bottom - lineRects[li].Top < 6)
+                {
+                    heightOk = false;
+                    break;
+                }
+            }
+            if (!heightOk)
+            {
+                sawTooBroad = true;
+                continue;
+            }
+
+            bool isSingle = covered.Count == 1;
+            string singleName = isSingle ? run[covered[0]].Name : "";
+            if (isSingle && singleName.Length > Math.Max(260, normClean.Length * 8))
+            {
+                sawTooBroad = true;
                 continue;
             }
 
             if (hits == 0)
             {
-                hitRect = cr;
-                matchedNode = name;
+                hitLineRects = lineRects;
+                matchedIsSingleNode = isSingle;
+                matchedSingleNode = singleName;
                 hits = 1;
             }
-            else if (!AreRectsNearSame(hitRect, cr, 4))
+            else if (hitLineRects == null || !AreRectsNearSame(hitLineRects[0], lineRects[0], 4))
             {
                 reason = "ambiguous";
                 return false;
             }
         }
 
+        // Cross-check if the same quote also exists inside a second non-overlapping composer/offscreen? No:
+        // only visible matches drive ambiguous/show; non-visible groups provide accurate miss reasons when hits == 0.
         if (hits == 0)
         {
-            reason = sawComposer ? "in_composer" : (sawOffscreen ? "offscreen" : "not_found");
+            if (sawTooBroad) { reason = "node_too_broad"; return false; }
+            if (CountMatchesInNodeGroup(composerNodes, rawClean, normClean) > 0) { reason = "in_composer"; return false; }
+            if (CountMatchesInNodeGroup(offscreenNodes, rawClean, normClean) > 0) { reason = "offscreen"; return false; }
+            reason = "not_found";
             return false;
         }
-        // Refuse overly tiny match inside a gigantic multi-sentence paragraph whose bounding box would mislead.
-        if (matchedNode.Length > Math.Max(220, normClean.Length * 6))
-        {
-            reason = "node_too_broad";
-            return false;
-        }
-        var clipped = new OverlayWindow.NativeRect
-        {
-            Left = Math.Max(viewRect.Left, hitRect.Left),
-            Top = Math.Max(viewRect.Top, hitRect.Top),
-            Right = Math.Min(viewRect.Right, hitRect.Right),
-            Bottom = Math.Min(viewRect.Bottom, hitRect.Bottom),
-        };
-        if (clipped.Right - clipped.Left < 6 || clipped.Bottom - clipped.Top < 6)
+
+        if (hitLineRects == null || hitLineRects.Count == 0)
         {
             reason = "degenerate_rect";
             return false;
         }
-        clippedRects.Add(clipped);
+        if (matchedIsSingleNode && matchedSingleNode.Length > Math.Max(260, normClean.Length * 8))
+        {
+            reason = "node_too_broad";
+            return false;
+        }
+        clippedRects = hitLineRects;
         reason = "";
         return true;
+    }
+
+    private static string GetRuntimeIdKey(IUIAutomationElement? el)
+    {
+        if (el == null) return "";
+        try
+        {
+            var rid = el.GetRuntimeId();
+            if (rid == null || rid.Length == 0) return "";
+            return string.Join(".", rid);
+        }
+        catch { return ""; }
+    }
+
+    private static (string ParentKey, string BlockKey) ReadNodeContainerKeys(
+        CUIAutomationClass uia,
+        IUIAutomationElement el,
+        OverlayWindow.NativeRect nodeRect)
+    {
+        string parentKey = "";
+        string blockKey = "";
+        IUIAutomationElement? p1 = null;
+        IUIAutomationElement? cur = null;
+        try
+        {
+            p1 = uia.RawViewWalker.GetParentElement(el);
+            if (p1 == null) return ("", "");
+            parentKey = GetRuntimeIdKey(p1);
+            blockKey = parentKey;
+            cur = p1;
+            int nodeH = Math.Max(1, nodeRect.Bottom - nodeRect.Top);
+            for (int depth = 0; depth < 2 && cur != null; depth++)
+            {
+                int ct = 0;
+                try
+                {
+                    ct = cur.CurrentControlType;
+                }
+                catch { break; }
+                // Only skip true inline controls (Hyperlink/Text); never skip Group (50026) so sibling <div> blocks stay separated.
+                bool isInlineWrapper = ct is 50005 or 50020;
+                if (!isInlineWrapper)
+                {
+                    blockKey = GetRuntimeIdKey(cur);
+                    break;
+                }
+                var next = uia.RawViewWalker.GetParentElement(cur);
+                if (!ReferenceEquals(cur, p1)) ReleaseCom(cur);
+                cur = next;
+                if (cur != null)
+                {
+                    string nk = GetRuntimeIdKey(cur);
+                    if (!string.IsNullOrEmpty(nk)) blockKey = nk;
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (cur != null && !ReferenceEquals(cur, p1)) ReleaseCom(cur);
+            ReleaseCom(p1);
+        }
+        return (parentKey, blockKey);
+    }
+
+    private static List<QuoteTextNode> ReadTailTextNodes(
+        CUIAutomationClass uia,
+        IUIAutomationElement doc,
+        IUIAutomationCondition cond,
+        OverlayWindow.NativeRect viewRect,
+        int tailCap,
+        bool fetchContainerKeys)
+    {
+        IUIAutomationCacheRequest? req = null;
+        IUIAutomationElementArray? txts = null;
+        var list = new List<QuoteTextNode>();
+        try
+        {
+            req = uia.CreateCacheRequest();
+            req.AddProperty(30005); // UIA_NamePropertyId
+            req.AddProperty(30001); // UIA_BoundingRectanglePropertyId
+            req.AddProperty(30022); // UIA_IsOffscreenPropertyId
+            txts = doc.FindAllBuildCache((TreeScope)4, cond, req);
+            if (txts == null || txts.Length == 0) return list;
+            int total = txts.Length;
+            int startIdx = total > tailCap ? total - tailCap : 0;
+            list.Capacity = Math.Min(total - startIdx, 512);
+            for (int k = startIdx; k < total; k++)
+            {
+                IUIAutomationElement? el = null;
+                try
+                {
+                    el = txts.GetElement(k);
+                    if (el == null) continue;
+                    string? nm = null;
+                    try { nm = el.CachedName; } catch { nm = el.CurrentName; }
+                    if (string.IsNullOrWhiteSpace(nm)) continue;
+                    bool off = false;
+                    try { off = el.CachedIsOffscreen != 0; } catch { try { off = el.CurrentIsOffscreen != 0; } catch { } }
+                    var br = el.CachedBoundingRectangle;
+                    var rc = new OverlayWindow.NativeRect { Left = br.left, Top = br.top, Right = br.right, Bottom = br.bottom };
+                    bool insideView = !off
+                        && rc.Right > viewRect.Left + 4 && rc.Left < viewRect.Right - 4
+                        && rc.Bottom > viewRect.Top + 4 && rc.Top < viewRect.Bottom - 4
+                        && (rc.Right - rc.Left) >= 4 && (rc.Bottom - rc.Top) >= 6;
+                    string pKey = "";
+                    string bKey = "";
+                    if (fetchContainerKeys && insideView)
+                        (pKey, bKey) = ReadNodeContainerKeys(uia, el, rc);
+                    list.Add(new QuoteTextNode(nm, rc, off, pKey, bKey));
+                }
+                catch { }
+                finally { ReleaseCom(el); }
+            }
+        }
+        catch { }
+        finally
+        {
+            ReleaseCom(txts);
+            ReleaseCom(req);
+        }
+        return list;
     }
 
     private static bool TryFindUniqueQuoteViaTextNodes(
@@ -465,32 +872,38 @@ internal static class DesktopSense
         clippedRects = new List<OverlayWindow.NativeRect>();
         reason = "not_found";
         IUIAutomationCondition? txtCond = null;
-        IUIAutomationElementArray? txts = null;
+        IUIAutomationCondition? onScreenCond = null;
+        IUIAutomationCondition? visCond = null;
         try
         {
+            const int tailCap = 4096;
             txtCond = uia.CreatePropertyCondition(30003, 50020); // UIA_TextControlTypeId
-            txts = doc.FindAll((TreeScope)4, txtCond);
-            if (txts == null || txts.Length == 0) return false;
-            int cap = Math.Min(txts.Length, 1600);
-            var list = new List<(string Name, OverlayWindow.NativeRect Rect, bool IsOffscreen)>(Math.Min(cap, 256));
-            for (int k = 0; k < cap; k++)
+            onScreenCond = uia.CreatePropertyCondition(30022, false); // UIA_IsOffscreenPropertyId == false
+            visCond = uia.CreateAndCondition(txtCond, onScreenCond);
+
+            var visNodes = ReadTailTextNodes(uia, doc, visCond, viewRect, tailCap, fetchContainerKeys: true);
+            if (EvaluateUniqueTextNodeCandidate(clean, visNodes, viewRect, composerRects, out clippedRects, out reason))
+                return true;
+            if (reason is "ambiguous" or "in_composer" or "offscreen" or "node_too_broad")
+                return false;
+
+            // Bounded tail fallback without IsOffscreen filter: ONLY used to distinguish genuinely offscreen
+            // quotes from not_found. NEVER clear IsOffscreen or paint clipped overflow-container nodes as visible.
+            var allTail = ReadTailTextNodes(uia, doc, txtCond, viewRect, tailCap, fetchContainerKeys: false);
+            if (allTail.Count == 0)
             {
-                IUIAutomationElement? el = null;
-                try
-                {
-                    el = txts.GetElement(k);
-                    if (el == null) continue;
-                    string? nm = el.CurrentName;
-                    if (string.IsNullOrWhiteSpace(nm)) continue;
-                    var br = el.CurrentBoundingRectangle;
-                    int l = br.left, t = br.top, r = br.right, b = br.bottom;
-                    bool off = el.CurrentIsOffscreen != 0;
-                    list.Add((nm, new OverlayWindow.NativeRect { Left = l, Top = t, Right = r, Bottom = b }, off));
-                }
-                catch { }
-                finally { ReleaseCom(el); }
+                reason = "not_found";
+                return false;
             }
-            return EvaluateUniqueTextNodeCandidate(clean, list, viewRect, composerRects, out clippedRects, out reason);
+            string rawClean = clean.Trim();
+            string normClean = StripInlineMarkdownForMatch(rawClean);
+            if (CountMatchesInNodeGroup(allTail, rawClean, normClean) > 0)
+            {
+                reason = "offscreen";
+                return false;
+            }
+            reason = "not_found";
+            return false;
         }
         catch
         {
@@ -499,7 +912,8 @@ internal static class DesktopSense
         }
         finally
         {
-            ReleaseCom(txts);
+            ReleaseCom(visCond);
+            ReleaseCom(onScreenCond);
             ReleaseCom(txtCond);
         }
     }
@@ -651,17 +1065,25 @@ internal static class DesktopSense
                 }
             }
 
+            string evalReason = "";
             if (hasUniqueCandidate && uniqueAllRects != null)
             {
-                if (EvaluateQuoteLineRects(clean, uniqueText, 1, uniqueAllRects, viewRect, composerRects, out lineRects, out failReason))
+                if (EvaluateQuoteLineRects(clean, uniqueText, 1, uniqueAllRects, viewRect, composerRects, out lineRects, out evalReason))
                     return true;
+                if (evalReason == "ambiguous")
+                {
+                    failReason = "ambiguous";
+                    return false;
+                }
             }
 
             // Fallback (especially for Chromium/Electron FindText offset bug): zero-offset visible Text-node unique match.
             bool fbHasUnique = false;
             OverlayWindow.NativeRect fbFirstRect = default;
             List<OverlayWindow.NativeRect>? fbRects = null;
-            string lastFbReason = findTextSawMismatch ? "findtext_offset_fallback_miss" : "not_found";
+            string lastFbReason = evalReason is "offscreen" or "in_composer"
+                ? evalReason
+                : (findTextSawMismatch ? "findtext_offset_fallback_miss" : "not_found");
             for (int di = 0; di < validDocs.Count; di++)
             {
                 if (TryFindUniqueQuoteViaTextNodes(uia, validDocs[di], clean, viewRect, composerRects, out var nodeRects, out var nr))

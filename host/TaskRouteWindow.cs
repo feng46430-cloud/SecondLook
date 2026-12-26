@@ -12,6 +12,24 @@ using System.Windows.Media;
 
 namespace SecondLook;
 
+internal sealed class AccountPoolOption
+{
+    public string Mode { get; set; } = "follow"; // "follow" | "pinned" | "rotate"
+    public string Selected { get; set; } = "";
+    public List<string>? Pool { get; set; }
+    public List<string>? Disabled { get; set; }
+
+    public AccountPoolOption Clone() => new()
+    {
+        Mode = Mode,
+        Selected = Selected,
+        Pool = Pool != null ? new List<string>(Pool) : null,
+        Disabled = Disabled != null ? new List<string>(Disabled) : null,
+    };
+}
+
+internal sealed record AccountDisplayItem(string Id, string Label, string Meta, bool InCooldown = false);
+
 internal sealed class TaskRouteOption
 {
     public string Provider { get; set; } = "follow";
@@ -126,6 +144,16 @@ internal sealed class TaskRouteWindow : Window
 
     private readonly List<TaskRouteCatalogItem> _baseCatalog;
     private readonly Action<Dictionary<string, Dictionary<string, TaskRouteOption>>, List<CustomApiOption>> _onSave;
+    private readonly Action<Dictionary<string, Dictionary<string, TaskRouteOption>>, List<CustomApiOption>, Dictionary<string, AccountPoolOption>>? _onSaveWithPools;
+    private readonly Dictionary<string, AccountPoolOption>? _poolDraft;
+    private readonly Func<string, List<AccountDisplayItem>>? _getAccountItems;
+    private readonly Action<string, string>? _onLoginAccount;
+    private readonly Func<Task>? _onRefreshAccounts;
+    private readonly Dictionary<string, StackPanel> _accountListPanels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, ComboBox> _poolModeBoxes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, ComboBox> _poolSelectedBoxes = new(StringComparer.OrdinalIgnoreCase);
+    private CheckBox? _customRotateCheck;
+    private TextBlock? _accountStatusText;
     private readonly Dictionary<string, Dictionary<string, (ComboBox ModelBox, ComboBox EffortBox)>> _rows =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly List<CustomApiRowControls> _customRows = new();
@@ -146,11 +174,52 @@ internal sealed class TaskRouteWindow : Window
         List<CustomApiOption>? currentCustomApis,
         List<TaskRouteCatalogItem> catalog,
         Action<Dictionary<string, Dictionary<string, TaskRouteOption>>, List<CustomApiOption>> onSave)
+        : this(currentRoutes, currentCustomApis, catalog, onSave, null, null, null, null, null)
+    {
+    }
+
+    public TaskRouteWindow(
+        Dictionary<string, Dictionary<string, TaskRouteOption>> currentRoutes,
+        List<CustomApiOption>? currentCustomApis,
+        List<TaskRouteCatalogItem> catalog,
+        Action<Dictionary<string, Dictionary<string, TaskRouteOption>>, List<CustomApiOption>, Dictionary<string, AccountPoolOption>> onSaveWithPools,
+        Dictionary<string, AccountPoolOption> accountPools,
+        Func<string, List<AccountDisplayItem>> getAccountItems,
+        Action<string, string> onLoginAccount,
+        Func<Task> onRefreshAccounts)
+        : this(currentRoutes, currentCustomApis, catalog, (_, _) => { }, onSaveWithPools, accountPools, getAccountItems, onLoginAccount, onRefreshAccounts)
+    {
+    }
+
+    private TaskRouteWindow(
+        Dictionary<string, Dictionary<string, TaskRouteOption>> currentRoutes,
+        List<CustomApiOption>? currentCustomApis,
+        List<TaskRouteCatalogItem> catalog,
+        Action<Dictionary<string, Dictionary<string, TaskRouteOption>>, List<CustomApiOption>> onSave,
+        Action<Dictionary<string, Dictionary<string, TaskRouteOption>>, List<CustomApiOption>, Dictionary<string, AccountPoolOption>>? onSaveWithPools,
+        Dictionary<string, AccountPoolOption>? accountPools,
+        Func<string, List<AccountDisplayItem>>? getAccountItems,
+        Action<string, string>? onLoginAccount,
+        Func<Task>? onRefreshAccounts)
     {
         _baseCatalog = (catalog ?? new List<TaskRouteCatalogItem>())
             .Where(c => !IsCustomProvider(c.Provider))
             .ToList();
         _onSave = onSave;
+        _onSaveWithPools = onSaveWithPools;
+        _getAccountItems = getAccountItems;
+        _onLoginAccount = onLoginAccount;
+        _onRefreshAccounts = onRefreshAccounts;
+        if (accountPools != null)
+        {
+            _poolDraft = new Dictionary<string, AccountPoolOption>(StringComparer.OrdinalIgnoreCase);
+            foreach (var plat in new[] { "AGY", "Codex", "Custom" })
+            {
+                _poolDraft[plat] = accountPools.TryGetValue(plat, out var opt) && opt != null
+                    ? opt.Clone()
+                    : new AccountPoolOption();
+            }
+        }
 
         Title = "另想 · 任务路由配置";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -196,6 +265,11 @@ internal sealed class TaskRouteWindow : Window
             Padding = new Thickness(0, 0, 4, 0),
         };
         var bucketsStack = new StackPanel();
+
+        if (_poolDraft != null && _getAccountItems != null)
+        {
+            bucketsStack.Children.Add(BuildAccountPoolsCard());
+        }
 
         // Custom OpenAI-compatible APIs card
         var customCard = new Border
@@ -433,7 +507,14 @@ internal sealed class TaskRouteWindow : Window
         {
             var routes = CollectRoutes();
             var apis = CollectCustomApis();
-            _onSave(routes, apis);
+            if (_onSaveWithPools != null && _poolDraft != null)
+            {
+                _onSaveWithPools(routes, apis, CollectAccountPools());
+            }
+            else
+            {
+                _onSave(routes, apis);
+            }
             Close();
         };
         rightBtns.Children.Add(cancelBtn);
@@ -443,6 +524,340 @@ internal sealed class TaskRouteWindow : Window
 
         root.Child = outer;
         Content = root;
+    }
+
+    private sealed class PoolChoice
+    {
+        public string Value { get; init; } = "";
+        public string Display { get; init; } = "";
+        public override string ToString() => Display;
+    }
+
+    private Border BuildAccountPoolsCard()
+    {
+        var card = new Border
+        {
+            Margin = new Thickness(0, 0, 0, 12),
+            Padding = new Thickness(14, 12, 14, 10),
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(246, 250, 248)),
+            BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(208, 226, 218)),
+            BorderThickness = new Thickness(1),
+        };
+        var stack = new StackPanel();
+        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var rightActions = new StackPanel { Orientation = Orientation.Horizontal };
+        var refreshBtn = new Button
+        {
+            Content = "刷新额度",
+            Padding = new Thickness(9, 3, 9, 3),
+            FontSize = 11.5,
+            Margin = new Thickness(0, 0, 6, 0),
+        };
+        refreshBtn.Click += async (_, _) =>
+        {
+            if (_onRefreshAccounts == null) return;
+            refreshBtn.IsEnabled = false;
+            if (_accountStatusText != null) _accountStatusText.Text = "正在刷新本地账号与 AGY 额度…";
+            try
+            {
+                await _onRefreshAccounts();
+                RefreshAccountPoolRows();
+                if (_accountStatusText != null) _accountStatusText.Text = "已刷新。";
+            }
+            catch (Exception ex)
+            {
+                if (_accountStatusText != null) _accountStatusText.Text = "刷新失败：" + ex.Message;
+            }
+            finally
+            {
+                refreshBtn.IsEnabled = true;
+            }
+        };
+        rightActions.Children.Add(refreshBtn);
+        DockPanel.SetDock(rightActions, Dock.Right);
+        header.Children.Add(rightActions);
+        header.Children.Add(new TextBlock
+        {
+            Text = "跨平台账号与额度（AGY / Codex / 自定义兼容 API）",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(34, 58, 50)),
+        });
+        stack.Children.Add(header);
+
+        _accountStatusText = new TextBlock
+        {
+            Text = "撞限自动轮询仅在账号间按顺序切换；停用仅从轮询与列表隐藏，不会删除本机登录目录。",
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8),
+            Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(94, 114, 106)),
+        };
+        stack.Children.Add(_accountStatusText);
+
+        stack.Children.Add(BuildPlatformPoolSection("AGY", "AGY（独立用户目录隔离）", "跟随默认", "+ 登录新 AGY 账号"));
+        stack.Children.Add(BuildPlatformPoolSection("Codex", "Codex（多目录隔离）", "跟随当前窗口", "+ 登录新 Codex 账号"));
+
+        _customRotateCheck = new CheckBox
+        {
+            Content = "自定义兼容 API 撞限 / 503 时自动切换同模型备用接口（短时抖动冷却 90s）",
+            FontSize = 12,
+            Margin = new Thickness(0, 4, 0, 2),
+            IsChecked = string.Equals(_poolDraft!["Custom"].Mode, "rotate", StringComparison.OrdinalIgnoreCase),
+            Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(42, 50, 74)),
+        };
+        _customRotateCheck.Checked += (_, _) => _poolDraft!["Custom"].Mode = "rotate";
+        _customRotateCheck.Unchecked += (_, _) => _poolDraft!["Custom"].Mode = "follow";
+        stack.Children.Add(_customRotateCheck);
+
+        card.Child = stack;
+        RefreshAccountPoolRows();
+        return card;
+    }
+
+    private Border BuildPlatformPoolSection(string platform, string title, string followLabel, string loginBtnLabel)
+    {
+        var box = new Border
+        {
+            Margin = new Thickness(0, 0, 0, 8),
+            Padding = new Thickness(10, 8, 10, 8),
+            CornerRadius = new CornerRadius(8),
+            Background = System.Windows.Media.Brushes.White,
+            BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(224, 232, 228)),
+            BorderThickness = new Thickness(1),
+        };
+        var sp = new StackPanel();
+        var top = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        var modeBox = new ComboBox { Width = 112, Height = 26, FontSize = 11.5, Margin = new Thickness(0, 0, 6, 0), VerticalContentAlignment = VerticalAlignment.Center };
+        modeBox.Items.Add(new PoolChoice { Value = "follow", Display = followLabel });
+        modeBox.Items.Add(new PoolChoice { Value = "rotate", Display = "撞限自动轮询" });
+        modeBox.Items.Add(new PoolChoice { Value = "pinned", Display = "固定账号" });
+        var curMode = (_poolDraft![platform].Mode ?? "follow").ToLowerInvariant();
+        modeBox.SelectedIndex = curMode == "rotate" ? 1 : (curMode == "pinned" ? 2 : 0);
+
+        var selBox = new ComboBox { Width = 164, Height = 26, FontSize = 11.5, Margin = new Thickness(0, 0, 6, 0), VerticalContentAlignment = VerticalAlignment.Center };
+        selBox.IsEnabled = curMode == "pinned";
+        modeBox.SelectionChanged += (_, _) =>
+        {
+            if (_refreshingChoices) return;
+            var mv = (modeBox.SelectedItem as PoolChoice)?.Value ?? "follow";
+            _poolDraft![platform].Mode = mv;
+            selBox.IsEnabled = mv == "pinned";
+            if (mv == "pinned" && string.IsNullOrEmpty(_poolDraft[platform].Selected) && selBox.SelectedItem is PoolChoice sc)
+                _poolDraft[platform].Selected = sc.Value;
+        };
+        selBox.SelectionChanged += (_, _) =>
+        {
+            if (_refreshingChoices) return;
+            if (selBox.SelectedItem is PoolChoice sc)
+                _poolDraft![platform].Selected = sc.Value;
+        };
+
+        var loginBtn = new Button
+        {
+            Content = loginBtnLabel,
+            Padding = new Thickness(8, 2, 8, 2),
+            Height = 26,
+            FontSize = 11.2,
+        };
+        loginBtn.Click += (_, _) =>
+        {
+            var suggested = platform.ToLowerInvariant() + "-" + DateTime.Now.ToString("MMddHHmm");
+            _onLoginAccount?.Invoke(platform, suggested);
+        };
+        controls.Children.Add(modeBox);
+        controls.Children.Add(selBox);
+        controls.Children.Add(loginBtn);
+        DockPanel.SetDock(controls, Dock.Right);
+        top.Children.Add(controls);
+        top.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(42, 50, 74)),
+        });
+        sp.Children.Add(top);
+
+        var listPanel = new StackPanel();
+        sp.Children.Add(listPanel);
+        _poolModeBoxes[platform] = modeBox;
+        _poolSelectedBoxes[platform] = selBox;
+        _accountListPanels[platform] = listPanel;
+        box.Child = sp;
+        return box;
+    }
+
+    internal void RefreshAccountPoolRows()
+    {
+        if (_poolDraft == null || _getAccountItems == null) return;
+        _refreshingChoices = true;
+        try
+        {
+            foreach (var plat in new[] { "AGY", "Codex" })
+            {
+                if (!_accountListPanels.TryGetValue(plat, out var panel)) continue;
+                var items = _getAccountItems(plat) ?? new List<AccountDisplayItem>();
+                var draft = _poolDraft[plat];
+                var disabled = new HashSet<string>(draft.Disabled ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+
+                if (_poolModeBoxes.TryGetValue(plat, out var modeBox))
+                {
+                    var curMode = (draft.Mode ?? "follow").ToLowerInvariant();
+                    modeBox.SelectedIndex = curMode == "rotate" ? 1 : (curMode == "pinned" ? 2 : 0);
+                    if (_poolSelectedBoxes.TryGetValue(plat, out var sb))
+                        sb.IsEnabled = curMode == "pinned";
+                }
+
+                if (_poolSelectedBoxes.TryGetValue(plat, out var selBox))
+                {
+                    selBox.Items.Clear();
+                    PoolChoice? chosen = null;
+                    foreach (var it in items.Where(x => !disabled.Contains(x.Id)))
+                    {
+                        var c = new PoolChoice { Value = it.Id, Display = it.Label };
+                        selBox.Items.Add(c);
+                        if (string.Equals(it.Id, draft.Selected, StringComparison.OrdinalIgnoreCase))
+                            chosen = c;
+                    }
+                    selBox.SelectedItem = chosen ?? (selBox.Items.Count > 0 ? selBox.Items[0] : null);
+                }
+
+                panel.Children.Clear();
+                if (items.Count == 0)
+                {
+                    panel.Children.Add(new TextBlock
+                    {
+                        Text = "未发现本地账号。",
+                        FontSize = 11.2,
+                        Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(140, 148, 166)),
+                    });
+                    continue;
+                }
+
+                var orderedIds = draft.Pool != null
+                    ? draft.Pool.Where(id => items.Any(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase))).ToList()
+                    : items.Where(x => !disabled.Contains(x.Id))
+                        .OrderBy(x => string.Equals(x.Id, plat == "AGY" ? "default" : ".codex", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                        .ThenBy(x => x.Id, StringComparer.OrdinalIgnoreCase)
+                        .Select(x => x.Id)
+                        .ToList();
+                var displayList = new List<AccountDisplayItem>();
+                foreach (var oid in orderedIds)
+                {
+                    var match = items.FirstOrDefault(x => string.Equals(x.Id, oid, StringComparison.OrdinalIgnoreCase));
+                    if (match != null && !displayList.Any(x => string.Equals(x.Id, match.Id, StringComparison.OrdinalIgnoreCase)))
+                        displayList.Add(match);
+                }
+                foreach (var it in items)
+                {
+                    if (!displayList.Any(x => string.Equals(x.Id, it.Id, StringComparison.OrdinalIgnoreCase)))
+                        displayList.Add(it);
+                }
+
+                foreach (var it in displayList)
+                {
+                    var idCopy = it.Id;
+                    var isDis = disabled.Contains(idCopy);
+                    var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+
+                    var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    var topBtn = new Button
+                    {
+                        Content = "置顶",
+                        Padding = new Thickness(7, 1, 7, 1),
+                        FontSize = 11,
+                        Margin = new Thickness(0, 0, 6, 0),
+                        IsEnabled = !isDis,
+                    };
+                    topBtn.Click += (_, _) =>
+                    {
+                        var nextPool = new List<string>(draft.Pool ?? orderedIds);
+                        nextPool.RemoveAll(x => string.Equals(x, idCopy, StringComparison.OrdinalIgnoreCase));
+                        nextPool.Insert(0, idCopy);
+                        draft.Pool = nextPool;
+                        RefreshAccountPoolRows();
+                    };
+                    var disChk = new CheckBox
+                    {
+                        Content = "停用",
+                        FontSize = 11.2,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        IsChecked = isDis,
+                        Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(102, 110, 128)),
+                    };
+                    disChk.Checked += (_, _) =>
+                    {
+                        draft.Disabled ??= new List<string>();
+                        if (!draft.Disabled.Any(x => string.Equals(x, idCopy, StringComparison.OrdinalIgnoreCase)))
+                            draft.Disabled.Add(idCopy);
+                        draft.Pool?.RemoveAll(x => string.Equals(x, idCopy, StringComparison.OrdinalIgnoreCase));
+                        if (string.Equals(draft.Selected, idCopy, StringComparison.OrdinalIgnoreCase))
+                        {
+                            draft.Selected = "";
+                            if (draft.Mode == "pinned") draft.Mode = "follow";
+                        }
+                        RefreshAccountPoolRows();
+                    };
+                    disChk.Unchecked += (_, _) =>
+                    {
+                        draft.Disabled?.RemoveAll(x => string.Equals(x, idCopy, StringComparison.OrdinalIgnoreCase));
+                        RefreshAccountPoolRows();
+                    };
+                    right.Children.Add(topBtn);
+                    right.Children.Add(disChk);
+                    DockPanel.SetDock(right, Dock.Right);
+                    row.Children.Add(right);
+
+                    var infoStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    infoStack.Children.Add(new TextBlock
+                    {
+                        Text = it.Label,
+                        FontSize = 11.6,
+                        Foreground = isDis
+                            ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(160, 166, 178))
+                            : new SolidColorBrush(System.Windows.Media.Color.FromRgb(32, 36, 48)),
+                        TextDecorations = isDis ? TextDecorations.Strikethrough : null,
+                    });
+                    if (!string.IsNullOrWhiteSpace(it.Meta))
+                    {
+                        infoStack.Children.Add(new TextBlock
+                        {
+                            Text = " · " + it.Meta,
+                            FontSize = 11,
+                            Foreground = it.InCooldown
+                                ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(198, 92, 42))
+                                : new SolidColorBrush(System.Windows.Media.Color.FromRgb(106, 118, 134)),
+                        });
+                    }
+                    row.Children.Add(infoStack);
+                    panel.Children.Add(row);
+                }
+            }
+        }
+        finally
+        {
+            _refreshingChoices = false;
+        }
+    }
+
+    private Dictionary<string, AccountPoolOption> CollectAccountPools()
+    {
+        var outPools = new Dictionary<string, AccountPoolOption>(StringComparer.OrdinalIgnoreCase);
+        if (_poolDraft == null) return outPools;
+        foreach (var kv in _poolDraft)
+        {
+            var copy = kv.Value.Clone();
+            if (kv.Key == "Custom" && _customRotateCheck != null)
+                copy.Mode = _customRotateCheck.IsChecked == true ? "rotate" : "follow";
+            outPools[kv.Key] = copy;
+        }
+        return outPools;
     }
 
     private static bool IsCustomProvider(string? provider) =>

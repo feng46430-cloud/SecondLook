@@ -117,8 +117,8 @@ def _clear_turn_errors(st: 'TailState') -> None:
     st._pending_tool_idxs.clear()
     st._codex_call_idx.clear()
     st._error_epoch += 1
-    u0, a0, t0, _e0, d0 = st._last_sent_counts
-    st._last_sent_counts = (u0, a0, t0, 0, d0)
+    u0, a0, t0, _e0, d0 = st.cursor.last_sent_counts
+    st.cursor.last_sent_counts = (u0, a0, t0, 0, d0)
     st._turn_tool_start = len(st.tool_events)
 _STACK_FILE_RE = re.compile(r'([A-Za-z0-9_./\\-]+\.(?:py|cs|js|ts|xaml|json))(?::|\s*\(?line\s+)(\d+)', re.I)
 _MENTIONED_FILE_RE = re.compile(r'(?<![A-Za-z0-9:/_\\.~-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|cs|xaml|js|ts|tsx|json|toml|md|html|css))(?![A-Za-z0-9_.-])', re.I)
@@ -200,7 +200,17 @@ _DEF_RE = re.compile(r'\b(?:def|class|func|public|private|internal|protected|con
 _CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
-@dataclass(frozen=True)
+_WS_RUN_RE = re.compile(r'\s+')
+_PARA_SPLIT_RE = re.compile(r'\n{2,}')
+_AGY_USER_REQ_RE = re.compile(r'<USER_REQUEST>(.*?)</USER_REQUEST>', re.S)
+_CTX_LABEL_PREFIX_RE = re.compile(r'^(?:引用原件|点名原件|符号|绝对原件)\s+')
+_LINE_RANGE_SUFFIX_RE = re.compile(r':\d+(?:-\d+)?$')
+_DIFF_GIT_SPLIT_RE = re.compile(r'(?m)(?=^diff --git )')
+_DIFF_DASH_SPLIT_RE = re.compile(r'(?m)(?=^--- )')
+_PATCH_FILE_HDR_RE = re.compile(r'^\*\*\*\s+(?:Update|Add)\s+File:\s*(.+)$')
+
+
+@dataclass(frozen=True, slots=True)
 class EditorSnapshot:
     platform: str
     hwnd: int
@@ -210,7 +220,7 @@ class EditorSnapshot:
     codex_profile: str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class PacketCursor:
     """Per-route send cursor isolating incremental packets across different models/providers."""
     last_sent_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
@@ -228,9 +238,10 @@ class PacketCursor:
     last_sent_probes_hash: str = ''
     last_sent_claim_hash: str = ''
     last_sent_subagent_hash: str = ''
+    last_sent_collab_hash: str = ''
 
 
-@dataclass
+@dataclass(slots=True)
 class TailState:
     offset: int = 0
     user_messages: list[str] = field(default_factory=list)
@@ -253,45 +264,60 @@ class TailState:
     seen_real_entry: bool = False
     image_items: list[dict] = field(default_factory=list)
     in_progress: bool = False
-    _last_sent_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
-    _emitted_para_count: int = 0
-    _sent_image_count: int = 0
-    _sent_disc_count: int = 0
+    cursor: PacketCursor = field(default_factory=PacketCursor)
     _pending_tool_idxs: list[int] = field(default_factory=list)
     _codex_call_idx: dict[str, int] = field(default_factory=dict)
     _tool_update_seq: int = 0
-    _last_sent_tool_seq: int = 0
     _error_epoch: int = 0
-    _last_sent_error_epoch: int = 0
     _dirty_fail_tool_idxs: list[int] = field(default_factory=list)
     _turn_tool_start: int = 0
-    _last_sent_ctx_hash: str = ''
-    _last_sent_diff_hash: str = ''
-    _sent_tool_sigs: dict[int, str] = field(default_factory=dict)
-    _last_sent_exec_flags: tuple | None = None
-    _sent_diff_blocks: dict[str, str] = field(default_factory=dict)
-    _sent_ctx_blocks: dict[str, str] = field(default_factory=dict)
-    _last_sent_probes_hash: str = ''
-    _last_sent_claim_hash: str = ''
-    _last_sent_subagent_hash: str = ''
+
+
+def clone_cursor(src: PacketCursor) -> PacketCursor:
+    """Return an isolated copy of a PacketCursor (including shallow-copied dict fields)."""
+    return PacketCursor(
+        last_sent_counts=src.last_sent_counts,
+        last_sent_tool_seq=src.last_sent_tool_seq,
+        last_sent_error_epoch=src.last_sent_error_epoch,
+        emitted_para_count=src.emitted_para_count,
+        sent_image_count=src.sent_image_count,
+        sent_disc_count=src.sent_disc_count,
+        last_sent_ctx_hash=src.last_sent_ctx_hash,
+        last_sent_diff_hash=src.last_sent_diff_hash,
+        sent_tool_sigs=dict(src.sent_tool_sigs),
+        last_sent_exec_flags=src.last_sent_exec_flags,
+        sent_diff_blocks=dict(src.sent_diff_blocks),
+        sent_ctx_blocks=dict(src.sent_ctx_blocks),
+        last_sent_probes_hash=src.last_sent_probes_hash,
+        last_sent_claim_hash=src.last_sent_claim_hash,
+        last_sent_subagent_hash=src.last_sent_subagent_hash,
+        last_sent_collab_hash=src.last_sent_collab_hash,
+    )
+
+
+def commit_cursor(dst: PacketCursor, staged: PacketCursor) -> None:
+    """Commit a staged PacketCursor into dst using independent dict copies."""
+    dst.last_sent_counts = staged.last_sent_counts
+    dst.last_sent_tool_seq = staged.last_sent_tool_seq
+    dst.last_sent_error_epoch = staged.last_sent_error_epoch
+    dst.emitted_para_count = staged.emitted_para_count
+    dst.sent_image_count = staged.sent_image_count
+    dst.sent_disc_count = staged.sent_disc_count
+    dst.last_sent_ctx_hash = staged.last_sent_ctx_hash
+    dst.last_sent_diff_hash = staged.last_sent_diff_hash
+    dst.sent_tool_sigs = dict(staged.sent_tool_sigs)
+    dst.last_sent_exec_flags = staged.last_sent_exec_flags
+    dst.sent_diff_blocks = dict(staged.sent_diff_blocks)
+    dst.sent_ctx_blocks = dict(staged.sent_ctx_blocks)
+    dst.last_sent_probes_hash = staged.last_sent_probes_hash
+    dst.last_sent_claim_hash = staged.last_sent_claim_hash
+    dst.last_sent_subagent_hash = staged.last_sent_subagent_hash
+    dst.last_sent_collab_hash = staged.last_sent_collab_hash
 
 
 def sync_cursor_from_tail(cursor: PacketCursor, st: TailState) -> None:
-    """Mirror TailState send baselines into a PacketCursor using shallow dict copies."""
-    cursor.last_sent_counts = st._last_sent_counts
-    cursor.last_sent_tool_seq = st._last_sent_tool_seq
-    cursor.last_sent_error_epoch = st._last_sent_error_epoch
-    cursor.emitted_para_count = st._emitted_para_count
-    cursor.sent_image_count = st._sent_image_count
-    cursor.last_sent_ctx_hash = st._last_sent_ctx_hash
-    cursor.last_sent_diff_hash = st._last_sent_diff_hash
-    cursor.sent_tool_sigs = dict(st._sent_tool_sigs)
-    cursor.last_sent_exec_flags = st._last_sent_exec_flags
-    cursor.sent_diff_blocks = dict(st._sent_diff_blocks)
-    cursor.sent_ctx_blocks = dict(st._sent_ctx_blocks)
-    cursor.last_sent_probes_hash = st._last_sent_probes_hash
-    cursor.last_sent_claim_hash = st._last_sent_claim_hash
-    cursor.last_sent_subagent_hash = st._last_sent_subagent_hash
+    """Mirror TailState default cursor baselines into a PacketCursor using shallow dict copies."""
+    commit_cursor(cursor, st.cursor)
 
 
 def _text_sha256(text: str) -> str:
@@ -413,7 +439,7 @@ def _append_image(st: TailState, item: dict) -> None:
     if len(st.image_items) > 4:
         drop = len(st.image_items) - 4
         del st.image_items[:drop]
-        st._sent_image_count = max(0, st._sent_image_count - drop)
+        st.cursor.sent_image_count = max(0, st.cursor.sent_image_count - drop)
 
 
 def _extract_codex_image(part: dict) -> dict | None:
@@ -542,7 +568,7 @@ def _summarize_tool_output(tool_name: str, out: str, code: int | None) -> str:
     pri_hits: list[tuple[int, str]] = []
     kv_hits: list[tuple[int, str]] = []
     for idx in range(len(tail_lines) - 1, -1, -1):
-        ln = re.sub(r'\s+', ' ', tail_lines[idx].strip())
+        ln = _WS_RUN_RE.sub(' ', tail_lines[idx].strip())
         if not ln:
             continue
         if ln.startswith(('Created At:', 'Completed At:', 'Command exited with code', 'Command output:')):
@@ -628,7 +654,7 @@ _SUBAGENT_NEG_SUFFIX_RE = re.compile(r'^\s*(?:[:=是为]\s*(?:0|none|null|false)
 
 
 def _clip_one_line(text: str, limit: int) -> str:
-    s = re.sub(r'\s+', ' ', (text or '').strip())
+    s = _WS_RUN_RE.sub(' ', (text or '').strip())
     return (s[: limit - 1] + '…') if len(s) > limit else s
 
 
@@ -842,7 +868,7 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
         st.turn_id = new_tid
         st.in_progress = True
     elif rtype == 'event_msg' and pl.get('type') == 'user_message':
-        st.assistant_stream_paras.clear(); st._emitted_para_count = 0
+        st.assistant_stream_paras.clear(); st.cursor.emitted_para_count = 0
         _clear_turn_errors(st)
         st.in_progress = True
     elif rtype == 'event_msg' and pl.get('type') == 'task_complete':
@@ -864,7 +890,7 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
             if role == 'user':
                 u_body = body.split('<oai-mem-citation>')[0].strip()
                 st.user_messages.append(u_body)
-                st.assistant_stream_paras.clear(); st._emitted_para_count = 0
+                st.assistant_stream_paras.clear(); st.cursor.emitted_para_count = 0
                 _clear_turn_errors(st)
                 _update_origin_anchor_on_user(st, u_body, [it.get('desc', '') for it in st.image_items[-3:] if it.get('desc')])
                 st.in_progress = True
@@ -872,7 +898,7 @@ def _parse_codex_row(row: dict, st: TailState) -> None:
                 st.assistant_finals.append(body)
                 st.in_progress = False
             elif role == 'assistant':
-                for para in [p.strip() for p in re.split(r'\n{2,}', body) if len(p.strip()) >= 24]:
+                for para in [p.strip() for p in _PARA_SPLIT_RE.split(body) if len(p.strip()) >= 24]:
                     if para not in st.assistant_stream_paras:
                         st.assistant_stream_paras.append(para)
         elif ptype in ('function_call', 'custom_tool_call', 'local_shell_call'):
@@ -993,12 +1019,12 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
     pair = (row.get('source'), row.get('type'))
     content = str(row.get('content') or '')
     if pair == ('USER_EXPLICIT', 'USER_INPUT'):
-        m = re.search(r'<USER_REQUEST>(.*?)</USER_REQUEST>', content, re.S)
+        m = _AGY_USER_REQ_RE.search(content)
         if m and m.group(1).strip():
             u_body = m.group(1).strip()
             st.user_messages.append(u_body)
             st.turn_id = f'agy-{len(st.user_messages)}'
-            st.assistant_stream_paras.clear(); st._emitted_para_count = 0
+            st.assistant_stream_paras.clear(); st.cursor.emitted_para_count = 0
             _clear_turn_errors(st)
             _update_origin_anchor_on_user(st, u_body, new_img_descs)
             st.in_progress = True
@@ -1040,7 +1066,7 @@ def _parse_agy_row(row: dict, st: TailState) -> None:
                     st.active_bg_tasks.discard(k)
             else:
                 min_len = 16 if tcs else 24
-                for para in [p.strip() for p in re.split(r'\n{2,}', content.strip()) if len(p.strip()) >= min_len]:
+                for para in [p.strip() for p in _PARA_SPLIT_RE.split(content.strip()) if len(p.strip()) >= min_len]:
                     clipped_para = para[:800]
                     if clipped_para not in st.assistant_stream_paras:
                         st.assistant_stream_paras.append(clipped_para)
@@ -1713,8 +1739,8 @@ def _format_ctx_omitted_note(omitted_keys: list[str]) -> str:
         s = str(k or '').strip()
         if s.startswith('[') and s.endswith(']'):
             s = s[1:-1].strip()
-        s = re.sub(r'^(?:引用原件|点名原件|符号|绝对原件)\s+', '', s).strip()
-        s = re.sub(r':\d+(?:-\d+)?$', '', s).strip()
+        s = _CTX_LABEL_PREFIX_RE.sub('', s).strip()
+        s = _LINE_RANGE_SUFFIX_RE.sub('', s).strip()
         if s and s not in names:
             names.append(s)
     preview = ', '.join(names[:4])
@@ -1727,7 +1753,7 @@ def _split_diff_blocks(diff_text: str) -> list[tuple[str, str]]:
     if not diff_text:
         return []
     if diff_text.startswith('diff --git ') or '\ndiff --git ' in diff_text:
-        segs = re.split(r'(?m)(?=^diff --git )', diff_text)
+        segs = _DIFF_GIT_SPLIT_RE.split(diff_text)
         out: list[tuple[str, str]] = []
         for seg in segs:
             body = seg.strip('\r\n')
@@ -1740,7 +1766,7 @@ def _split_diff_blocks(diff_text: str) -> list[tuple[str, str]]:
             out.append((key, body))
         return out
     if _UNIFIED_DIFF_START_RE.search(diff_text) and _UNIFIED_DIFF_PLUS_RE.search(diff_text):
-        segs = re.split(r'(?m)(?=^--- )', diff_text)
+        segs = _DIFF_DASH_SPLIT_RE.split(diff_text)
         out = []
         for seg in segs:
             body = seg.strip('\r\n')
@@ -1784,7 +1810,7 @@ def _pack_blocks_with_budget(blocks: list[tuple[str, str]], sep: str, max_bytes:
             continue
         if not packed and b_len > max_bytes:
             packed.append(_clip(body, max_bytes))
-            recorded[k] = _text_sha256(body)
+            # Never record the full-body hash for a clipped block; otherwise omitted middle bytes stay blind forever.
             break
         packed.append(body)
         recorded[k] = _text_sha256(body)
@@ -2009,7 +2035,7 @@ def _ct_parse_apply_patch(patch_text: str) -> list[tuple[str, str, str]]:
     old_lines: list[str] = []
     new_lines: list[str] = []
     for raw_ln in (patch_text or '').splitlines():
-        m = re.match(r'^\*\*\*\s+(?:Update|Add)\s+File:\s*(.+)$', raw_ln.strip())
+        m = _PATCH_FILE_HDR_RE.match(raw_ln.strip())
         if m:
             if cur_file and (old_lines or new_lines):
                 edits.append((cur_file, '\n'.join(old_lines), '\n'.join(new_lines)))
@@ -2206,7 +2232,7 @@ def collect_global_probes(
         if not (isinstance(ex, int) and ex != 0):
             continue
         name = str(ev.get('name') or 'tool').strip()
-        brief = re.sub(r'\s+', ' ', str(ev.get('summary') or '').strip())[:36]
+        brief = _WS_RUN_RE.sub(' ', str(ev.get('summary') or '').strip())[:36]
         key = (name, brief)
         fail_counts[key] = fail_counts.get(key, 0) + 1
     fail_items = sorted(((cnt, k) for k, cnt in fail_counts.items() if cnt >= 2), key=lambda x: (-x[0], x[1]))
@@ -2359,7 +2385,7 @@ _SUBAGENT_MAX_DIFF_NOTE_CHARS = 160
 _SUBAGENT_DISCOVER_INTERVAL_S = 3.0
 
 
-@dataclass
+@dataclass(slots=True)
 class SubagentRecord:
     id: str
     role: str
@@ -2380,7 +2406,7 @@ class SubagentRecord:
     last_active_at: float = 0.0
 
 
-@dataclass
+@dataclass(slots=True)
 class SubagentPollDelta:
     changed_children: int = 0
     meaningful_change: bool = False
@@ -2389,7 +2415,7 @@ class SubagentPollDelta:
     urgent_board: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class SubagentTracker:
     root_cid: str = ''
     provider: str = ''
@@ -2942,6 +2968,63 @@ def format_subagent_delta(
     return text
 
 
+_COLLAB_REF_RE = re.compile(
+    r'(?:codex://threads/[A-Za-z0-9_-]+|conversation://[A-Za-z0-9_-]+|ai-handoff\s+send\b|codex-liaison)',
+    re.I,
+)
+_COLLAB_DELEGATE_RE = re.compile(
+    r'(?:让|交给|同步给|发给|委托|通知|内联|配合|联调|对端|另一端|另一侧|协作方|子\s*agent|codex|agy).{0,24}'
+    r'(?:修复|排查|体检|看看|检查|处理|沟通|核验|核对|同步|跟进|问题|后端|前端|安全|风险)',
+    re.I,
+)
+
+
+def extract_cross_thread_context(st: TailState, *, max_items: int = 6, max_chars: int = 900) -> str:
+    """Extract read-only cross-thread/collaboration origin hints (zero exam-specific keywords)."""
+    entries: list[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str, raw: str) -> None:
+        snippet = _clip_one_line(raw or '', 180)
+        if not snippet:
+            return
+        line = f'- [{label}] {snippet}'
+        if line in seen or len(entries) >= max_items:
+            return
+        seen.add(line)
+        entries.append(line)
+
+    for ev in reversed(st.tool_events[-40:]):
+        if len(entries) >= max_items:
+            break
+        name = str(ev.get('name') or '')
+        if name == 'subagent_message':
+            summary = str(ev.get('summary') or ev.get('result') or ev.get('cmd') or '')
+            _add('子Agent回信', summary)
+        elif name == 'send_message':
+            args = str(ev.get('args') or ev.get('cmd') or ev.get('summary') or '')
+            _add('跨线程直连', args)
+        else:
+            blob = f"{ev.get('cmd') or ''} {ev.get('args') or ''} {ev.get('summary') or ''}"
+            if _COLLAB_REF_RE.search(blob):
+                _add('跨线程直连', blob)
+
+    for msg in reversed(st.user_messages[-12:]):
+        if len(entries) >= max_items:
+            break
+        text = str(msg or '').strip()
+        if not text:
+            continue
+        if _COLLAB_REF_RE.search(text):
+            _add('跨线程直连', text)
+        elif _COLLAB_DELEGATE_RE.search(text):
+            _add('用户跨端协作/委托', text)
+
+    if not entries:
+        return ''
+    return _clip('\n'.join(entries), max_chars)
+
+
 def build_initial_packet(
     st: TailState,
     facts: dict,
@@ -2955,9 +3038,9 @@ def build_initial_packet(
     include_context_slot: bool = True,
     context_dir: str | Path | None = None,
     subagent_summary: str = '',
-    include_origin_anchor: bool = True,
+    include_origin_anchor: bool = False,
 ) -> str:
-    early = [f"[旧轮答复] {_clip(a, 240)}" for a in st.assistant_finals[:-2]]
+    early = [f"[旧轮答复] {_clip(a, 140)}" for a in st.assistant_finals[:-2][-12:]]
     recent = [f"[主AI回复]\n{a}" for a in st.assistant_finals[-2:]]
     users = [f"[用户原话]\n{u}" for u in st.user_messages]
     rej = rejected_directions[-10:] if rejected_directions else []
@@ -2965,18 +3048,14 @@ def build_initial_packet(
     op_txt = _format_active_opinions(active_opinions)
     disc_txt = _format_discussions(recent_discussions)
     slot_txt = load_context_slot(context_dir) if include_context_slot else ''
-    anchor_txt = (
-        format_origin_anchor(st)
-        if (include_origin_anchor and (st.anchor_first_fail or st.anchor_scope_note or len(st.user_messages) >= 2 or len(st.assistant_finals) >= 2))
-        else ''
-    )
+    collab_txt = extract_cross_thread_context(st)
+    # 300-char clipped origin anchor is retired to stop fighting fresh user instructions.
     blocks = [
         f"【NORTH_STAR】\n{facts['north_star']}" if facts['north_star'] else '',
         f"【项目已证伪路线与硬约束（摘要）】\n{facts['project_memory']}" if facts.get('project_memory') else '',
         f"【本地扩展上下文】\n{slot_txt}" if slot_txt else '',
-        f"【当前屏幕上已有提醒】\n{op_txt}" if op_txt else '',
-        f"【用户与另想近期讨论共识】\n{disc_txt}" if disc_txt else '',
-        f"【原错锚点（随当前任务滚动）】\n{anchor_txt}" if anchor_txt else '',
+        f"【用户与另想近期讨论】\n{disc_txt}" if disc_txt else '',
+        f"【跨线程与协作来源标注（仅作授权与背景核对，勿将协作方正当修复误判为擅自新增需求）】\n{collab_txt}" if collab_txt else '',
         '【会话历史】\n' + '\n\n'.join(users + early + recent),
         f"【附图】\n{img_desc}" if img_desc else '',
         ('【rejected_directions】\n' + '\n'.join(f'- {r}' for r in rej)) if rej else '',
@@ -2986,6 +3065,7 @@ def build_initial_packet(
         f"【变更 diff】\n{facts['diff']}" if facts['diff'] else '',
         f"【关联原件与符号引用】\n{facts['context_refs']}" if facts['context_refs'] else '',
         f"【当前编辑区】\n{editor_text}" if editor_text else '',
+        f"【当前屏幕上已有提醒】\n{op_txt}" if op_txt else '',
         f"【全局只读轻探针】\n{global_probes}" if global_probes else '',
         runtime_tail if runtime_tail else '',
     ]
@@ -2997,54 +3077,29 @@ def build_initial_packet(
     tool_sigs = {i: _tool_event_sig(ev) for i, ev in enumerate(st.tool_events)}
     exec_flags = _compute_exec_flags_state(st)
     diff_blocks = _extract_complete_block_hashes(diff_txt, _split_diff_blocks)
-    if diff_txt and _CLIP_MARKER_RE.search(diff_txt):
-        raw_diff_blocks = _split_diff_blocks(str(facts.get('_diff_raw') or diff_txt))
-        if len(raw_diff_blocks) == 1:
-            diff_blocks[raw_diff_blocks[0][0]] = _text_sha256(raw_diff_blocks[0][1])
     ctx_blocks = _extract_complete_block_hashes(ctx_txt, _split_context_blocks)
-    if ctx_txt and _CLIP_MARKER_RE.search(ctx_txt):
-        raw_ctx_parts = facts.get('_context_ref_parts')
-        if raw_ctx_parts and len(raw_ctx_parts) == 1:
-            body0 = str(raw_ctx_parts[0]).strip()
-            if body0:
-                ctx_blocks[body0.splitlines()[0].strip()] = _text_sha256(body0)
     probes_hash = _text_sha256(global_probes)
     claim_hash = _text_sha256(str(facts.get('claim_checks') or ''))
     sub_hash = _text_sha256(subagent_summary)
-    if cursor is not None:
-        cursor.last_sent_counts = counts
-        cursor.last_sent_tool_seq = st._tool_update_seq
-        cursor.last_sent_error_epoch = st._error_epoch
-        cursor.emitted_para_count = len(st.assistant_stream_paras)
-        cursor.sent_image_count = len(st.image_items)
-        if recent_discussions is not None:
-            cursor.sent_disc_count = len(recent_discussions)
-        cursor.last_sent_ctx_hash = ctx_hash
-        cursor.last_sent_diff_hash = diff_hash
-        cursor.sent_tool_sigs = tool_sigs
-        cursor.last_sent_exec_flags = exec_flags
-        cursor.sent_diff_blocks = diff_blocks
-        cursor.sent_ctx_blocks = ctx_blocks
-        cursor.last_sent_probes_hash = probes_hash
-        cursor.last_sent_claim_hash = claim_hash
-        cursor.last_sent_subagent_hash = sub_hash
-    else:
-        st._last_sent_counts = counts
-        st._last_sent_tool_seq = st._tool_update_seq
-        st._last_sent_error_epoch = st._error_epoch
-        st._emitted_para_count = len(st.assistant_stream_paras)
-        st._sent_image_count = len(st.image_items)
-        if recent_discussions is not None:
-            st._sent_disc_count = len(recent_discussions)
-        st._last_sent_ctx_hash = ctx_hash
-        st._last_sent_diff_hash = diff_hash
-        st._sent_tool_sigs = tool_sigs
-        st._last_sent_exec_flags = exec_flags
-        st._sent_diff_blocks = diff_blocks
-        st._sent_ctx_blocks = ctx_blocks
-        st._last_sent_probes_hash = probes_hash
-        st._last_sent_claim_hash = claim_hash
-        st._last_sent_subagent_hash = sub_hash
+    collab_hash = _text_sha256(collab_txt)
+    cur = cursor if cursor is not None else st.cursor
+    cur.last_sent_counts = counts
+    cur.last_sent_tool_seq = st._tool_update_seq
+    cur.last_sent_error_epoch = st._error_epoch
+    cur.emitted_para_count = len(st.assistant_stream_paras)
+    cur.sent_image_count = len(st.image_items)
+    if recent_discussions is not None:
+        cur.sent_disc_count = len(recent_discussions)
+    cur.last_sent_ctx_hash = ctx_hash
+    cur.last_sent_diff_hash = diff_hash
+    cur.sent_tool_sigs = tool_sigs
+    cur.last_sent_exec_flags = exec_flags
+    cur.sent_diff_blocks = diff_blocks
+    cur.sent_ctx_blocks = ctx_blocks
+    cur.last_sent_probes_hash = probes_hash
+    cur.last_sent_claim_hash = claim_hash
+    cur.last_sent_subagent_hash = sub_hash
+    cur.last_sent_collab_hash = collab_hash
     return _clip('\n\n'.join(b for b in blocks if b), 96 * 1024)
 
 
@@ -3063,48 +3118,22 @@ def build_delta_packet(
     subagent_summary: str = '',
     include_origin_anchor: bool = False,
 ) -> str:
-    if cursor is not None:
-        u0, a0, t0, e0, d0 = cursor.last_sent_counts
-        if cursor.last_sent_error_epoch != st._error_epoch:
-            e0 = 0
-        else:
-            e0 = min(e0, len(st.error_lines))
-        img0 = cursor.sent_image_count
-        para0 = cursor.emitted_para_count
-        tseq0 = cursor.last_sent_tool_seq
-        ctx_h0 = cursor.last_sent_ctx_hash
-        diff_h0 = cursor.last_sent_diff_hash
-        sent_tool_sigs = cursor.sent_tool_sigs
-        prev_exec_flags = cursor.last_sent_exec_flags
-        sent_diff_blocks = cursor.sent_diff_blocks
-        sent_ctx_blocks = cursor.sent_ctx_blocks
-        prev_probes_hash = cursor.last_sent_probes_hash
-        prev_claim_hash = cursor.last_sent_claim_hash
-        prev_sub_hash = cursor.last_sent_subagent_hash
-    else:
-        u0, a0, t0, e0, d0 = st._last_sent_counts
-        if st._last_sent_error_epoch != st._error_epoch:
-            e0 = 0
-        else:
-            e0 = min(e0, len(st.error_lines))
-        img0 = st._sent_image_count
-        para0 = st._emitted_para_count
-        tseq0 = st._last_sent_tool_seq
-        ctx_h0 = st._last_sent_ctx_hash
-        diff_h0 = st._last_sent_diff_hash
-        sent_tool_sigs = st._sent_tool_sigs
-        prev_exec_flags = st._last_sent_exec_flags
-        sent_diff_blocks = st._sent_diff_blocks
-        sent_ctx_blocks = st._sent_ctx_blocks
-        prev_probes_hash = st._last_sent_probes_hash
-        prev_claim_hash = st._last_sent_claim_hash
-        prev_sub_hash = st._last_sent_subagent_hash
-
-    def _set_attr(cursor_name: str, tail_name: str, val: object) -> None:
-        if cursor is not None:
-            setattr(cursor, cursor_name, val)
-        else:
-            setattr(st, tail_name, val)
+    cur = cursor if cursor is not None else st.cursor
+    u0, a0, t0, e0, d0 = cur.last_sent_counts
+    e0 = 0 if cur.last_sent_error_epoch != st._error_epoch else min(e0, len(st.error_lines))
+    img0 = cur.sent_image_count
+    para0 = cur.emitted_para_count
+    tseq0 = cur.last_sent_tool_seq
+    ctx_h0 = cur.last_sent_ctx_hash
+    diff_h0 = cur.last_sent_diff_hash
+    sent_tool_sigs = cur.sent_tool_sigs
+    prev_exec_flags = cur.last_sent_exec_flags
+    sent_diff_blocks = cur.sent_diff_blocks
+    sent_ctx_blocks = cur.sent_ctx_blocks
+    prev_probes_hash = cur.last_sent_probes_hash
+    prev_claim_hash = cur.last_sent_claim_hash
+    prev_sub_hash = cur.last_sent_subagent_hash
+    prev_collab_hash = cur.last_sent_collab_hash
 
     parts: list[str] = []
     has_delta = False
@@ -3116,14 +3145,14 @@ def build_delta_packet(
     if len(st.image_items) > img0:
         new_imgs = st.image_items[img0:]
         parts.append('【附图】\n' + '\n'.join(f"- {it['desc']}" for it in new_imgs))
-        _set_attr('sent_image_count', '_sent_image_count', len(st.image_items))
+        cur.sent_image_count = len(st.image_items)
         has_delta = True
     if disc_txt := _format_discussions(new_discussions):
-        parts.append(f'【新增讨论共识】\n{disc_txt}')
+        parts.append(f'【新增讨论】\n{disc_txt}')
         has_delta = True
     if len(st.assistant_stream_paras) > para0:
         parts.append('【主AI输出中途完整论点】\n' + '\n\n'.join(st.assistant_stream_paras[para0:]))
-        _set_attr('emitted_para_count', '_emitted_para_count', len(st.assistant_stream_paras))
+        cur.emitted_para_count = len(st.assistant_stream_paras)
         has_delta = True
         has_new_reply = True
         has_new_reply_or_exec = True
@@ -3152,7 +3181,7 @@ def build_delta_packet(
             parts.append(f"【新增执行事实】\n{delta_exec_txt}")
             for i, _ev, sig in changed_tools:
                 sent_tool_sigs[i] = sig
-            _set_attr('last_sent_exec_flags', '_last_sent_exec_flags', cur_flags)
+            cur.last_sent_exec_flags = cur_flags
             has_delta = True
             has_new_reply_or_exec = True
         elif not st.tool_events and facts.get('exec_trace'):
@@ -3165,9 +3194,9 @@ def build_delta_packet(
         if claim_txt:
             if has_new_reply or bool(turn_boundary) or force_emit or claim_hash != prev_claim_hash:
                 parts.append(f"【只读事实核查提示】\n{claim_txt}")
-                _set_attr('last_sent_claim_hash', '_last_sent_claim_hash', claim_hash)
+                cur.last_sent_claim_hash = claim_hash
         else:
-            _set_attr('last_sent_claim_hash', '_last_sent_claim_hash', '')
+            cur.last_sent_claim_hash = ''
     if len(st.tool_edit_diffs) > d0 and facts.get('diff'):
         diff_is_git = facts.get('_diff_is_git')
         if diff_is_git is False:
@@ -3177,7 +3206,7 @@ def build_delta_packet(
                 delta_diff_hash = _text_sha256(delta_diff)
                 if delta_diff and delta_diff_hash != diff_h0:
                     parts.append(f"【最新 diff】\n{delta_diff}")
-                    _set_attr('last_sent_diff_hash', '_last_sent_diff_hash', delta_diff_hash)
+                    cur.last_sent_diff_hash = delta_diff_hash
                     has_delta = True
         else:
             src_diff = str(facts.get('_diff_raw') or facts['diff'])
@@ -3193,7 +3222,7 @@ def build_delta_packet(
                 delta_diff, packed_hashes = _pack_blocks_with_budget(changed_blocks, '\n', 10240)
                 parts.append(f"【最新 diff】\n{delta_diff}")
                 sent_diff_blocks.update(packed_hashes)
-                _set_attr('last_sent_diff_hash', '_last_sent_diff_hash', _text_sha256(str(facts['diff'])))
+                cur.last_sent_diff_hash = _text_sha256(str(facts['diff']))
                 has_delta = True
     if new_rejected:
         parts.append('【rejected_directions】\n' + '\n'.join(f'- {r}' for r in new_rejected[-10:]))
@@ -3204,18 +3233,19 @@ def build_delta_packet(
     sub_hash = _text_sha256(subagent_summary)
     if subagent_summary and (force_emit or sub_hash != prev_sub_hash):
         parts.append(f"【子Agent与团队执行硬账】\n{subagent_summary}")
-        _set_attr('last_sent_subagent_hash', '_last_sent_subagent_hash', sub_hash)
+        cur.last_sent_subagent_hash = sub_hash
         has_delta = True
     counts = (len(st.user_messages), len(st.assistant_finals), len(st.tool_events), len(st.error_lines), len(st.tool_edit_diffs))
-    _set_attr('last_sent_counts', '_last_sent_counts', counts)
-    _set_attr('last_sent_tool_seq', '_last_sent_tool_seq', st._tool_update_seq)
-    _set_attr('last_sent_error_epoch', '_last_sent_error_epoch', st._error_epoch)
+    cur.last_sent_counts = counts
+    cur.last_sent_tool_seq = st._tool_update_seq
+    cur.last_sent_error_epoch = st._error_epoch
     if not has_delta and not (force_emit and runtime_tail):
         return ''
-    if include_origin_anchor and (st.anchor_first_fail or st.anchor_scope_note or len(st.tool_events) >= 3 or len(st.user_messages) > st.anchor_turn_idx):
-        anchor_txt = format_origin_anchor(st)
-        if anchor_txt:
-            parts.insert(0, f'【原错锚点（随当前任务滚动）】\n{anchor_txt}')
+    collab_txt = extract_cross_thread_context(st)
+    collab_hash = _text_sha256(collab_txt)
+    if collab_txt and (force_emit or collab_hash != prev_collab_hash):
+        parts.insert(0, f'【跨线程与协作来源标注（仅作授权与背景核对，勿将协作方正当修复误判为擅自新增需求）】\n{collab_txt}')
+        cur.last_sent_collab_hash = collab_hash
     if op_txt := _format_active_opinions(active_opinions):
         parts.insert(0, f'【当前屏幕上已有提醒】\n{op_txt}')
     if turn_boundary:
@@ -3244,16 +3274,16 @@ def build_delta_packet(
             ctx_block_txt = f"【关联原件与符号引用】\n{delta_ctx}" + (f"\n{omitted_note}" if omitted_note else '')
             parts.append(ctx_block_txt)
             sent_ctx_blocks.update(packed_ctx_hashes)
-            _set_attr('last_sent_ctx_hash', '_last_sent_ctx_hash', _text_sha256(str(facts.get('context_refs') or '')))
+            cur.last_sent_ctx_hash = _text_sha256(str(facts.get('context_refs') or ''))
         elif omitted_note:
             parts.append(f"【证据边界】\n{omitted_note}")
     probes_hash = _text_sha256(global_probes)
     if global_probes:
         if force_emit or bool(turn_boundary) or probes_hash != prev_probes_hash:
             parts.append(f"【全局只读轻探针】\n{global_probes}")
-            _set_attr('last_sent_probes_hash', '_last_sent_probes_hash', probes_hash)
+            cur.last_sent_probes_hash = probes_hash
     else:
-        _set_attr('last_sent_probes_hash', '_last_sent_probes_hash', '')
+        cur.last_sent_probes_hash = ''
     if runtime_tail:
         parts.append(runtime_tail)
     return '\n\n'.join(parts)

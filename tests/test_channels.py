@@ -293,6 +293,201 @@ class AgyObserverZeroToolAgentTests(unittest.IsolatedAsyncioTestCase):
             asyncio.create_subprocess_exec = orig_exec
             await ch.close()
 
+    async def test_call_timeout_cleans_pending_and_run_turn_timeout_resets_channel(self):
+        ch = channels.AgyChannel()
+        try:
+            with self.assertRaises(asyncio.TimeoutError):
+                await ch._call('session/prompt', {'sessionId': 's1', 'prompt': []}, timeout=0.01)
+            self.assertEqual(ch._pending, {})
+
+            reset_calls = 0
+
+            async def _fake_reset():
+                nonlocal reset_calls
+                reset_calls += 1
+                ch._initialized = False
+                ch.proc = None
+                ch._pending.clear()
+                ch._session_effort.clear()
+
+            async def _hang_call(method, params, timeout=90.0):
+                raise asyncio.TimeoutError()
+
+            ch._initialized = True
+            ch.proc = object()
+            ch._session_effort['s1'] = 'high'
+            ch.reset = _fake_reset
+            ch._call = _hang_call
+            with self.assertRaises(TimeoutError) as ctx:
+                await ch.run_turn('s1', 'model-beta-high', 'ping', lambda _: None, effort='high')
+            self.assertEqual(reset_calls, 1)
+            self.assertFalse(ch._initialized)
+            self.assertIsNone(ch.proc)
+            self.assertEqual(ch._session_effort, {})
+            self.assertTrue(str(ctx.exception).strip())
+            self.assertIn('超时', str(ctx.exception))
+            self.assertTrue(Path(ch.work_dir.name).exists())
+            self.assertTrue(Path(ch.gem_dir.name).exists())
+        finally:
+            await ch.close()
+
+    async def test_agy_inline_error_empty_usage_suppresses_delta_resets_and_raises(self):
+        ch = channels.AgyChannel()
+        try:
+            reset_calls = 0
+
+            async def _fake_reset():
+                nonlocal reset_calls
+                reset_calls += 1
+                ch._initialized = False
+                ch.proc = None
+
+            async def _err_call(method, params, timeout=90.0):
+                cb = ch._chunks.get(params.get('sessionId'))
+                if cb:
+                    cb('\n')
+                    cb('⚠ FAILED_PRECONDITION (code 400): ')
+                    cb('User location is not supported for the API use.\n')
+                return {'result': {'usage': {}}}
+
+            emitted: list[str] = []
+            ch._initialized = True
+            ch.proc = object()
+            ch.reset = _fake_reset
+            ch._call = _err_call
+            with self.assertRaises(channels.AgyChannelError) as ctx:
+                await ch.run_turn('s1', 'model-beta-high', 'ping', emitted.append, effort='high')
+            self.assertTrue(ctx.exception.channel_reset)
+            self.assertIn('FAILED_PRECONDITION', str(ctx.exception))
+            self.assertEqual(emitted, [])
+            self.assertEqual(reset_calls, 1)
+        finally:
+            await ch.close()
+
+    async def test_agy_warning_prefix_with_real_usage_flushes_and_succeeds(self):
+        ch = channels.AgyChannel()
+        try:
+            reset_calls = 0
+
+            async def _fake_reset():
+                nonlocal reset_calls
+                reset_calls += 1
+
+            async def _ok_call(method, params, timeout=90.0):
+                cb = ch._chunks.get(params.get('sessionId'))
+                if cb:
+                    cb('⚠ ')
+                    cb('高风险操作提示，请先核实')
+                return {'result': {'usage': {'inputTokens': 100, 'outputTokens': 20}}}
+
+            emitted: list[str] = []
+            ch._initialized = True
+            ch.proc = object()
+            ch.reset = _fake_reset
+            ch._call = _ok_call
+            res = await ch.run_turn('s1', 'model-beta-high', 'ping', emitted.append, effort='high')
+            self.assertEqual(reset_calls, 0)
+            self.assertEqual(''.join(emitted), '⚠ 高风险操作提示，请先核实')
+            self.assertEqual(res['text'], '⚠ 高风险操作提示，请先核实')
+            self.assertEqual(res['usage'], {'inputTokens': 100, 'outputTokens': 20})
+        finally:
+            ch.proc = None
+            await ch.close()
+
+    async def test_agy_normal_stream_emits_immediately(self):
+        ch = channels.AgyChannel()
+        try:
+            emitted: list[str] = []
+
+            async def _ok_call(method, params, timeout=90.0):
+                cb = ch._chunks.get(params.get('sessionId'))
+                if cb:
+                    cb('FOCUS: 核查\n')
+                    cb('SILENT')
+                return {'result': {'usage': {'inputTokens': 50, 'outputTokens': 5}}}
+
+            ch._initialized = True
+            ch.proc = None
+            ch._call = _ok_call
+            res = await ch.run_turn('s1', 'model-beta-high', 'ping', emitted.append, effort='high')
+            self.assertEqual(emitted, ['FOCUS: 核查\n', 'SILENT'])
+            self.assertEqual(res['text'], 'FOCUS: 核查\nSILENT')
+        finally:
+            ch.proc = None
+            await ch.close()
+
+    async def test_agy_call_formats_rpc_error_and_close_cleans_tempdirs(self):
+        ch = channels.AgyChannel()
+        work_path = Path(ch.work_dir.name)
+        gem_path = Path(ch.gem_dir.name)
+        try:
+            async def _fake_send(obj):
+                fut = ch._pending.get(obj['id'])
+                if fut and not fut.done():
+                    fut.set_result({'id': obj['id'], 'error': {'code': -32002, 'message': 'Session not found'}})
+
+            ch._send = lambda obj: asyncio.get_running_loop().create_task(_fake_send(obj))
+            with self.assertRaises(RuntimeError) as ctx:
+                await ch._call('session/prompt', {'sessionId': 's1'}, timeout=5.0)
+            self.assertEqual(str(ctx.exception), '[-32002] Session not found')
+            self.assertNotIn("{'code'", str(ctx.exception))
+        finally:
+            ch.proc = None
+            await ch.close()
+        self.assertFalse(work_path.exists())
+        self.assertFalse(gem_path.exists())
+
+    async def test_agy_open_thread_injects_contract_once_and_preserves_on_failure(self):
+        ch = channels.AgyChannel()
+        sent_prompts: list[str] = []
+        mode = ['fail']
+        try:
+            async def _fake_open_session(model, *, force_low=False, effort=None):
+                return 's-contract'
+
+            async def _fake_call(method, params, timeout=90.0):
+                sent_prompts.append(params['prompt'][0]['text'])
+                if mode[0] == 'fail':
+                    raise RuntimeError('transient boom')
+                return {'result': {'usage': {'inputTokens': 10, 'outputTokens': 2}}}
+
+            ch._initialized = True
+            ch.proc = None
+            ch.open_session = _fake_open_session
+            ch._call = _fake_call
+
+            tid = await ch.open_thread('model-beta-high', 'SYS_CONTRACT', effort='high')
+            self.assertEqual(tid, 's-contract')
+
+            # First turn fails -> contract MUST stay pending
+            with self.assertRaises(RuntimeError):
+                await ch.run_turn(tid, 'model-beta-high', 'FIRST_PKT', None, effort='high')
+            self.assertTrue(sent_prompts[-1].startswith('SYS_CONTRACT\n\nFIRST_PKT'))
+
+            # Retry succeeds -> contract injected and consumed; response exposes unified 'tid'
+            mode[0] = 'ok'
+            r1 = await ch.run_turn(tid, 'model-beta-high', 'RETRY_PKT', None, effort='high')
+            self.assertEqual(r1['tid'], 's-contract')
+            self.assertEqual(r1['sid'], 's-contract')
+            self.assertEqual(sent_prompts[-1], 'SYS_CONTRACT\n\nRETRY_PKT')
+
+            # Second turn -> NO duplicate contract prefix
+            r2 = await ch.run_turn(tid, 'model-beta-high', 'SECOND_PKT', None, effort='high')
+            self.assertEqual(r2['tid'], 's-contract')
+            self.assertEqual(sent_prompts[-1], 'SECOND_PKT')
+
+            # Unified lifecycle interface across all 3 concrete channel classes
+            oai = channels.OpenAICompatChannel('http://127.0.0.1:9/v1', 'k')
+            for cls_obj in (ch, channels.CodexChannel(), oai):
+                for m in ('open_thread', 'run_turn', 'reset', 'close'):
+                    self.assertTrue(callable(getattr(cls_obj, m)))
+                if cls_obj is not ch:
+                    await cls_obj.reset()
+                    await cls_obj.close()
+        finally:
+            ch.proc = None
+            await ch.close()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -125,9 +125,9 @@ class TraceLogTests(unittest.TestCase):
 
             # 1. Companion end-to-end trace emission
             class _Ch:
-                async def open_thread(self, model, contract):
+                async def open_thread(self, model, contract='', *, effort=None):
                     return 'tid-1'
-                async def run_turn(self, tid, model, text, on_delta, low_effort=False, images=None):
+                async def run_turn(self, tid, model, text, on_delta, *, effort=None, images=None, on_reset=None):
                     on_delta('FOCUS: 核查日志\n')
                     on_delta('RISK: 发现问题\n\n细节依据\n---QUOTE---\n原句片段')
                     return {'ttft': 0.05, 'total': 0.2, 'usage': {'input': 10}, 'image_count': 0, 'image_fallback': False, 'transient_retry': False}

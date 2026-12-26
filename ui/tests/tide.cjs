@@ -91,7 +91,9 @@ module.exports=async function tide(page,packet){
  assert.equal((await played()).length,3);
  assert([rect.left,rect.right].includes((await played()).at(-1).to_screen.x));
  op=await apply();await op.ack();await op.land({precision:'none',line_rects:[]});
- op=await apply();await op.ack({ok:false});await op.land();
+ op=await apply();await op.ack({ok:false,can_undo:false,reason:'写后校验未确认一致'});await op.land();
+ assert.match(await page.locator('#notice').textContent(),/未能确认.*先查看输入框/);
+ assert.equal(await page.locator('#draftResult button').count(),0);
  op=await apply();await op.ack();await page.waitForTimeout(1250);await op.land();
  op=await apply();await op.ack();await page.locator('#draftResult button').click();await op.land();
  op=await apply();await op.ack();await state([],'switched');await op.land();

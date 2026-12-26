@@ -91,13 +91,8 @@ class LocatorTests(unittest.TestCase):
         self.assertEqual(locator.canonical_model('AGY', 'model-alpha-tiered-high'), 'model-alpha-high')
         self.assertEqual(locator.split_agy_model('model-alpha-tiered-high', force_low=True), ('model-alpha', 'low', 'model-alpha-low'))
         self.assertEqual(locator.split_agy_model('model-alpha-high', force_low=False), ('model-alpha', 'high', 'model-alpha-high'))
-        cat = [
-            {'id': 'codex-alpha', 'name': 'codex-alpha', 'efforts': ['low', 'medium', 'high']},
-            {'id': 'codex-no-low', 'name': 'codex-no-low', 'efforts': ['medium', 'high']},
-        ]
-        self.assertTrue(locator.supports_low_effort('codex-alpha', cat))
-        self.assertFalse(locator.supports_low_effort('codex-no-low', cat))
-        self.assertTrue(locator.supports_low_effort('codex-unknown'))
+        self.assertTrue(locator.supports_low_effort('codex-alpha'))
+        self.assertFalse(locator.supports_low_effort('gpt-4o', [{'id': 'gpt-4o', 'efforts': ['medium']}]))
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             (home / '.codex').mkdir()
@@ -183,10 +178,11 @@ class LocatorTests(unittest.TestCase):
                 self.assertEqual([x['id'] for x in capped], [agy_fresh, cdx_dup])
 
     def test_model_catalog_and_effort_resolution_with_clamp(self):
+        # AGY follow & override & clamp (explicit catalog; public repo has no hardcoded model defaults)
         agy_cat = [
             {'id': 'model-alpha', 'name': 'Model Alpha', 'efforts': ['low', 'medium', 'high', 'xhigh']},
             {'id': 'model-gamma', 'name': 'Model Gamma', 'efforts': ['low', 'medium', 'high']},
-            {'id': 'model-fixed', 'name': 'Model Fixed', 'efforts': []},
+            {'id': 'model-fixed', 'name': 'Orchestrator', 'efforts': []},
         ]
         self.assertEqual(
             locator.resolve_agy_model_effort('model-alpha-tiered-high', 'follow', 'follow', agy_cat),
@@ -205,16 +201,9 @@ class LocatorTests(unittest.TestCase):
             ('model-alpha', 'low', 'model-alpha-low'),
         )
 
-        # Codex follow omits effort (None), override clamps, reads models_cache.json, and returns [] without cache
+        # Codex follow omits effort (None), override clamps, and reads models_cache.json
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            agy_cache = home / 'agy_models_cache.json'
-            with mock.patch.object(locator, 'HOME', home), mock.patch.dict('os.environ', {'SECONDLOOK_AGY_MODELS_CACHE': str(agy_cache)}):
-                self.assertEqual(locator.list_codex_models('.codex'), [])
-                self.assertEqual(locator.list_agy_models(), [])
-                locator.save_agy_models_cache(agy_cat)
-                self.assertEqual(locator.list_agy_models(), agy_cat)
-
             cdx = home / '.codex'
             cdx.mkdir()
             cache = {
@@ -224,6 +213,7 @@ class LocatorTests(unittest.TestCase):
                         'display_name': 'GPT Test Mini',
                         'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'medium'}],
                     },
+                    {'slug': 'qwen-blocked', 'display_name': 'Blocked', 'supported_reasoning_levels': []},
                 ]
             }
             (cdx / 'models_cache.json').write_text(json.dumps(cache), encoding='utf-8')
@@ -316,6 +306,114 @@ class LocatorTests(unittest.TestCase):
             (ann_dir / f'{uid_b}.pbtxt').write_text('title:"研究另想功能缺陷" last_user_view_time:{seconds:1999999999 nanos:500}\n', encoding='utf-8')
             with mock.patch.object(locator, 'HOME', home):
                 self.assertEqual(locator.match_live_thread('AGY', '研究另想功能缺陷')['id'], uid_a)
+
+    def test_codex_markdown_name_archived_conflict_and_ellipsis_title(self):
+        def _init_codex_profile(home: Path, prof: str, ws: Path, rows: list[tuple], idx_entries: list[dict] | None = None):
+            base = home / prof
+            sess_dir = base / 'sessions'
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            db_rows = []
+            for uid, fname, archived, name, title in rows:
+                rpath = sess_dir / fname
+                rpath.write_text('{}\n', encoding='utf-8')
+                db_rows.append((uid, str(rpath), str(ws), 'codex-alpha', 'openai', archived, name, title))
+            db = base / 'state_5.sqlite'
+            con = sqlite3.connect(db)
+            con.execute(
+                'CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, model TEXT, '
+                'model_provider TEXT, archived INTEGER, name TEXT, title TEXT)'
+            )
+            con.executemany('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)', db_rows)
+            con.commit()
+            con.close()
+            if idx_entries is not None:
+                (base / 'session_index.jsonl').write_text(
+                    '\n'.join(json.dumps(e, ensure_ascii=False) for e in idx_entries) + '\n',
+                    encoding='utf-8',
+                )
+
+        # normalize_display_title preserves snake_case identifiers while stripping Markdown syntax
+        self.assertEqual(
+            locator.normalize_display_title('fix_bug_in_remote_mirror.py 与 **AI Core Studio** `code_var`'),
+            'fix_bug_in_remote_mirror.py 与 AI Core Studio code_var',
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            ws = home / 'personal'
+            ws.mkdir()
+
+            uid_md = '01a2a6cb-a442-76c3-a456-20e1929c5aef'
+            uid_arch = '01a2a6cb-0000-7000-8000-000000000001'
+            uid_unnamed = '01a2a6cb-0000-7000-8000-000000000002'
+            uid_dup1 = '01a2a6cb-0000-7000-8000-000000000003'
+            uid_dup2 = '01a2a6cb-0000-7000-8000-000000000004'
+            uid_short = '01a2a6cb-0000-7000-8000-000000000005'
+            uid_acct2 = '01a2a6cb-0000-7000-8000-000000000006'
+            uid_acct3 = '01a2a6cb-0000-7000-8000-000000000007'
+
+            md_name = '你将作为 **AI Core Studio** 的前端与交互主设计师，与后端/桌面壳侧（AGY）并行协作，打造一款精致…'
+            ui_plain = '你将作为 AI Core Studio 的前端与交互主设计师，与后端/桌面壳侧（AGY）并行协作，打造一款精致…'
+            unnamed_raw = (
+                '请梳理 \\*\\*SecondLook\\*\\* 跨机镜像链路并补齐远程会话测试。\\\n'
+                '\\\n\\### 一、排查步骤'
+            )
+
+            _init_codex_profile(
+                home, '.codex', ws,
+                rows=[
+                    (uid_md, 'md.jsonl', 0, md_name, ''),
+                    (uid_arch, 'arch.jsonl', 1, md_name, ''),
+                    (uid_unnamed, 'unnamed.jsonl', 0, '', unnamed_raw),
+                    (uid_dup1, 'dup1.jsonl', 0, '共享长前缀测试任务之模块一详细实现记录', ''),
+                    (uid_dup2, 'dup2.jsonl', 0, '共享长前缀测试任务之模块二详细实现记录', ''),
+                    (uid_short, 'short.jsonl', 0, '短标题测试会话名称完整版本', ''),
+                ],
+                idx_entries=[
+                    {'id': uid_arch, 'thread_name': md_name},
+                    {'id': uid_md, 'thread_name': md_name},
+                ],
+            )
+            _init_codex_profile(
+                home, '.codex-account2', ws,
+                rows=[
+                    (uid_acct2, 'acct2.jsonl', 0, '第二账号专属 **Codex** 远端任务', ''),
+                    (uid_acct3, 'acct3.jsonl', 0, '跨账号重名冲突测试会话', ''),
+                ],
+            )
+            _init_codex_profile(
+                home, '.codex-account3', ws,
+                rows=[
+                    ('01a2a6cb-0000-7000-8000-000000000008', 'acct3b.jsonl', 0, '跨账号重名冲突测试会话', ''),
+                ],
+            )
+
+            with mock.patch.object(locator, 'HOME', home):
+                # 1. Markdown-normalized name binds cleanly even with archived duplicate in session_index
+                hit_md = locator.match_live_thread('Codex', ui_plain, '.codex')
+                self.assertIsNotNone(hit_md)
+                self.assertEqual(hit_md['id'], uid_md)
+                self.assertEqual(hit_md['profile'], '.codex')
+
+                # 2. Unnamed multiline Markdown-escaped threads.title matches via unique ellipsis prefix (>=12 chars)
+                hit_unnamed = locator.match_live_thread('Codex', '请梳理 SecondLook 跨机镜像链路…', '.codex')
+                self.assertIsNotNone(hit_unnamed)
+                self.assertEqual(hit_unnamed['id'], uid_unnamed)
+
+                # 3. Ambiguous active prefix returns None (never misbinds)
+                self.assertIsNone(locator.match_live_thread('Codex', '共享长前缀测试任务之模块…', '.codex'))
+
+                # 4. Short ellipsis (<12 chars) and NEW_CHAT placeholders return None
+                self.assertIsNone(locator.match_live_thread('Codex', '短标题测试…', '.codex'))
+                self.assertIsNone(locator.match_live_thread('Codex', '新聊天', '.codex'))
+                self.assertIsNone(locator.match_live_thread('Codex', 'New thread', '.codex'))
+
+                # 5. Mirror resolver finds non-default profile and rejects cross-profile ambiguity
+                hit_mirror = locator.match_live_thread_for_mirror('Codex', '第二账号专属 Codex 远端任务')
+                self.assertIsNotNone(hit_mirror)
+                self.assertEqual(hit_mirror['id'], uid_acct2)
+                self.assertEqual(hit_mirror['profile'], '.codex-account2')
+                self.assertIsNone(locator.match_live_thread_for_mirror('Codex', '跨账号重名冲突测试会话'))
 
 
 if __name__ == '__main__':

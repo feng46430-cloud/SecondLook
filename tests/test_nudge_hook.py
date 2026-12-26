@@ -132,8 +132,8 @@ class NudgeHookTests(unittest.TestCase):
             )
             ctx = json.loads(p1.stdout)['injectSteps'][0]['systemMessage']['systemMessage']
             self.assertIn('本轮新提醒', ctx)
-            self.assertIn('对照一手事实核实该疑点', ctx)
-            self.assertIn('无需额外解释', ctx)
+            self.assertIn('独立思考者', ctx)
+            self.assertIn('你仍然对最终交付承担完整责任', ctx)
 
     def test_any_workspace_path_or_omitted_cwd_allowed(self):
         script = str(CORE / 'nudge_hook.py')
@@ -152,38 +152,31 @@ class NudgeHookTests(unittest.TestCase):
                 )
                 ctx = json.loads(pr.stdout)['hookSpecificOutput']['additionalContext']
                 self.assertIn(f'不限目录{idx}', ctx)
-                self.assertIn('对照一手事实核实该疑点', ctx)
-                self.assertIn('无需额外解释', ctx)
+                self.assertIn('独立思考者', ctx)
+                self.assertIn('你仍然对最终交付承担完整责任', ctx)
 
     def test_format_nudge_context_non_binding_tone(self):
         ctx_soft = nudge_hook.format_nudge_context([
             {'opinion_id': 'op-s', 'level': 'soft', 'summary': '可参考点', 'evidence': 'a.py:1'},
         ])
         self.assertIn('轻提示', ctx_soft)
-        self.assertIn('对照一手事实核实该疑点', ctx_soft)
-        self.assertIn('确认与当前事实不符时才跳过', ctx_soft)
-        self.assertIn('无需额外解释', ctx_soft)
-        self.assertNotIn('不具强制力', ctx_soft)
-        self.assertNotIn('可直接忽略', ctx_soft)
-        self.assertNotIn('不要直接跳过', ctx_soft)
-        self.assertNotIn('简短说明依据', ctx_soft)
+        self.assertIn('独立思考者', ctx_soft)
+        self.assertIn('找到决定分歧的关键事实', ctx_soft)
+        self.assertIn('你仍然对最终交付承担完整责任', ctx_soft)
+        self.assertNotIn('以上包含高危核查项', ctx_soft)
 
         ctx_hard = nudge_hook.format_nudge_context([
             {'opinion_id': 'op-h', 'level': 'hard', 'summary': '高危隐患', 'evidence': 'b.py:2'},
         ])
         self.assertIn('高危核查', ctx_hard)
-        self.assertIn('不要直接跳过', ctx_hard)
-        self.assertIn('用一句一手证据简短说明依据后再继续', ctx_hard)
-        self.assertNotIn('无需额外解释', ctx_hard)
-        self.assertNotIn('可直接忽略', ctx_hard)
-        self.assertNotIn('不具强制力', ctx_hard)
+        self.assertIn('以上包含高危核查项', ctx_hard)
+        self.assertIn('你仍然对最终交付承担完整责任', ctx_hard)
 
         ctx_mix = nudge_hook.format_nudge_context([
             {'opinion_id': 'op-s', 'level': 'soft', 'summary': '轻', 'evidence': 'a.py:1'},
             {'opinion_id': 'op-h', 'level': 'hard', 'summary': '重', 'evidence': 'b.py:2'},
         ])
-        self.assertIn('不要直接跳过', ctx_mix)
-        self.assertIn('简短说明依据', ctx_mix)
+        self.assertIn('以上包含高危核查项', ctx_mix)
 
     def test_tiered_consume_stop_vs_active(self):
         with tempfile.TemporaryDirectory() as td:
@@ -284,7 +277,7 @@ class NudgeHookTests(unittest.TestCase):
             nudge_hook.clear_session_nudges('rc-0', nudge_dir=td)
             self.assertEqual(nudge_hook.drain_nudge_receipts('rc-0', nudge_dir=td), [])
 
-            # Batch: 1 expired (dropped) + 2 delivered -> receipt only contains the 2 delivered with exact revisions
+            # Batch: 1 expired + 2 delivered -> unified lifecycle receipt carries all 3 (sent + expired)
             nudge_hook.write_nudge('rc-1', 't2', 'exp-1', '过期', 'e0', ttl_seconds=0, nudge_dir=td, level='soft', revision='rev-exp', platform='AGY')
             time.sleep(0.05)
             nudge_hook.write_nudge('rc-1', 't2', 'ok-1', '有效1', 'e1', ttl_seconds=60, nudge_dir=td, level='soft', revision='rev-a', platform='AGY')
@@ -300,6 +293,7 @@ class NudgeHookTests(unittest.TestCase):
             self.assertEqual([(r['opinion_id'], r['revision'], r['turn_id'], r['platform'], r['phase']) for r in rcpts], [
                 ('ok-1', 'rev-a', 't2', 'AGY', 'sent'),
                 ('ok-2', 'rev-b', 't2', 'AGY', 'sent'),
+                ('exp-1', 'rev-exp', 't2', 'AGY', 'expired'),
             ])
             # Second drain is empty
             self.assertEqual(nudge_hook.drain_nudge_receipts('rc-1', nudge_dir=td), [])
@@ -517,6 +511,79 @@ class NudgeHookTests(unittest.TestCase):
             self.assertGreaterEqual(inj['data']['queue_wait_ms_max'], 0.0)
             self.assertEqual(len(inj['data']['end_to_end_ms_list']), 1)
             self.assertGreaterEqual(inj['data']['end_to_end_ms_list'][0], 1250.5)
+
+    def test_unified_queue_carryover_and_dropped_receipts_agy_and_codex(self):
+        script = str(CORE / 'nudge_hook.py')
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1) Normal overflow eviction returns evicted_items metadata and never evicts carry_over
+            nudge_hook.write_nudge('ov1', 't1', 'co-1', '跨轮高危', 'ev-co', ttl_seconds=600, nudge_dir=td, level='hard', revision='r-co', platform='AGY', carry_over=True)
+            for idx in range(3):
+                nudge_hook.write_nudge('ov1', 't1', f'n-{idx}', f'普通{idx}', 'ev', nudge_dir=td, level='soft', revision=f'r-{idx}', platform='AGY')
+            res_ov = nudge_hook.write_nudge_detailed('ov1', 't1', 'n-3', '普通3', 'ev', nudge_dir=td, level='soft', revision='r-3', platform='AGY')
+            self.assertEqual(res_ov['evicted'], ['n-0'])
+            self.assertEqual(res_ov['evicted_items'][0]['revision'], 'r-0')
+            items_ov = json.loads((td_p / 'agy.ov1.json').read_text(encoding='utf-8'))['items']
+            self.assertTrue(any(it['opinion_id'] == 'co-1' and it.get('carry_over') for it in items_ov))
+
+            # 2) clear_session_nudges(keep_carryover=True) keeps carry_over while dropping normal notes
+            nudge_hook.clear_session_nudges('ov1', nudge_dir=td, platform='AGY', keep_carryover=True)
+            items_kept = json.loads((td_p / 'agy.ov1.json').read_text(encoding='utf-8'))['items']
+            self.assertEqual([it['opinion_id'] for it in items_kept], ['co-1'])
+
+            # 3) AGY invocationNum==0 drops old normal notes (receipt phase=dropped) and delivers carry_over once
+            nudge_hook.write_nudge('ov1', 't1', 'old-mid', '旧中途', 'ev-mid', nudge_dir=td, level='soft', revision='r-mid', platform='AGY')
+            pa0 = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
+                input=json.dumps({'conversationId': 'ov1', 'turn_id': 't2', 'invocationNum': 0}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            out0 = json.loads(pa0.stdout)
+            ctx0 = out0['injectSteps'][0]['systemMessage']['systemMessage']
+            self.assertIn('上轮交卷未结高危核查', ctx0)
+            self.assertIn('跨轮高危', ctx0)
+            self.assertNotIn('旧中途', ctx0)
+            rcpts0 = nudge_hook.drain_nudge_receipts('ov1', nudge_dir=td, platform='AGY')
+            by_id0 = {r['opinion_id']: r['phase'] for r in rcpts0}
+            self.assertEqual(by_id0, {'co-1': 'sent', 'old-mid': 'dropped'})
+            # Single-shot: second invocationNum==0 emits nothing
+            pa0_dup = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
+                input=json.dumps({'conversationId': 'ov1', 'turn_id': 't2', 'invocationNum': 0}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            self.assertEqual(pa0_dup.stdout.strip(), '')
+
+            # 4) Codex post_tool keeps carry_over on SAME turn, delivers once on NEXT turn
+            nudge_hook.write_nudge('cdx-co', 't10', 'c-co', 'Codex未结高危', 'ev-c', ttl_seconds=600, nudge_dir=td, level='hard', revision='rc-1', platform='Codex', carry_over=True)
+            pc_same = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': 'cdx-co', 'turn_id': 't10'}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            self.assertEqual(pc_same.stdout.strip(), '')
+            self.assertTrue((td_p / 'codex.cdx-co.json').exists())
+
+            pc_next = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': 'cdx-co', 'turn_id': 't11'}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            self.assertIn('Codex未结高危', pc_next.stdout)
+            self.assertFalse((td_p / 'codex.cdx-co.json').exists())
+            rcpts_c = nudge_hook.drain_nudge_receipts('cdx-co', nudge_dir=td, platform='Codex')
+            self.assertEqual([(r['opinion_id'], r['phase'], r.get('carry_over')) for r in rcpts_c], [('c-co', 'sent', True)])
+
+            # 5) turn_mismatch non-carry item emits dropped receipt even with empty stdout
+            nudge_hook.write_nudge('tm1', 't1', 'tm-old', '旧轮普通', 'ev', nudge_dir=td, level='soft', revision='rv-tm', platform='Codex')
+            pc_tm = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': 'tm1', 'turn_id': 't2'}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            self.assertEqual(pc_tm.stdout.strip(), '')
+            rcpts_tm = nudge_hook.drain_nudge_receipts('tm1', nudge_dir=td, platform='Codex')
+            self.assertEqual([(r['opinion_id'], r['phase'], r.get('reason')) for r in rcpts_tm], [('tm-old', 'dropped', 'turn_mismatch')])
 
 
 if __name__ == '__main__':
