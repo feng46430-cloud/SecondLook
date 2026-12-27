@@ -16,8 +16,8 @@ async function check(browser, suite) {
     window.requests = [];
     window.sent = [];
     window.SecondLookHost = {
-      focus(){}, regions(rects){window.hitBoxes=rects}, hideGhost(){window.requests.push('hide')}, clearHighlight(){}, highlightQuote(){},
-      showGhost(...args){ window.requests.push(args) }
+      focus(){}, regions(rects){window.hitBoxes=rects},
+      focusSession(sid, plat){window.requests.push({focusSession:[sid, plat]})}
     };
     window.WebSocket = class {
       static OPEN = 1;
@@ -210,7 +210,7 @@ async function run(suite) {
 }
 module.exports=run;
 if(require.main===module){
- const suite = process.argv.includes('--tide') ? require('./tide.cjs') :
+ const suite = process.argv.includes('--fleet') ? require('./fleet_and_chains.cjs') :
     process.argv.includes('--flow') ? require('./flow.cjs') :
     process.argv.includes('--ime') ? require('./ime.cjs') :
     process.argv.includes('--quiet') ? require('./quiet.cjs') :
@@ -224,6 +224,7 @@ if(require.main===module){
     process.argv.includes('--tone') ? require('./tone.cjs') :
     process.argv.includes('--audience') ? require('./audience.cjs') :
     process.argv.includes('--draft') ? require('./draft.cjs') :
+    process.argv.includes('--polish') ? require('./polish.cjs') :
     process.argv.includes('--reading') ? require('./reading.cjs') :
     process.argv.includes('--nudge-bridge') ? require('./nudge_bridge.cjs') :
     process.argv.includes('--nudge') ? require('./nudge.cjs') : null;

@@ -182,7 +182,7 @@ class LocatorTests(unittest.TestCase):
         agy_cat = [
             {'id': 'model-alpha', 'name': 'Model Alpha', 'efforts': ['low', 'medium', 'high', 'xhigh']},
             {'id': 'model-gamma', 'name': 'Model Gamma', 'efforts': ['low', 'medium', 'high']},
-            {'id': 'model-fixed', 'name': 'Orchestrator', 'efforts': []},
+            {'id': 'model-fixed', 'name': 'Model Fixed', 'efforts': []},
         ]
         self.assertEqual(
             locator.resolve_agy_model_effort('model-alpha-tiered-high', 'follow', 'follow', agy_cat),

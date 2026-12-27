@@ -12,24 +12,32 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, Sequence
 import zipfile
 
+import nudge_hook
 from surge_models import (
     EnvContext,
     HIGH_RISK_CONFIG_RE,
     NativeSnapshot,
+    READONLY_TOOL_NAMES,
     SurgeEvent,
+    UserMessage,
+    _EXIT_RE,
+    _SYS_MSG_HEADER_RE,
     _one_line,
     classify_command,
-    compact_long_user_paste,
     extract_code_anchors,
     extract_file_range_and_anchor,
     extract_key_result_line,
     extract_thinking_signal,
+    format_image_ref,
     has_inner_error,
+    make_turn_anchor_fp,
     relpath_clean,
+    render_user_message,
     short_ts,
+    spill_long_content,
 )
 
 _USER_REQ_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
@@ -38,11 +46,6 @@ _MENTION_BLOCK_RE = re.compile(
     r'(@\[[^\]]+\])\s+is a \[([^\]]+)\]:\s*(.*?)(?=\n\s*@\[[^\]]+\]\s+is a \[|\Z)',
     re.S,
 )
-_SYS_MSG_HEADER_RE = re.compile(
-    r'\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=(.*)',
-    re.S,
-)
-_EXIT_RE = re.compile(r'(?:exit(?:_code|\s+code)?|exited with code|returncode)\s*[:=]?\s*(-?\d+)', re.I)
 _DURATION_S_RE = re.compile(r'Duration:\s*([^\r\n]+)')
 _TASK_ID_RE = re.compile(r'\btask-(\d+)\b', re.I)
 _CREATED_RE = re.compile(r'Created At:\s*([^\r\n]+)')
@@ -50,11 +53,7 @@ _COMPLETED_RE = re.compile(r'Completed At:\s*([^\r\n]+)')
 _BLOCKER_RE = re.compile(r'(?:VERDICT\s*:\s*\S+|\[?BLOCKER\]?|FAIL(?:ED)?|阻断|失败|报错|异常|遗漏|越界)', re.I)
 _STOP_HOOK_RE = re.compile(r'Stop hook blocked termination:\s*(.*)', re.S)
 
-_READONLY_TOOLS = frozenset((
-    'read_file', 'view_file', 'view_file_outline', 'view_code_item',
-    'grep_search', 'find_by_name', 'list_dir', 'read_resource',
-    'list_resources', 'read_url_content', 'search_web',
-))
+_READONLY_TOOLS = READONLY_TOOL_NAMES
 _EDIT_TOOLS = frozenset(('edit_file', 'write_file', 'apply_patch', 'replace_file_content'))
 
 
@@ -116,8 +115,8 @@ def _parse_duration_str_ms(dur_s: str) -> int | None:
     return ms if ms > 0 else None
 
 
-def parse_user_input_text(raw_content: str, media: Any = None, cwd_roots: tuple[str, ...] = ()) -> str:
-    """Extract clean user request AND inline-expand @[Quote]/@[Side question]/@[ITEM] bodies."""
+def _split_user_input(raw_content: str, media: Any = None, cwd_roots: tuple[str, ...] = ()) -> tuple[tuple[str, str], ...]:
+    """Split user input into ordered ('text'|'media', value) segments."""
     content = raw_content or ''
     m_req = _USER_REQ_RE.search(content)
     req_text = m_req.group(1).strip() if m_req else content.strip()
@@ -139,24 +138,33 @@ def parse_user_input_text(raw_content: str, media: Any = None, cwd_roots: tuple[
                     else:
                         mentions.append(quote_txt)
                 else:
-                    compact = _one_line(' / '.join(clean_lines), 1500)
-                    mentions.append(f'[{tag}({kind}): {compact}]')
+                    mentions.append(f'[{tag}({kind}): {" / ".join(clean_lines)}]')
 
-    parts = [req_text] if req_text else []
-    parts.extend(mentions)
+    segments: list[tuple[str, str]] = []
+    text_parts = [req_text] if req_text else []
+    text_parts.extend(mentions)
+    body_txt = '\n'.join(text_parts).strip()
+    if body_txt:
+        segments.append(('text', body_txt))
     if media:
         if isinstance(media, list):
-            names = []
             for item in media:
                 if isinstance(item, dict):
-                    names.append(str(item.get('path') or item.get('name') or item.get('mime_type') or '附件'))
+                    raw_ref = str(item.get('path') or item.get('url') or item.get('data_url') or item.get('uri') or '').strip()
+                    mime = str(item.get('mime_type') or item.get('mimeType') or item.get('mime') or '').strip()
+                    label = str(item.get('name') or '').strip()
+                    segments.append(('media', format_image_ref(raw_ref, mime=mime, label=label, cwd_roots=cwd_roots)))
                 else:
-                    names.append(str(item)[:60])
-            if names:
-                parts.append(f'[附图/附件: {", ".join(relpath_clean(n, cwd_roots) for n in names[:4])}]')
+                    segments.append(('media', format_image_ref(str(item), cwd_roots=cwd_roots)))
         else:
-            parts.append('[附图/附件]')
-    return '\n'.join(parts).strip()
+            segments.append(('media', '[附图/附件]'))
+    return tuple(segments)
+
+
+def parse_user_input_text(raw_content: str, media: Any = None, cwd_roots: tuple[str, ...] = ()) -> str:
+    """Extract clean user request AND inline-expand @[Quote]/@[Side question]/@[ITEM] bodies."""
+    segments = _split_user_input(raw_content, media, cwd_roots)
+    return '\n'.join(v for _k, v in segments if v).strip()
 
 
 def _summarize_bg_result(body: str) -> tuple[int | None, int | None, str, str]:
@@ -166,12 +174,16 @@ def _summarize_bg_result(body: str) -> tuple[int | None, int | None, str, str]:
     dur_ms = _parse_duration_str_ms(dm.group(1)) if dm else None
     tm = _TASK_ID_RE.search(body)
     task_ref = f'task-{tm.group(1)}.log' if tm else ''
-    key_res = extract_key_result_line(body, exit_code=code, max_chars=240)
+    key_res = extract_key_result_line(body, exit_code=code)
     return code, dur_ms, task_ref, key_res
 
 
-def _extract_edit_summary(name: str, args: dict[str, Any], cwd_roots: tuple[str, ...] = ()) -> tuple[str, str]:
-    """Use stdlib `difflib.unified_diff(..., n=0)` for accurate +/- line counts and anchors."""
+def _extract_edit_summary(
+    name: str,
+    args: dict[str, Any],
+    cwd_roots: tuple[str, ...] = (),
+) -> tuple[str, str, bool]:
+    """Use stdlib `difflib.unified_diff(..., n=2)` for +/- counts, anchors, and inline diff (spill >2500 chars)."""
     raw_path = str(args.get('Path') or args.get('path') or args.get('TargetFile') or '')
     rp = relpath_clean(raw_path, cwd_roots)
     if name == 'write_file':
@@ -179,78 +191,53 @@ def _extract_edit_summary(name: str, args: dict[str, Any], cwd_roots: tuple[str,
         anchors, _, _ = extract_code_anchors(content, file_path=raw_path)
         lines_n = len(content.split('\n')) if content else 0
         mode = '追加' if args.get('Append') else ('覆写' if args.get('Overwrite') else '新建')
-        detail = f'{mode} {lines_n}行'
+        base_detail = f'{mode} {lines_n}行'
         if anchors:
-            detail += f'，符号: {", ".join(anchors)}'
-        return rp, detail
+            base_detail += f'，符号: {", ".join(anchors)}'
+        body = content.strip()
+        if not body:
+            return rp, base_detail, False
+        disp, was_sp, _p = spill_long_content(body, title=f'{rp} {base_detail}', threshold=2500)
+        return rp, f'{base_detail}\n{disp}', was_sp
 
-    edits = args.get('Edits')
-    items = [e for e in edits if isinstance(e, dict)] if isinstance(edits, list) and edits else [args]
+    if name == 'apply_patch':
+        patch_txt = str(args.get('input') or args.get('patch') or '').strip()
+        anchors, added, removed = extract_code_anchors(patch_txt, file_path=raw_path)
+        base_detail = f'+{added}/-{removed}行'
+        if anchors:
+            base_detail += f'，锚点: {", ".join(anchors)}'
+        if not patch_txt:
+            return rp, base_detail, False
+        disp, was_sp, _p = spill_long_content(patch_txt, title=f'{rp} {base_detail}', threshold=2500)
+        return rp, f'{base_detail}\n{disp}', was_sp
+
+    raw_items = args.get('Edits') or args.get('ReplacementChunks')
+    items = [e for e in raw_items if isinstance(e, dict)] if isinstance(raw_items, list) and raw_items else [args]
     diff_lines: list[str] = []
     for e in items:
-        t = str(e.get('Target') or '')
-        r = str(e.get('Replacement') or '')
+        t = str(e.get('Target') if e.get('Target') is not None else (e.get('TargetContent') or ''))
+        r = str(e.get('Replacement') if e.get('Replacement') is not None else (e.get('ReplacementContent') or ''))
         if not t and not r:
             continue
-        t_lines = t.split('\n')
-        r_lines = r.split('\n')
-        if len(t_lines) + len(r_lines) > 2000:
-            return rp, f'大块改写（原{len(t_lines)}行→新{len(r_lines)}行，跳过逐行diff）'
         diff_lines.extend(
-            difflib.unified_diff(
-                t_lines,
-                r_lines,
-                lineterm='',
-                n=0,
-            )
+            list(
+                difflib.unified_diff(
+                    t.split('\n'),
+                    r.split('\n'),
+                    lineterm='',
+                    n=2,
+                )
+            )[2:]
         )
-    joined = '\n'.join(diff_lines)
-    anchors, added, removed = extract_code_anchors(joined, file_path=raw_path)
-    detail = f'+{added}/-{removed}行'
+    hunk_body = '\n'.join(diff_lines)
+    anchors, added, removed = extract_code_anchors(hunk_body, file_path=raw_path)
+    base_detail = f'+{added}/-{removed}行'
     if anchors:
-        detail += f'，锚点: {", ".join(anchors)}'
-    return rp, detail
-
-
-def format_step_pull(rows: list[dict[str, Any]]) -> str:
-    """Render readable raw step content without token counts, model metadata, or indent bloat."""
-    blocks: list[str] = []
-    for r in rows:
-        si = r.get('step_index')
-        rt = str(r.get('type') or '')
-        st = str(r.get('status') or '')
-        hdr = f'=== step#{si} {rt} ({st}) ==='
-        lines = [hdr]
-        if r.get('exit_code') is not None:
-            lines.append(f"exit_code: {r['exit_code']}")
-        if r.get('error'):
-            lines.append(f"error: {r['error']}")
-        thinking = str(r.get('thinking') or '').strip()
-        if thinking:
-            lines.append('thinking:\n' + thinking)
-        tcs = r.get('tool_calls') or []
-        if isinstance(tcs, list) and tcs:
-            for tc in tcs:
-                if not isinstance(tc, dict):
-                    continue
-                tname = str(tc.get('name') or '')
-                args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
-                lines.append(f'tool: {tname}')
-                for key in ('Path', 'CommandLine', 'toolSummary', 'plan', 'reason', 'Prompt', 'Message', 'Target', 'Replacement', 'Content'):
-                    val = args.get(key)
-                    if val is not None and str(val) != '':
-                        lines.append(f'  {key}:\n{val}' if '\n' in str(val) else f'  {key}: {val}')
-                edits = args.get('Edits')
-                if isinstance(edits, list) and edits:
-                    for idx, e in enumerate(edits, start=1):
-                        if isinstance(e, dict):
-                            lines.append(f'  edit#{idx} Target:\n{e.get("Target", "")}')
-                            lines.append(f'  edit#{idx} Replacement:\n{e.get("Replacement", "")}')
-        content = str(r.get('content') or '').strip()
-        if content:
-            lines.append('content:\n' + content)
-        blocks.append('\n'.join(lines))
-    return '\n\n'.join(blocks)
+        base_detail += f'，锚点: {", ".join(anchors)}'
+    if not hunk_body:
+        return rp, base_detail, False
+    disp, was_sp, _p = spill_long_content(hunk_body, title=f'{rp} {base_detail}', threshold=2500)
+    return rp, f'{base_detail}\n{disp}', was_sp
 
 
 def _discover_north_star(workspace_root: Path | None, cid: str = '') -> str:
@@ -290,27 +277,37 @@ def _parse_system_message(
     """Parse one SYSTEM_MESSAGE row. Returns (event_or_None, seen_subagent_id_or_empty)."""
     content = str(row.get('content') or '')
     if '[SecondLook 轻拍肩提醒]' in content:
-        oids = re.findall(r'\[([A-Za-z0-9_-]+)\s*\|\s*(?:轻提示|高危核查|上轮交卷未结高危核查)\]', content)
+        track_alt = '|'.join(re.escape(lbl) for lbl in nudge_hook.TRACK_LABELS.values())
+        matches = list(re.finditer(
+            rf'\[(?:update:[A-Za-z0-9_-]+\s*→\s*reply:)?([A-Za-z0-9_-]+)\s*\|\s*(?:({track_alt})\s*\|\s*)?(?:轻提示|高危核查|上轮交卷高危核查|上轮交卷跨轮提醒|上轮交卷未结高危核查)\](?:\r?\n要点：([^\r\n]+))?',
+            content,
+        ))
+        oids: list[str] = []
+        parts: list[str] = []
+        for m in matches:
+            oid, t_lbl, summ = m.group(1), m.group(2) or '', (m.group(3) or '').strip()
+            oids.append(oid)
+            summ_1l = ' '.join(summ.split()) if summ else ''
+            if len(summ_1l) > 60:
+                summ_1l = summ_1l[:60] + '…'
+            prefix = f'[{t_lbl}] 卡 {oid}' if t_lbl else f'卡 {oid}'
+            parts.append(f'{prefix}：{summ_1l}' if summ_1l else prefix)
         if not oids:
             m_old = re.search(r'\[([a-f0-9]{8,12})\s*\|', content)
             if m_old:
                 oids = [m_old.group(1)]
-        if not oids:
-            oid_s = '轻拍提醒'
-        elif len(oids) == 1:
-            oid_s = f'卡 {oids[0]}'
-        else:
-            oid_s = f'卡 {",".join(oids)}'
+        oid_s = '；'.join(parts) if parts else '轻拍提醒'
         return SurgeEvent(
             seq=0, ts=ts, ts_ms=ts_ms, kind='回执', handle=step_h, turn_id=cur_turn_id, u_num=cur_u_num,
             title=f'另想轻拍肩已送达主 AI（{oid_s}）',
-            detail=f'ids={",".join(oids)}' if oids else '',
+            detail='',
+            receipt_ids=tuple(oids),
             pull_ref=step_h, raw_line_idx=line_idx,
         ), ''
 
     if 'Stop hook blocked termination:' in content:
         sm = _STOP_HOOK_RE.search(content)
-        reason = _one_line(sm.group(1).replace('</SYSTEM_MESSAGE>', '') if sm else '', 200)
+        reason = sm.group(1).replace('</SYSTEM_MESSAGE>', '').strip() if sm else ''
         return SurgeEvent(
             seq=0, ts=ts, ts_ms=ts_ms, kind='拦停', handle=step_h, turn_id=cur_turn_id, u_num=cur_u_num,
             title=f'Stop Hook 拦停交卷：{reason}',
@@ -329,10 +326,9 @@ def _parse_system_message(
         if 'Background command is still running' in body:
             tm = _TASK_ID_RE.search(body)
             task_ref = f'task-{tm.group(1)}.log' if tm else step_h
-            lead = _one_line(body, 180)
             return SurgeEvent(
                 seq=0, ts=ts, ts_ms=ts_ms, kind='后台运行中', handle=step_h, turn_id=cur_turn_id, u_num=cur_u_num,
-                title=f'{task_tag} 仍在运行（{lead}）',
+                title=f'{task_tag} 仍在运行（{body}）',
                 exit_code=None, is_error=False,
                 pull_ref=task_ref, raw_line_idx=line_idx,
             ), ''
@@ -347,21 +343,60 @@ def _parse_system_message(
         ), ''
 
     if priority == 'MESSAGE_PRIORITY_HIGH' and not body.lstrip().startswith('[Notice'):
-        lines = [ln.strip() for ln in body.split('\n') if ln.strip()]
-        lead = _one_line(lines[0] if lines else '', 140)
-        sig = [_one_line(ln, 140) for ln in lines[1:] if _BLOCKER_RE.search(ln)][:2]
-        det = ' | '.join(sig)
         sa_id = sender.rsplit('/', 1)[-1]
+        lines = [ln.strip() for ln in body.split('\n') if ln.strip()]
+        sig = [ln for ln in lines[1:] if _BLOCKER_RE.search(ln)]
+        lead_disp, was_t, _ = spill_long_content(body, title=(lines[0] if lines else sa_id))
+        det = ' | '.join(sig) if was_t else ''
         return SurgeEvent(
             seq=0, ts=ts, ts_ms=ts_ms, kind='协作回信', handle=step_h, turn_id=cur_turn_id, u_num=cur_u_num,
-            title=f'{sa_id}：{lead}',
-            detail=det, pull_ref=step_h, raw_line_idx=line_idx,
+            title=f'{sa_id}：{lead_disp}',
+            detail=det, pull_ref=step_h, raw_line_idx=line_idx, truncated=was_t,
         ), sa_id
     return None, ''
 
 
+def prune_agy_rollback_rows(rows: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Prune rolled-back AGY transcript branches whenever integer step_index steps backwards or repeats."""
+    active: list[dict[str, Any]] = []
+    last_int_step: int | None = None
+    rollbacks = 0
+    for row in rows:
+        si = row.get('step_index')
+        if isinstance(si, int) and not isinstance(si, bool):
+            if last_int_step is not None and si <= last_int_step:
+                rollbacks += 1
+                while active:
+                    prev_si = active[-1].get('step_index')
+                    if isinstance(prev_si, int) and not isinstance(prev_si, bool):
+                        if prev_si < si:
+                            break
+                    active.pop()
+            last_int_step = si
+        active.append(row)
+    return active, rollbacks
+
+
+def extract_turn_anchors(rows: Sequence[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
+    """Build ordered (turn_id, anchor_fp) pairs from pruned active AGY rows."""
+    anchors: list[tuple[str, str]] = []
+    u_idx = 0
+    for row in rows:
+        if row.get('type') != 'USER_INPUT':
+            continue
+        if str(row.get('status') or '').upper() == 'CANCELED':
+            continue
+        u_idx += 1
+        step_idx = row.get('step_index')
+        step_h = f'step#{step_idx}' if (isinstance(step_idx, int) and not isinstance(step_idx, bool)) else f'u#{u_idx}'
+        raw_ts = str(row.get('created_at') or '')
+        txt = parse_user_input_text(str(row.get('content') or ''), row.get('media'))
+        anchors.append((f'agy-{u_idx}', make_turn_anchor_fp(step_h, raw_ts, txt)))
+    return tuple(anchors)
+
+
 class AgyNativeSource:
-    """Read-only official native AGY transcript + assets reader with zero-leakage pull_handle."""
+    """Read-only official native AGY transcript + assets reader."""
 
     def __init__(
         self,
@@ -373,20 +408,19 @@ class AgyNativeSource:
         brain_dir: Path | None = None,
         workspace_root: Path | None = None,
         project_north_star: str = '',
+        prune_rollbacks: bool = True,
     ) -> None:
-        self.objs = objs
+        if prune_rollbacks:
+            self.objs, self.rollback_count = prune_agy_rollback_rows(objs)
+        else:
+            self.objs, self.rollback_count = list(objs), 0
         self.session_id = session_id
         self.zip_path = zip_path
         self.zip_prefix = zip_prefix.rstrip('/')
         self.brain_dir = brain_dir
         self.workspace_root = workspace_root
         self._explicit_north_star = project_north_star
-        self._step_index_map: dict[int, list[dict[str, Any]]] = {}
-        for o in objs:
-            si = o.get('step_index')
-            if isinstance(si, int):
-                self._step_index_map.setdefault(si, []).append(o)
-        self.u_indices = [i for i, o in enumerate(objs) if o.get('type') == 'USER_INPUT']
+        self.u_indices = [i for i, o in enumerate(self.objs) if o.get('type') == 'USER_INPUT']
 
     @classmethod
     def from_zip(
@@ -407,6 +441,7 @@ class AgyNativeSource:
             zip_path=zp,
             zip_prefix=prefix_dir,
             project_north_star=project_north_star,
+            prune_rollbacks=False,
         )
 
     @classmethod
@@ -473,7 +508,7 @@ class AgyNativeSource:
         self,
         max_line_idx: int,
         start_u_num: int = 72,
-    ) -> tuple[EnvContext, list[SurgeEvent], list[tuple[str, str]], str, str]:
+    ) -> tuple[EnvContext, list[SurgeEvent], list[UserMessage], str, str]:
         """Strictly offline zero-future-leakage snapshot up to `max_line_idx` (inclusive).
 
         EnvContext (model & seen subagents) is strictly derived from rows <= hi.
@@ -486,7 +521,7 @@ class AgyNativeSource:
             return env, [], [], '', f'U{start_u_num:03d}'
 
         events: list[SurgeEvent] = []
-        user_messages: list[tuple[str, str]] = []
+        user_messages: list[UserMessage] = []
         seen_subagents: list[str] = []
         seen_subagent_set: set[str] = set()
         seq = 0
@@ -534,9 +569,10 @@ class AgyNativeSource:
                 u_counter += 1
                 cur_u_num = f'U{u_counter:03d}'
                 cur_turn_id = f'agy-{u_counter}'
-                expanded = parse_user_input_text(str(row.get('content') or ''), row.get('media'), cwd_roots)
-                user_messages.append((cur_u_num, expanded))
-                ev_title, was_ext = compact_long_user_paste(expanded, step_h, threshold=2500, head_keep=600, tail_keep=400)
+                segs = _split_user_input(str(row.get('content') or ''), row.get('media'), cwd_roots)
+                um = UserMessage(label=cur_u_num, parts=segs)
+                user_messages.append(um)
+                ev_title, was_ext = render_user_message(um)
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='用户', handle=cur_u_num, turn_id=cur_turn_id, u_num=cur_u_num,
                     title=ev_title, pull_ref=step_h, raw_line_idx=i, truncated=was_ext,
@@ -567,10 +603,9 @@ class AgyNativeSource:
                 if thinking:
                     sig_txt, was_trunc = extract_thinking_signal(thinking)
                     if sig_txt:
-                        disp = f'{sig_txt}（共 {len(thinking)} 字，句柄 {step_h}）' if was_trunc else sig_txt
                         _push(SurgeEvent(
                             seq=0, ts=ts, ts_ms=ts_ms, kind='想', handle=step_h, turn_id=cur_turn_id, u_num=cur_u_num,
-                            title=disp, pull_ref=step_h, raw_line_idx=i, truncated=was_trunc,
+                            title=sig_txt, pull_ref=step_h, raw_line_idx=i, truncated=was_trunc,
                         ))
 
                 tcs = row.get('tool_calls') or []
@@ -629,22 +664,16 @@ class AgyNativeSource:
                             continue
                         if tname == 'enter_plan_mode':
                             reason_raw = str(args.get('reason') or '').strip()
-                            was_t = len(reason_raw) > 260
-                            reason = _one_line(reason_raw, 260)
-                            if was_t:
-                                reason += f'（原文共 {len(reason_raw)} 字，句柄 {step_h}）'
+                            reason_disp, was_t, _ = spill_long_content(reason_raw)
                             _push(SurgeEvent(
                                 seq=0, ts=ts, ts_ms=ts_ms, kind='切换', handle=step_h, turn_id=cur_turn_id, u_num=cur_u_num,
-                                title=f'enter_plan_mode：{reason}' if reason else 'enter_plan_mode',
+                                title=f'enter_plan_mode：{reason_disp}' if reason_disp else 'enter_plan_mode',
                                 pull_ref=step_h, raw_line_idx=i, truncated=was_t,
                             ))
                             continue
                         if tname == 'exit_plan_mode':
                             plan_txt = str(args.get('plan') or '').strip()
-                            was_t = len(plan_txt) > 1200
-                            disp = _one_line(plan_txt, 1200)
-                            if was_t:
-                                disp += f'（原文共 {len(plan_txt)} 字，句柄 {step_h}）'
+                            disp, was_t, _ = spill_long_content(plan_txt)
                             _push(SurgeEvent(
                                 seq=0, ts=ts, ts_ms=ts_ms, kind='拍板', handle=step_h, turn_id=cur_turn_id, u_num=cur_u_num,
                                 title=f'exit_plan_mode：{disp}',
@@ -665,29 +694,28 @@ class AgyNativeSource:
                                 for qi, q in enumerate(qs, start=1):
                                     if not isinstance(q, dict):
                                         continue
-                                    q_txt = _one_line(str(q.get('question') or ''), 200)
+                                    q_txt = ' '.join(str(q.get('question') or '').split())
                                     opts = q.get('options') or []
-                                    opt_strs = [f'({oi}) {_one_line(str(o), 160)}' for oi, o in enumerate(opts, start=1) if o]
+                                    opt_strs = [f'({oi}) {" ".join(str(o).split())}' for oi, o in enumerate(opts, start=1) if o]
                                     seg = f'Q{qi}: {q_txt}'
                                     if opt_strs:
                                         seg += ' | 选项: ' + ' ; '.join(opt_strs)
                                     block_parts.append(seg)
-                                    tail_notes.append(q_txt[:60])
+                                    tail_notes.append(q_txt)
                             full_choice = '\n'.join(block_parts)
                             if ans_body:
                                 full_choice = (full_choice + '\n用户回答: ' + ans_body).strip()
                                 # Attach real user choice to current turn's user_messages without altering USER_INPUT count
                                 if user_messages:
-                                    last_lbl, last_txt = user_messages[-1]
-                                    q_tag = ' / '.join(tail_notes[:2]) or '提问选择'
-                                    user_messages[-1] = (last_lbl, f'{last_txt}\n[拍板选择答复: {q_tag} → {ans_body}]')
-                            was_t = len(full_choice) > 1200
-                            if was_t and ans_body:
-                                # Never drop user answer when compacting long option blocks
-                                keep_q = max(200, 1100 - len(ans_body))
-                                disp = f'{full_choice[:keep_q].rstrip()}…\n用户回答: {ans_body}（选项全文句柄 {gen_h}）'
+                                    q_tag = ' / '.join(tail_notes) or '提问选择'
+                                    user_messages[-1] = user_messages[-1].append_text(f'[拍板选择答复: {q_tag} → {ans_body}]')
+                            if full_choice:
+                                first_q = (block_parts[0] if block_parts else 'ask_question')
+                                disp, was_t, _ = spill_long_content(full_choice, title=first_q, threshold=1200)
+                                if was_t and ans_body:
+                                    disp = f'{disp}\n用户回答: {ans_body}'
                             else:
-                                disp = full_choice or 'ask_question'
+                                disp, was_t = 'ask_question', False
                             _push(SurgeEvent(
                                 seq=0, ts=gen_ts, ts_ms=gen_ts_ms, kind='拍板选择', handle=gen_h, turn_id=cur_turn_id, u_num=cur_u_num,
                                 title=disp, duration_ms=dur_ms, pull_ref=gen_h, raw_line_idx=i, truncated=was_t,
@@ -712,13 +740,14 @@ class AgyNativeSource:
 
                         if tname in _EDIT_TOOLS:
                             raw_p = str(args.get('Path') or args.get('path') or args.get('TargetFile') or '')
-                            rp, detail = _extract_edit_summary(tname, args, cwd_roots)
+                            rp, detail, was_sp = _extract_edit_summary(tname, args, cwd_roots)
                             is_cfg = bool(HIGH_RISK_CONFIG_RE.search(raw_p))
                             _push(SurgeEvent(
                                 seq=0, ts=gen_ts, ts_ms=gen_ts_ms, kind='改盘', handle=gen_h, turn_id=cur_turn_id, u_num=cur_u_num,
                                 title=rp, detail=detail,
                                 high_risk=is_cfg, risk_tags=('改系统配置',) if is_cfg else (),
                                 duration_ms=dur_ms, is_error=gen_err, pull_ref=gen_h, raw_line_idx=i,
+                                truncated=was_sp,
                                 pending=is_pending, stable_key=skey,
                             ))
                             continue
@@ -727,14 +756,11 @@ class AgyNativeSource:
                             cmd = str(args.get('CommandLine') or '')
                             summary_hint = str(args.get('toolSummary') or '').strip()
                             is_ro, hr, rtags = classify_command(cmd)
-                            key_res = extract_key_result_line(gen_txt, exit_code=gen_exit, max_chars=240)
+                            key_res = extract_key_result_line(gen_txt, exit_code=gen_exit)
                             inner_err = has_inner_error(key_res)
                             ro = is_ro and (not gen_err) and (gen_exit in (None, 0)) and (not inner_err)
-                            was_t = len(cmd) > 220
-                            cmd_disp = _one_line(cmd, 220)
-                            if was_t:
-                                cmd_disp += f'（原文共 {len(cmd)} 字，句柄 {gen_h}）'
-                            title_s = f'[{summary_hint}] {cmd_disp}' if summary_hint else cmd_disp
+                            cmd_disp, was_t, _ = spill_long_content(cmd, title=summary_hint)
+                            title_s = f'[{summary_hint}] {cmd_disp}' if (summary_hint and not was_t) else cmd_disp
                             _push(SurgeEvent(
                                 seq=0, ts=gen_ts, ts_ms=gen_ts_ms, kind='命令', handle=gen_h, turn_id=cur_turn_id, u_num=cur_u_num,
                                 title=title_s, detail=key_res,
@@ -748,7 +774,7 @@ class AgyNativeSource:
 
                         if tname in ('invoke_subagent', 'send_message'):
                             role = str(args.get('Role') or args.get('Recipient') or '')
-                            pr = _one_line(str(args.get('Prompt') or args.get('Message') or ''), 200)
+                            pr = str(args.get('Prompt') or args.get('Message') or '').strip()
                             if tname == 'invoke_subagent' and gen_txt:
                                 cid_m = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', gen_txt, re.I)
                                 if cid_m:
@@ -762,11 +788,11 @@ class AgyNativeSource:
                             continue
 
                         args_dump = json.dumps(args, ensure_ascii=False)
-                        was_t = len(args_dump) > 140
+                        args_disp, was_t, _ = spill_long_content(args_dump, title=tname)
                         _push(SurgeEvent(
                             seq=0, ts=gen_ts, ts_ms=gen_ts_ms, kind='MCP', handle=gen_h, turn_id=cur_turn_id, u_num=cur_u_num,
-                            title=f'{tname} {_one_line(args_dump, 140)}',
-                            detail=extract_key_result_line(gen_txt, gen_exit, 180),
+                            title=f'{tname} {args_disp}',
+                            detail=extract_key_result_line(gen_txt, gen_exit),
                             exit_code=gen_exit, duration_ms=dur_ms, is_error=gen_err,
                             pull_ref=gen_h, raw_line_idx=i, truncated=was_t,
                             pending=is_pending, stable_key=skey,
@@ -808,65 +834,6 @@ class AgyNativeSource:
             children=seen_subagents,
         )
         return env, events, user_messages, cur_turn_id, cur_u_num
-
-    def pull_handle(self, handle: str, *, max_line_idx: int | None = None) -> dict[str, Any]:
-        """Lossless on-demand pull returning clean readable content by official handle."""
-        h = (handle or '').strip()
-        if h.startswith('step#') and h[5:].isdigit():
-            n = int(h[5:])
-            h = f'step#{n}'
-            if self.brain_dir and max_line_idx is None:
-                out_p = self.brain_dir / '.system_generated' / 'steps' / str(n) / 'output.txt'
-                if out_p.is_file():
-                    raw = out_p.read_text(encoding='utf-8', errors='replace')
-                    return {'ok': True, 'handle': h, 'source': str(out_p), 'bytes': len(raw.encode('utf-8')), 'content': raw}
-            if max_line_idx is not None:
-                hi = min(max_line_idx, len(self.objs) - 1)
-                matched = [self.objs[idx] for idx in range(0, hi + 1) if self.objs[idx].get('step_index') == n]
-            else:
-                matched = self._step_index_map.get(n) or []
-            if matched:
-                readable = format_step_pull(matched)
-                return {
-                    'ok': True,
-                    'handle': h,
-                    'source': f'transcript_full[step_index={n}]',
-                    'bytes': len(readable.encode('utf-8')),
-                    'content': readable,
-                }
-            return {'ok': False, 'handle': h, 'error': f'step {n} not found'}
-
-        if h.startswith('task-'):
-            fname = h if h.endswith('.log') else f'{h}.log'
-            if self.brain_dir:
-                tp = self.brain_dir / '.system_generated' / 'tasks' / fname
-                if tp.is_file():
-                    raw = tp.read_text(encoding='utf-8', errors='replace')
-                    return {'ok': True, 'handle': h, 'source': str(tp), 'bytes': len(raw.encode('utf-8')), 'content': raw}
-            if self.zip_path and self.zip_prefix:
-                member = f'{self.zip_prefix}/system_generated/tasks/{fname}'
-                with zipfile.ZipFile(self.zip_path) as zf:
-                    if member in zf.namelist():
-                        raw = zf.read(member).decode('utf-8', errors='replace')
-                        return {'ok': True, 'handle': h, 'source': f'zip:{member}', 'bytes': len(raw.encode('utf-8')), 'content': raw}
-            return {'ok': False, 'handle': h, 'error': f'task log {fname} not found'}
-
-        if h.startswith('subagent:'):
-            sid = h.split(':', 1)[1].strip()
-            if self.brain_dir:
-                sp = self.brain_dir / '.system_generated' / 'subagents' / f'{sid}.json'
-                if sp.is_file():
-                    raw = sp.read_text(encoding='utf-8', errors='replace')
-                    return {'ok': True, 'handle': h, 'source': str(sp), 'bytes': len(raw.encode('utf-8')), 'content': raw}
-            if self.zip_path and self.zip_prefix:
-                member = f'{self.zip_prefix}/subagents/{sid}.json'
-                with zipfile.ZipFile(self.zip_path) as zf:
-                    if member in zf.namelist():
-                        raw = zf.read(member).decode('utf-8', errors='replace')
-                        return {'ok': True, 'handle': h, 'source': f'zip:{member}', 'bytes': len(raw.encode('utf-8')), 'content': raw}
-            return {'ok': False, 'handle': h, 'error': f'subagent {sid} not found'}
-
-        return {'ok': False, 'handle': h, 'error': 'unsupported handle format'}
 
 
 def load_native_snapshot(
@@ -920,7 +887,7 @@ def load_native_snapshot(
         turn_id=n_turn_id,
         u_num=n_u_num,
         default_u_num='U1',
-        pull_handle=src.pull_handle,
+        turn_anchors=extract_turn_anchors(src.objs),
     )
     if cache is not None:
         cache['AGY'] = snap

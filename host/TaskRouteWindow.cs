@@ -101,9 +101,10 @@ internal sealed class TaskRouteWindow : Window
 
     internal static readonly (string Key, string Label, string Hint)[] TaskDefs =
     {
-        ("realtime", "执行期盯梢", "高频盯偏航与轻拍"),
-        ("handin", "停手交卷", "主 AI 停手后的最终把关"),
-        ("draft", "审阅草稿", "主动审阅草稿时"),
+        ("realtime", "执行期盯梢", "后台工程纠偏，仅对主 AI"),
+        ("handin", "停手交卷", "后台偏航与破局，仅对主 AI"),
+        ("draft", "思路建议", "旁观第三者思路与拆弹，仅对用户"),
+        ("polish", "语义润色", "快模型消歧义润色，仅对用户"),
         ("consult", "自由讨论", "@另想 或面板直接对话"),
     };
 

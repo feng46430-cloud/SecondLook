@@ -56,7 +56,7 @@ class TraceLogTests(unittest.TestCase):
             self.assertEqual(env['trace_id'], 'tr1')
             self.assertEqual(env['data']['packet'], '完整数据包原文')
 
-            # compact: replaces large text keys with <key>_len and skips hook_noop
+            # compact: still skips hook_noop, preserves text keys verbatim (no redaction)
             self.assertFalse(trace_log.log_event(
                 'hook', 'nudge', 'hook_noop', session_id='s1', data={'queue_exists': False},
                 log_dir=td, level='compact',
@@ -72,9 +72,9 @@ class TraceLogTests(unittest.TestCase):
             ))
             core_rows2 = _read_jsonl(Path(td) / f'{day}-core.jsonl')
             cd = core_rows2[-1]['data']
-            for k, expected in (('packet', 5), ('raw_output', 6), ('body', 2), ('injected_text', 3), ('draft_text', 2), ('prompt', 2), ('reply', 2)):
-                self.assertNotIn(k, cd)
-                self.assertEqual(cd[f'{k}_len'], expected)
+            for k, expected in (('packet', '12345'), ('raw_output', 'abcdef'), ('body', '你好'), ('injected_text', 'xyz'), ('draft_text', '草稿'), ('prompt', '问题'), ('reply', '回答')):
+                self.assertEqual(cd[k], expected)
+                self.assertNotIn(f'{k}_len', cd)
 
             # off: no-op
             before_cnt = len(core_rows2)
@@ -96,18 +96,6 @@ class TraceLogTests(unittest.TestCase):
             self.assertFalse((d / f'{old_day}-hook.jsonl.1').exists())
             self.assertTrue((d / f'{keep_day}-core.jsonl').exists())
 
-            # Rotation keeps at most 3 rotated backups (.1, .2, .3)
-            target = d / 'sample-core.jsonl'
-            for i in range(5):
-                target.write_text(f'batch-{i}-' + ('x' * 64), encoding='utf-8')
-                trace_log._rotate_if_needed(target, max_bytes=32, max_files=3)
-            self.assertFalse(target.exists())
-            self.assertTrue((d / 'sample-core.jsonl.1').exists())
-            self.assertTrue((d / 'sample-core.jsonl.2').exists())
-            self.assertTrue((d / 'sample-core.jsonl.3').exists())
-            self.assertFalse((d / 'sample-core.jsonl.4').exists())
-            self.assertIn('batch-4', (d / 'sample-core.jsonl.1').read_text(encoding='utf-8'))
-
             # Fail-open when log_dir points to a regular file
             blocker = d / 'not-a-dir'
             blocker.write_text('x', encoding='utf-8')
@@ -125,7 +113,7 @@ class TraceLogTests(unittest.TestCase):
 
             # 1. Companion end-to-end trace emission
             class _Ch:
-                async def open_thread(self, model, contract='', *, effort=None):
+                async def open_thread(self, model, contract='', *, effort=None, ctx_key=''):
                     return 'tid-1'
                 async def run_turn(self, tid, model, text, on_delta, *, effort=None, images=None, on_reset=None):
                     on_delta('FOCUS: 核查日志\n')
@@ -138,10 +126,20 @@ class TraceLogTests(unittest.TestCase):
                 eng = companion.CompanionEngine(lambda _: None, nudge_dir=nudge_dir)
                 eng.codex_channels['.codex'] = _Ch()
                 fake_meta = {'provider': 'Codex', 'id': 's-tr', 'title': 'TraceDemo', 'path': str(log_file), 'cwd': td, 'model': 'codex-alpha', 'profile': '.codex'}
-                with mock.patch.object(companion.locator, 'match_live_thread', return_value=fake_meta):
+                import surge_models
+                fake_snap = surge_models.NativeSnapshot(
+                    platform='Codex', sig=('trace-test', 's-tr'),
+                    env=surge_models.EnvContext(cwd=td, model='codex-alpha'),
+                    events=[surge_models.SurgeEvent(seq=1, ts='10:00:00', kind='用户', handle='U001', turn_id='t1', u_num='U001', title='执行任务')],
+                    user_msgs=[surge_models.UserMessage.from_text('U001', '执行任务')], turn_id='t1', u_num='U001', default_u_num='U001',
+                )
+                with (
+                    mock.patch.object(companion.locator, 'match_live_thread', return_value=fake_meta),
+                    mock.patch.object(eng, '_load_native_snapshot', return_value=fake_snap),
+                ):
                     await eng.bind_snapshot({'platform': 'Codex', 'title': 'TraceDemo', 'codex_profile': '.codex', 'text': ''})
-                    if eng.slots['s-tr'].obs_task:
-                        await eng.slots['s-tr'].obs_task
+                    if eng.slots['s-tr'].obs_tasks:
+                        await asyncio.gather(*list(eng.slots['s-tr'].obs_tasks.values()))
                     await eng.handle_ask({'prompt': '怎么看？', 'angle': 'free', 'thread_id': 'u1', 'source': 'panel'})
                     eng.handle_adopt({'opinion_id': 'missing', 'mode': 'append'})
                     eng.handle_undo({'receipt_id': '', 'opinion_id': 'missing'})
@@ -150,7 +148,8 @@ class TraceLogTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {'SECONDLOOK_LOG_DIR': str(log_dir), 'SECONDLOOK_LOG_LEVEL': 'full'}):
                 asyncio.run(run_flow())
 
-            core_events = {r['event']: r for r in _read_jsonl(log_dir / f'{day}-core.jsonl')}
+            core_rows = _read_jsonl(log_dir / f'{day}-core.jsonl')
+            core_events = {r['event']: r for r in core_rows}
             for ev_name in (
                 'session_bound', 'observe_start', 'observe_done',
                 'nudge_decision', 'ask_start', 'ask_done',
@@ -158,10 +157,18 @@ class TraceLogTests(unittest.TestCase):
                 'control_changed', 'nudge_cleared',
             ):
                 self.assertIn(ev_name, core_events, f'missing core event {ev_name}')
-            self.assertEqual(core_events['observe_start']['trace_id'], core_events['observe_done']['trace_id'])
+            start_tids = {r['trace_id'] for r in core_rows if r['event'] == 'observe_start'}
+            done_tids = {r['trace_id'] for r in core_rows if r['event'] == 'observe_done'}
+            self.assertTrue(start_tids and start_tids == done_tids)
             self.assertIn('raw_output', core_events['observe_done']['data'])
             self.assertEqual(core_events['observe_done']['data']['ttft_ms'], 50.0)
-            self.assertEqual(core_events['nudge_decision']['data']['result'], 'enqueued')
+            nudge_decisions = [r['data'] for r in core_rows if r['event'] == 'nudge_decision']
+            nudge_results = {d['result'] for d in nudge_decisions}
+            self.assertIn('enqueued', nudge_results)
+            self.assertEqual(
+                {d.get('source_track') for d in nudge_decisions if d['result'] == 'enqueued'},
+                {'realtime', 'handin'},
+            )
 
             # 2. Hook subprocess trace emission (noop, injected, filtered_empty, turn_reset, skip_recursion)
             subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', str(nudge_dir)],

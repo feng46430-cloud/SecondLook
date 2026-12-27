@@ -13,8 +13,6 @@ namespace SecondLook;
 
 internal sealed class UiBridgeServer : IDisposable
 {
-    private const int MaxMessageBytes = 4 * 1024 * 1024;
-
     private sealed class ClientConn : IDisposable
     {
         internal WebSocket Socket { get; }
@@ -126,7 +124,6 @@ internal sealed class UiBridgeServer : IDisposable
                 while (conn.Socket.State == WebSocketState.Open && !_cts.IsCancellationRequested)
                 {
                     ms.SetLength(0);
-                    bool tooBig = false;
                     WebSocketReceiveResult res;
                     do
                     {
@@ -136,25 +133,8 @@ internal sealed class UiBridgeServer : IDisposable
                             await SafeCloseAsync(conn).ConfigureAwait(false);
                             return;
                         }
-                        if (!tooBig)
-                        {
-                            if (ms.Length + res.Count > MaxMessageBytes)
-                            {
-                                tooBig = true;
-                                ms.SetLength(0);
-                            }
-                            else
-                            {
-                                ms.Write(buf, 0, res.Count);
-                            }
-                        }
+                        ms.Write(buf, 0, res.Count);
                     } while (!res.EndOfMessage);
-
-                    if (tooBig)
-                    {
-                        await SafeCloseAsync(conn, WebSocketCloseStatus.MessageTooBig, "message too big").ConfigureAwait(false);
-                        return;
-                    }
 
                     if (res.MessageType == WebSocketMessageType.Text && ms.Length > 0)
                     {

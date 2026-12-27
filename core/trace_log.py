@@ -6,11 +6,8 @@ from pathlib import Path
 import re
 import threading
 
-MAX_FILE_BYTES = 50 * 1024 * 1024
-MAX_ROTATED_FILES = 3
 DEFAULT_RETAIN_DAYS = 14
 _VALID_LEVELS = frozenset(('full', 'compact', 'off'))
-_LARGE_TEXT_KEYS = frozenset(('packet', 'raw_output', 'body', 'injected_text', 'draft_text', 'prompt', 'reply'))
 _LOG_NAME_RE = re.compile(r'^(\d{8})-[A-Za-z0-9_-]+\.jsonl(?:\.\d+)?$')
 
 _lock = threading.Lock()
@@ -61,43 +58,9 @@ def cleanup_old_logs(log_dir: Path | str | None = None, retain_days: int = DEFAU
     return removed
 
 
-def _rotate_if_needed(target: Path, max_bytes: int = MAX_FILE_BYTES, max_files: int = MAX_ROTATED_FILES) -> None:
-    if not target.is_file():
-        return
-    try:
-        if target.stat().st_size < max_bytes:
-            return
-    except OSError:
-        return
-    oldest = target.with_name(f'{target.name}.{max_files}')
-    try:
-        oldest.unlink(missing_ok=True)
-    except OSError:
-        pass
-    for idx in range(max_files - 1, 0, -1):
-        src = target.with_name(f'{target.name}.{idx}')
-        dst = target.with_name(f'{target.name}.{idx + 1}')
-        if src.is_file():
-            try:
-                os.replace(src, dst)
-            except OSError:
-                pass
-    try:
-        os.replace(target, target.with_name(f'{target.name}.1'))
-    except OSError:
-        pass
-
-
 def _compact_data(data: dict) -> dict:
-    out: dict = {}
-    for k, v in data.items():
-        if k in _LARGE_TEXT_KEYS and isinstance(v, str):
-            out[f'{k}_len'] = len(v)
-        elif isinstance(v, dict):
-            out[k] = _compact_data(v)
-        else:
-            out[k] = v
-    return out
+    """Pass data through verbatim (no unrequested redaction)."""
+    return dict(data)
 
 
 def log_event(
@@ -148,7 +111,6 @@ def log_event(
             if dir_key not in _cleaned_dirs:
                 _cleaned_dirs.add(dir_key)
                 cleanup_old_logs(d, DEFAULT_RETAIN_DAYS)
-            _rotate_if_needed(target, MAX_FILE_BYTES, MAX_ROTATED_FILES)
             with target.open('a', encoding='utf-8') as f:
                 f.write(line)
         return True

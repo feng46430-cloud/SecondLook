@@ -128,9 +128,14 @@ module.exports=async function checkReading(page,packet){
     assert.ok(result.rows.filter(r=>r[0]==='#headline').length>=3);
     console.log('PASS '+id+' hands-free',result.rows.length,'lines, shortest clear view',Math.min(...result.rows.map(r=>r[1])),'ms, max step',result.maxStep,'px, scrolled',result.previous,'px');
   }
-  await page.waitForFunction(()=>document.querySelector('#flow').textContent==='已向主 AI 发出轻拍',null,{timeout:8000});
+  assert.equal(await page.locator('#tapHistory').count(),0);
+  assert.equal(await page.locator('#tapLog').count(),0);
+  assert.equal(await page.locator('#headline').textContent(),sample.summary);
+  await page.locator('#other').click();
   await page.waitForFunction(s=>document.querySelector('#headline').textContent===s,next.summary);
   assert.equal(await page.locator('#tip').isVisible(),false);
+  await page.locator('#nextSummary button').first().click();
+  await page.waitForFunction(s=>document.querySelector('#headline').textContent===s,sample.summary);
   await page.setViewportSize({width:300,height:365});
   const narrow={...sample,revision:'b',summary:'核对返程',lead:'',body:'本周末船班有调整。',
     draft_phrasing:'请先确认接驳车和末班船的时间。'.repeat(7)+'最后一行。'};

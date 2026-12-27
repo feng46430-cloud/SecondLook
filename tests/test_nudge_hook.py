@@ -58,18 +58,18 @@ class NudgeHookTests(unittest.TestCase):
             self.assertTrue(nudge_hook.write_nudge('q1', 't1', 's1', '轻1', 'e1', nudge_dir=td, level='soft'))
             self.assertTrue(nudge_hook.write_nudge('q1', 't1', 'h1', '重1', 'e2', nudge_dir=td, level='hard'))
             self.assertTrue(nudge_hook.write_nudge('q1', 't1', 's2', '轻2', 'e3', nudge_dir=td, level='soft'))
-            # 4th item evicts oldest soft (s1), keeping [h1, s2, h2]
+            # No cross-track 3-item cap: all 4 normal items stay queued without evicting soft items
             self.assertTrue(nudge_hook.write_nudge('q1', 't1', 'h2', '重2', 'e4', nudge_dir=td, level='hard'))
             raw = json.loads((Path(td) / 'q1.json').read_text(encoding='utf-8'))
-            self.assertEqual([it['opinion_id'] for it in raw['items']], ['h1', 's2', 'h2'])
+            self.assertEqual([it['opinion_id'] for it in raw['items']], ['s1', 'h1', 's2', 'h2'])
 
             # Same content deduped; updated content replaces in-place without duplicating queue entry
             self.assertFalse(nudge_hook.write_nudge('q1', 't1', 'h1', '重1', 'e2', nudge_dir=td, level='hard'))
             self.assertTrue(nudge_hook.write_nudge('q1', 't1', 'h1', '重1-更新', 'e2-new', nudge_dir=td, level='hard'))
             notes = nudge_hook.consume_nudges('q1', 't1', min_level='soft', nudge_dir=td)
-            self.assertEqual([it['opinion_id'] for it in notes], ['h1', 's2', 'h2'])
-            self.assertEqual(notes[0]['summary'], '重1-更新')
-            self.assertEqual(notes[0]['evidence'], 'e2-new')
+            self.assertEqual([it['opinion_id'] for it in notes], ['s1', 'h1', 's2', 'h2'])
+            self.assertEqual(notes[1]['summary'], '重1-更新')
+            self.assertEqual(notes[1]['evidence'], 'e2-new')
 
             # After consumption: identical content deduped; updated content allowed to re-enqueue
             self.assertFalse(nudge_hook.write_nudge('q1', 't1', 'h1', '重1-更新', 'e2-new', nudge_dir=td, level='hard'))
@@ -88,12 +88,10 @@ class NudgeHookTests(unittest.TestCase):
             self.assertTrue(nudge_hook.remove_nudge('rm1', 'b', nudge_dir=td))
             self.assertFalse((Path(td) / 'rm1.json').exists())
 
-            # clear_session_nudges deletes queue file and any legacy .state.json residue
+            # clear_session_nudges deletes queue file
             nudge_hook.write_nudge('cl1', 't1', 'c', '要点C', 'evC', nudge_dir=td, level='hard')
-            (Path(td) / 'cl1.state.json').write_text('{"soft_consumed": 2}', encoding='utf-8')
             nudge_hook.clear_session_nudges('cl1', nudge_dir=td)
             self.assertFalse((Path(td) / 'cl1.json').exists())
-            self.assertFalse((Path(td) / 'cl1.state.json').exists())
 
             # Legacy single-note schema consumed safely as soft
             (Path(td) / 'leg.json').write_text(json.dumps({
@@ -160,6 +158,8 @@ class NudgeHookTests(unittest.TestCase):
             {'opinion_id': 'op-s', 'level': 'soft', 'summary': '可参考点', 'evidence': 'a.py:1'},
         ])
         self.assertIn('轻提示', ctx_soft)
+        self.assertTrue(ctx_soft.startswith('[SecondLook 轻拍肩提醒]\n'))
+        self.assertIn('权重永久低于用户本人的显式原话与拍板决定', ctx_soft)
         self.assertIn('独立思考者', ctx_soft)
         self.assertIn('找到决定分歧的关键事实', ctx_soft)
         self.assertIn('你仍然对最终交付承担完整责任', ctx_soft)
@@ -168,8 +168,11 @@ class NudgeHookTests(unittest.TestCase):
         ctx_hard = nudge_hook.format_nudge_context([
             {'opinion_id': 'op-h', 'level': 'hard', 'summary': '高危隐患', 'evidence': 'b.py:2'},
         ])
+        self.assertTrue(ctx_hard.startswith('[SecondLook 轻拍肩提醒]\n'))
+        self.assertIn('权重永久低于用户本人的显式原话与拍板决定', ctx_hard)
         self.assertIn('高危核查', ctx_hard)
         self.assertIn('以上包含高危核查项', ctx_hard)
+        self.assertIn('高危核查同样无权推翻、搁置或打折执行用户已明确拍板的原话指令', ctx_hard)
         self.assertIn('你仍然对最终交付承担完整责任', ctx_hard)
 
         ctx_mix = nudge_hook.format_nudge_context([
@@ -521,10 +524,13 @@ class NudgeHookTests(unittest.TestCase):
             for idx in range(3):
                 nudge_hook.write_nudge('ov1', 't1', f'n-{idx}', f'普通{idx}', 'ev', nudge_dir=td, level='soft', revision=f'r-{idx}', platform='AGY')
             res_ov = nudge_hook.write_nudge_detailed('ov1', 't1', 'n-3', '普通3', 'ev', nudge_dir=td, level='soft', revision='r-3', platform='AGY')
-            self.assertEqual(res_ov['evicted'], ['n-0'])
-            self.assertEqual(res_ov['evicted_items'][0]['revision'], 'r-0')
+            self.assertEqual(res_ov['evicted'], [])
+            self.assertEqual(res_ov['evicted_items'], [])
             items_ov = json.loads((td_p / 'agy.ov1.json').read_text(encoding='utf-8'))['items']
-            self.assertTrue(any(it['opinion_id'] == 'co-1' and it.get('carry_over') for it in items_ov))
+            self.assertEqual(
+                [(it['opinion_id'], it.get('revision'), bool(it.get('carry_over'))) for it in items_ov],
+                [('co-1', 'r-co', True), ('n-0', 'r-0', False), ('n-1', 'r-1', False), ('n-2', 'r-2', False), ('n-3', 'r-3', False)],
+            )
 
             # 2) clear_session_nudges(keep_carryover=True) keeps carry_over while dropping normal notes
             nudge_hook.clear_session_nudges('ov1', nudge_dir=td, platform='AGY', keep_carryover=True)
@@ -540,7 +546,7 @@ class NudgeHookTests(unittest.TestCase):
             )
             out0 = json.loads(pa0.stdout)
             ctx0 = out0['injectSteps'][0]['systemMessage']['systemMessage']
-            self.assertIn('上轮交卷未结高危核查', ctx0)
+            self.assertIn('上轮交卷高危核查', ctx0)
             self.assertIn('跨轮高危', ctx0)
             self.assertNotIn('旧中途', ctx0)
             rcpts0 = nudge_hook.drain_nudge_receipts('ov1', nudge_dir=td, platform='AGY')
@@ -584,6 +590,308 @@ class NudgeHookTests(unittest.TestCase):
             self.assertEqual(pc_tm.stdout.strip(), '')
             rcpts_tm = nudge_hook.drain_nudge_receipts('tm1', nudge_dir=td, platform='Codex')
             self.assertEqual([(r['opinion_id'], r['phase'], r.get('reason')) for r in rcpts_tm], [('tm-old', 'dropped', 'turn_mismatch')])
+
+    def test_source_track_persistence_format_receipt_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Missing source_track gets backfilled on same fp, but existing source_track is NOT overwritten
+            r1 = nudge_hook.write_nudge_detailed('st1', 't1', 'op1', '要点1', 'ev1', nudge_dir=td, level='soft', revision='r1', platform='AGY', source_track='')
+            self.assertTrue(r1['ok'])
+            r2 = nudge_hook.write_nudge_detailed('st1', 't1', 'op1', '要点1', 'ev1', nudge_dir=td, level='soft', revision='r1', platform='AGY', source_track='realtime')
+            self.assertEqual(r2['result'], 'updated_revision_in_queue')
+            r3 = nudge_hook.write_nudge_detailed('st1', 't1', 'op1', '要点1', 'ev1', nudge_dir=td, level='soft', revision='r1', platform='AGY', source_track='handin')
+            self.assertEqual(r3['result'], 'skipped_same_fp')
+
+            nudge_hook.write_nudge('st1', 't1', 'op2', '要点2', 'ev2', nudge_dir=td, level='hard', revision='r2', platform='AGY', source_track='handin')
+            nudge_hook.write_nudge('st1', 't1', 'op3', '要点3', 'ev3', nudge_dir=td, level='hard', revision='r3', platform='AGY', carry_over=True, source_track='handin')
+            nudge_hook.write_nudge('st1', 't1', 'op4', '旧格式', 'ev4', nudge_dir=td, level='soft', revision='r4', platform='AGY')
+
+            res = nudge_hook.consume_nudges_detailed('st1', active_turn_id='t1', nudge_dir=td, platform='AGY')
+            by_id = {n['opinion_id']: n for n in res['delivered']}
+            self.assertEqual(by_id['op1'].get('source_track'), 'realtime')
+            self.assertEqual(by_id['op2'].get('source_track'), 'handin')
+            self.assertEqual(by_id['op3'].get('source_track'), 'handin')
+            self.assertNotIn('source_track', by_id['op4'])
+
+            ctx = nudge_hook.format_nudge_context(res['delivered'])
+            self.assertIn('[op1 | 实时轨 | 轻提示]', ctx)
+            self.assertIn('[op2 | 交卷轨 | 高危核查]', ctx)
+            self.assertIn('[op3 | 交卷轨 | 上轮交卷高危核查]', ctx)
+            self.assertIn('[op4 | 轻提示]', ctx)
+
+            nudge_hook.record_sent_receipts(
+                'st1', 'AGY', res['delivered'],
+                dropped=[{'opinion_id': 'op-d', 'revision': 'rd', 'turn_id': 't1', 'platform': 'AGY', 'reason': 'expired', 'source_track': 'handin'}],
+                nudge_dir=td,
+            )
+            rcpts = {r['opinion_id']: r for r in nudge_hook.drain_nudge_receipts('st1', nudge_dir=td, platform='AGY')}
+            self.assertEqual(rcpts['op1'].get('source_track'), 'realtime')
+            self.assertEqual(rcpts['op2'].get('source_track'), 'handin')
+            self.assertEqual(rcpts['op-d'].get('source_track'), 'handin')
+
+    def test_soft_carryover_preserves_level_and_delivers_on_both_hooks(self):
+        script = str(Path(nudge_hook.__file__).resolve())
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Soft carry_over keeps level='soft' and renders without hard-risk tail
+            r_agy = nudge_hook.write_nudge_detailed(
+                'sc-agy', 't1', 'hi-s1', '建议换条更简路径', '见方案对比',
+                ttl_seconds=600, nudge_dir=td, level='soft', revision='rs1',
+                platform='AGY', carry_over=True, source_track='handin',
+            )
+            self.assertTrue(r_agy['ok'])
+            q_agy = json.loads((Path(td) / 'agy.sc-agy.json').read_text(encoding='utf-8'))['items']
+            self.assertEqual(q_agy[0]['level'], 'soft')
+            self.assertTrue(q_agy[0]['carry_over'])
+
+            ctx_preview = nudge_hook.format_nudge_context(q_agy)
+            self.assertIn('[hi-s1 | 交卷轨 | 上轮交卷跨轮提醒]', ctx_preview)
+            self.assertNotIn('高危核查', ctx_preview)
+            self.assertNotIn('用户尚未在面板中采纳或忽略', ctx_preview)
+
+            # 1b) Distinct hard carry_over coexists with soft carry_over (never wiped); same opinion_id retry skips same fp
+            r_hard = nudge_hook.write_nudge_detailed(
+                'sc-agy', 't1', 'hi-h1', '漏掉边界校验', '见 core/demo.py:12',
+                ttl_seconds=600, nudge_dir=td, level='hard', revision='rh1',
+                platform='AGY', carry_over=True, source_track='handin',
+            )
+            self.assertEqual(r_hard['result'], 'enqueued')
+            r_same_id = nudge_hook.write_nudge_detailed(
+                'sc-agy', 't1', 'hi-s1', '建议换条更简路径', '见方案对比',
+                ttl_seconds=600, nudge_dir=td, level='soft', revision='rs1',
+                platform='AGY', carry_over=True, source_track='handin',
+            )
+            self.assertEqual(r_same_id['result'], 'skipped_same_fp')
+            q_both = json.loads((Path(td) / 'agy.sc-agy.json').read_text(encoding='utf-8'))['items']
+            self.assertEqual(len(q_both), 2)
+            self.assertEqual(
+                {(it['opinion_id'], it['level'], bool(it['carry_over'])) for it in q_both},
+                {('hi-s1', 'soft', True), ('hi-h1', 'hard', True)},
+            )
+
+            # 2) AGY invocationNum=0 delivers BOTH soft and hard carry_over together once
+            pa0 = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
+                input=json.dumps({'conversationId': 'sc-agy', 'turn_id': 't2', 'invocationNum': 0}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            out_agy = json.loads(pa0.stdout)['injectSteps'][0]['systemMessage']['systemMessage']
+            self.assertIn('[hi-s1 | 交卷轨 | 上轮交卷跨轮提醒]', out_agy)
+            self.assertIn('建议换条更简路径', out_agy)
+            self.assertIn('[hi-h1 | 交卷轨 | 上轮交卷高危核查]', out_agy)
+            self.assertIn('漏掉边界校验', out_agy)
+
+            # 3) Codex post_tool keeps both soft+hard carry_over on same turn and delivers both on next turn
+            nudge_hook.write_nudge(
+                'sc-cdx', 't1', 'hi-c1', 'Codex跨轮破局建议', '见差异',
+                ttl_seconds=600, nudge_dir=td, level='soft', revision='rc1',
+                platform='Codex', carry_over=True, source_track='handin',
+            )
+            nudge_hook.write_nudge(
+                'sc-cdx', 't1', 'hi-ch1', 'Codex高危提醒', '见日志',
+                ttl_seconds=600, nudge_dir=td, level='hard', revision='rch1',
+                platform='Codex', carry_over=True, source_track='handin',
+            )
+            pc_same = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': 'sc-cdx', 'turn_id': 't1'}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            self.assertEqual(pc_same.stdout.strip(), '')
+            pc_next = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': 'sc-cdx', 'turn_id': 't2'}),
+                text=True, capture_output=True, encoding='utf-8', check=True,
+            )
+            self.assertIn('[hi-c1 | 交卷轨 | 上轮交卷跨轮提醒]', pc_next.stdout)
+            self.assertIn('Codex跨轮破局建议', pc_next.stdout)
+            self.assertIn('[hi-ch1 | 交卷轨 | 上轮交卷高危核查]', pc_next.stdout)
+            self.assertIn('Codex高危提醒', pc_next.stdout)
+
+    def test_rollback_purge_and_agy_pre_delivery_anchor_guard(self):
+        import os
+        import agy_native
+        script = str(Path(nudge_hook.__file__).resolve())
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            brain_root = td_p / 'brains'
+            cid = 'rb-hook-1'
+            logs_dir = brain_root / cid / '.system_generated' / 'logs'
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            tx = logs_dir / 'transcript.jsonl'
+            base_rows = [
+                {'step_index': 0, 'type': 'USER_INPUT', 'created_at': '2026-12-27T10:00:00Z', 'content': '<USER_REQUEST>第一轮</USER_REQUEST>'},
+                {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-27T10:00:05Z', 'content': '好的'},
+                {'step_index': 2, 'type': 'USER_INPUT', 'created_at': '2026-12-27T10:01:00Z', 'content': '<USER_REQUEST>旧第二轮</USER_REQUEST>'},
+                {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-27T10:01:05Z', 'content': '旧方案'},
+            ]
+            tx.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in base_rows) + '\n', encoding='utf-8')
+            anchors = agy_native.extract_turn_anchors(base_rows)
+            idx_t2, fp_t2 = len(anchors) - 1, anchors[-1][1]
+
+            env = {**os.environ, 'SECONDLOOK_AGY_BRAIN_DIR': str(brain_root)}
+
+            # 1) Normal advance to Turn 3 -> anchored carry_over from Turn 2 IS delivered
+            nudge_hook.write_nudge(
+                cid, 'agy-2', 'co-ok', '正常跨轮提醒', '依据',
+                ttl_seconds=600, nudge_dir=td, level='soft', revision='r1',
+                platform='AGY', carry_over=True, source_track='handin',
+                origin_anchor_idx=idx_t2, origin_anchor_fp=fp_t2,
+            )
+            with tx.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'step_index': 4, 'type': 'USER_INPUT', 'created_at': '2026-12-27T10:02:00Z', 'content': '<USER_REQUEST>第三轮</USER_REQUEST>'}, ensure_ascii=False) + '\n')
+            p_ok = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
+                input=json.dumps({'conversationId': cid, 'turn_id': 'agy-3', 'invocationNum': 0}),
+                text=True, capture_output=True, encoding='utf-8', check=True, env=env,
+            )
+            self.assertIn('正常跨轮提醒', p_ok.stdout)
+            nudge_hook.drain_nudge_receipts(cid, nudge_dir=td, platform='AGY')
+
+            # 2) Rollback Turn 2 -> rewritten Turn 2 BEFORE poll_tick runs -> carry_over is dropped as rolled_back
+            nudge_hook.write_nudge(
+                cid, 'agy-2', 'co-bad', '已撤回旧分支提醒', '旧依据',
+                ttl_seconds=600, nudge_dir=td, level='hard', revision='r2',
+                platform='AGY', carry_over=True, source_track='handin',
+                origin_anchor_idx=idx_t2, origin_anchor_fp=fp_t2,
+            )
+            with tx.open('a', encoding='utf-8') as f:
+                f.write(json.dumps({'step_index': 2, 'type': 'USER_INPUT', 'created_at': '2026-12-27T10:03:00Z', 'content': '<USER_REQUEST>新第二轮</USER_REQUEST>'}, ensure_ascii=False) + '\n')
+            p_rb = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
+                input=json.dumps({'conversationId': cid, 'turn_id': 'agy-2', 'invocationNum': 0}),
+                text=True, capture_output=True, encoding='utf-8', check=True, env=env,
+            )
+            self.assertEqual(p_rb.stdout.strip(), '')
+            rcpts = nudge_hook.drain_nudge_receipts(cid, nudge_dir=td, platform='AGY')
+            self.assertEqual([(r['opinion_id'], r['phase'], r.get('reason')) for r in rcpts], [('co-bad', 'dropped', 'rolled_back')])
+
+            # 2b) Unreadable/missing transcript keeps anchored carry_over deferred in queue (never fires blindly)
+            nudge_hook.write_nudge(
+                'rb-missing', 'agy-2', 'co-defer', '暂未核实提醒', '依据',
+                ttl_seconds=600, nudge_dir=td, level='hard', revision='r3',
+                platform='AGY', carry_over=True, source_track='handin',
+                origin_anchor_idx=0, origin_anchor_fp='step#0|t0|deadbeef0000',
+            )
+            p_def = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'agy', '--nudge-dir', td],
+                input=json.dumps({'conversationId': 'rb-missing', 'turn_id': 'agy-3', 'invocationNum': 0}),
+                text=True, capture_output=True, encoding='utf-8', check=True, env=env,
+            )
+            self.assertEqual(p_def.stdout.strip(), '')
+            self.assertTrue((td_p / 'agy.rb-missing.json').exists())
+
+            # 3) purge_turns removes target turn items & sent fps while preserving earlier turns
+            nudge_hook.write_nudge('pg1', 'agy-1', 'keep-1', '保留', 'e1', nudge_dir=td, level='soft', platform='AGY')
+            nudge_hook.write_nudge('pg1', 'agy-2', 'drop-2', '作废', 'e2', nudge_dir=td, level='hard', platform='AGY', carry_over=True)
+            removed = nudge_hook.purge_turns('pg1', {'agy-2'}, nudge_dir=td, platform='AGY', opinion_ids={'drop-2'})
+            self.assertEqual(removed, 1)
+            q_left = json.loads((td_p / 'agy.pg1.json').read_text(encoding='utf-8'))['items']
+            self.assertEqual([it['opinion_id'] for it in q_left], ['keep-1'])
+            # Purged opinion_id can be re-enqueued cleanly on the rewritten branch
+            self.assertTrue(nudge_hook.write_nudge('pg1', 'agy-2', 'drop-2', '作废', 'e2', nudge_dir=td, level='hard', platform='AGY'))
+
+    def test_codex_pre_delivery_anchor_guard_normal_keep_and_rollback(self):
+        from contextlib import closing
+        import os
+        import sqlite3
+        import codex_native
+        script = str(Path(nudge_hook.__file__).resolve())
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cdx_home = td_p / 'cdx'
+            cdx_home.mkdir(parents=True, exist_ok=True)
+            db_p = cdx_home / 'thread_history_1.sqlite'
+            cid = 'cdx-rb-hook'
+            with closing(sqlite3.connect(db_p)) as con:
+                con.execute('CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INT, completed_at INT, duration_ms INT, rollout_ordinal INT)')
+                con.execute('CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, rollout_ordinal INT, created_at_ms INT, item_type TEXT, item_json TEXT, started_at_ms INT, completed_at_ms INT)')
+                con.execute("INSERT INTO thread_turns VALUES (?, 't1', 'completed', '', 1, 2, 1000, 1)", (cid,))
+                con.execute("INSERT INTO thread_turns VALUES (?, 't2', 'completed', '', 3, 4, 1000, 2)", (cid,))
+                con.execute("INSERT INTO thread_items VALUES (?, 't1', 'i1', 1, 1000, 'userMessage', ?, 1000, 1000)", (cid, json.dumps({'content': [{'type': 'text', 'text': '第一轮'}]})))
+                con.execute("INSERT INTO thread_items VALUES (?, 't2', 'i2', 2, 3000, 'userMessage', ?, 3000, 3000)", (cid, json.dumps({'content': [{'type': 'text', 'text': '旧第二轮'}]})))
+                con.commit()
+            anchors = codex_native.CodexNativeSource(cdx_home).load_user_anchors(cid)
+            idx_t2, fp_t2 = len(anchors) - 1, anchors[-1][1]
+            env = {**os.environ, 'SECONDLOOK_CODEX_HOME': str(cdx_home)}
+
+            # 1) Same turn keeps anchored carry_over; next turn delivers it
+            nudge_hook.write_nudge(
+                cid, 't2', 'cdx-co-ok', 'Codex正常跨轮', '依据',
+                ttl_seconds=600, nudge_dir=td, level='soft', revision='r1',
+                platform='Codex', carry_over=True, source_track='handin',
+                origin_anchor_idx=idx_t2, origin_anchor_fp=fp_t2,
+            )
+            p_same = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': cid, 'turn_id': 't2'}),
+                text=True, capture_output=True, encoding='utf-8', check=True, env=env,
+            )
+            self.assertEqual(p_same.stdout.strip(), '')
+            with closing(sqlite3.connect(db_p)) as con:
+                con.execute("INSERT INTO thread_turns VALUES (?, 't3', 'completed', '', 5, 6, 1000, 3)", (cid,))
+                con.execute("INSERT INTO thread_items VALUES (?, 't3', 'i3', 3, 5000, 'userMessage', ?, 5000, 5000)", (cid, json.dumps({'content': [{'type': 'text', 'text': '第三轮'}]})))
+                con.commit()
+            p_next = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': cid, 'turn_id': 't3'}),
+                text=True, capture_output=True, encoding='utf-8', check=True, env=env,
+            )
+            self.assertIn('Codex正常跨轮', p_next.stdout)
+            nudge_hook.drain_nudge_receipts(cid, nudge_dir=td, platform='Codex')
+
+            # 2) Rolled-back & rewritten t2 drops anchored carry_over with reason='rolled_back'
+            nudge_hook.write_nudge(
+                cid, 't2', 'cdx-co-bad', 'Codex旧分支提醒', '旧依据',
+                ttl_seconds=600, nudge_dir=td, level='hard', revision='r2',
+                platform='Codex', carry_over=True, source_track='handin',
+                origin_anchor_idx=idx_t2, origin_anchor_fp=fp_t2,
+            )
+            with closing(sqlite3.connect(db_p)) as con:
+                con.execute("UPDATE thread_items SET item_json=?, created_at_ms=7000 WHERE item_id='i2'", (json.dumps({'content': [{'type': 'text', 'text': '新第二轮'}]}),))
+                con.commit()
+            p_rb = subprocess.run(
+                [sys.executable, '-I', '-B', '-X', 'utf8', script, '--hook', 'codex', '--nudge-dir', td],
+                input=json.dumps({'session_id': cid, 'turn_id': 't2'}),
+                text=True, capture_output=True, encoding='utf-8', check=True, env=env,
+            )
+            self.assertEqual(p_rb.stdout.strip(), '')
+            rcpts = nudge_hook.drain_nudge_receipts(cid, nudge_dir=td, platform='Codex')
+            self.assertEqual([(r['opinion_id'], r['phase'], r.get('reason')) for r in rcpts], [('cdx-co-bad', 'dropped', 'rolled_back')])
+
+    def test_append_only_ref_id_and_deny_annotation(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Fill queue with 3 normal items (a, n2, n3)
+            self.assertTrue(nudge_hook.write_nudge('d1', 't1', 'a', '原要点', 'ev-a', nudge_dir=td, level='hard', revision='ra', platform='AGY', source_track='realtime'))
+            self.assertTrue(nudge_hook.write_nudge('d1', 't1', 'n2', '项2', 'ev-2', nudge_dir=td, level='soft', revision='r2', platform='AGY', source_track='realtime'))
+            self.assertTrue(nudge_hook.write_nudge('d1', 't1', 'n3', '项3', 'ev-3', nudge_dir=td, level='soft', revision='r3', platform='AGY', source_track='realtime'))
+            # Append deny for 'a' MUST NOT delete 'a' or evict n2/n3
+            dr = nudge_hook.append_nudge_deny('d1', 't1', 'b', 'a', source_track='realtime', reason='resolved', nudge_dir=td, platform='AGY')
+            self.assertTrue(dr['ok'])
+            q = json.loads((Path(td) / 'agy.d1.json').read_text(encoding='utf-8'))['items']
+            self.assertEqual(len(q), 4)
+            self.assertTrue(any(it['opinion_id'] == 'a' and it.get('kind') != 'deny' for it in q))
+            # Update card 'u1' referencing 'a' carries ref_id and formats [update:a → reply:u1]
+            self.assertTrue(nudge_hook.write_nudge('d1', 't1', 'u1', '新要点', 'ev-u', nudge_dir=td, level='soft', revision='ru1', platform='AGY', source_track='handin', ref_id='a'))
+            consumed = nudge_hook.consume_nudges_detailed('d1', active_turn_id='t1', nudge_dir=td, platform='AGY')
+            ctx = nudge_hook.format_nudge_context(consumed['delivered'])
+            self.assertIn('[deny by 实时轨 id:b reason:resolved] a\n[a | 实时轨 | 高危核查]', ctx)
+            self.assertIn('[update:a → reply:u1 | 交卷轨 | 轻提示]', ctx)
+            # Target not in queue does not append orphan deny
+            dr2 = nudge_hook.append_nudge_deny('d1', 't1', 'b2', 'missing', source_track='handin', reason='obsolete', nudge_dir=td, platform='AGY')
+            self.assertFalse(dr2['ok'])
+
+    def test_clear_session_nudges_preserves_sent_unless_clear_sent(self):
+        with tempfile.TemporaryDirectory() as td:
+            nudge_hook.write_nudge('cs1', 't1', 'op1', '要点', 'ev', nudge_dir=td, level='soft', revision='r1', platform='AGY')
+            res = nudge_hook.consume_nudges_detailed('cs1', active_turn_id='t1', nudge_dir=td, platform='AGY')
+            nudge_hook.record_sent_receipts('cs1', 'AGY', res['delivered'], nudge_dir=td)
+            sent_p = Path(td) / 'agy.cs1.sent.json'
+            self.assertTrue(sent_p.is_file())
+            # Mute toggle (default clear_sent=False) MUST keep .sent.json dedup ledger
+            nudge_hook.clear_session_nudges('cs1', nudge_dir=td, platform='AGY', keep_carryover=False)
+            self.assertTrue(sent_p.is_file())
+            # Session retire (clear_sent=True) removes .sent.json
+            nudge_hook.clear_session_nudges('cs1', nudge_dir=td, platform='AGY', keep_carryover=False, clear_sent=True)
+            self.assertFalse(sent_p.is_file())
 
 
 if __name__ == '__main__':

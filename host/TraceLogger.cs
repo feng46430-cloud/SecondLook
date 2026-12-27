@@ -15,20 +15,12 @@ namespace SecondLook;
 
 internal sealed class TraceLogger : IDisposable
 {
-    private const long MaxFileBytes = 50L * 1024 * 1024;
-    private const int MaxRotations = 3;
     private const int RetainDays = 14;
     private const int QueueCapacity = 4096;
 
     private static readonly Regex LogFileRegex = new(
         @"^\d{8}-host(?:\.\d+)?\.jsonl(?:\.\d+)?$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    private static readonly HashSet<string> CompactRedactKeys = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "packet", "raw_output", "body", "injected_text", "draft_text",
-        "prompt", "reply", "before", "after", "text",
-    };
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -174,44 +166,7 @@ internal sealed class TraceLogger : IDisposable
         if (node is not JsonObject obj)
             return new JsonObject { ["value"] = node };
 
-        if (_level == "compact")
-            RedactCompact(obj);
         return obj;
-    }
-
-    private static void RedactCompact(JsonObject obj)
-    {
-        var keys = new List<string>(obj.Count);
-        foreach (var kv in obj)
-            keys.Add(kv.Key);
-
-        foreach (var key in keys)
-        {
-            var val = obj[key];
-            if (CompactRedactKeys.Contains(key))
-            {
-                int len = val switch
-                {
-                    null => 0,
-                    JsonValue jv when jv.TryGetValue<string>(out var s) => s.Length,
-                    _ => val.ToJsonString(JsonOpts).Length,
-                };
-                obj.Remove(key);
-                obj[$"{key}_len"] = len;
-            }
-            else if (val is JsonObject childObj)
-            {
-                RedactCompact(childObj);
-            }
-            else if (val is JsonArray arr)
-            {
-                foreach (var item in arr)
-                {
-                    if (item is JsonObject itemObj)
-                        RedactCompact(itemObj);
-                }
-            }
-        }
     }
 
     private void WriterLoop()
@@ -249,37 +204,8 @@ internal sealed class TraceLogger : IDisposable
             Directory.CreateDirectory(_logDir);
             string path = GetTodayPath(DateTimeOffset.Now);
             byte[] bytes = Encoding.UTF8.GetBytes(line + Environment.NewLine);
-            if (File.Exists(path))
-            {
-                var fi = new FileInfo(path);
-                if (fi.Length + bytes.Length > MaxFileBytes)
-                    RotateFile(path);
-            }
             using var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
             fs.Write(bytes, 0, bytes.Length);
-        }
-    }
-
-    private static void RotateFile(string path)
-    {
-        try
-        {
-            string oldest = $"{path}.{MaxRotations}";
-            if (File.Exists(oldest))
-                File.Delete(oldest);
-            for (int i = MaxRotations - 1; i >= 1; i--)
-            {
-                string src = $"{path}.{i}";
-                string dst = $"{path}.{i + 1}";
-                if (File.Exists(src))
-                    File.Move(src, dst, overwrite: true);
-            }
-            if (File.Exists(path))
-                File.Move(path, $"{path}.1", overwrite: true);
-        }
-        catch
-        {
-            // Fail-open
         }
     }
 

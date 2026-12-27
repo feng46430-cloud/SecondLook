@@ -23,7 +23,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _BIN_NAMES = ('uuyc-cli.exe', 'uuyc-mux.exe')
@@ -32,8 +31,6 @@ _FRAME_RE = re.compile(r'@@SLM_S:(\d+)@@([A-Za-z0-9+/=]+)@@SLM_E:\1@@')
 SERVER_IDLE_TIMEOUT_S = 600.0
 SERVER_POLL_INTERVAL_S = 0.15
 WATCH_FRESH_WINDOW_S = 90.0
-MAX_WIRE_OPINIONS = 8
-MAX_WIRE_BODY_CHARS = 2800
 CLIENT_WARM_IDLE_S = 180.0
 CLIENT_PING_INTERVAL_S = 25.0
 CLIENT_PONG_TIMEOUT_S = 18.0
@@ -176,23 +173,169 @@ def match_snapshot_session(snapshot: dict | None, platform: str, title: str) -> 
     return hits[0]
 
 
+_LEDGER_WIRE_KEYS = (
+    'opinion_id', 'kind', 'ref_id', 'source_track', 'summary', 'lead',
+    'reason', 'priority', 'audience', 'track', 'origin', 'turn_id', 'updated_at',
+)
+_LEDGER_CHUNK_SIZE = 40
+
+
+def _slim_ledger_entries(sess: dict | None) -> list[dict]:
+    """Return slim ledger-only entries (excluding active opinion_ids already carried in full in opinions)."""
+    if not isinstance(sess, dict):
+        return []
+    raw_ops_val = sess.get('opinions')
+    raw_ops = raw_ops_val if isinstance(raw_ops_val, list) else []
+    active_ids = {
+        str(op.get('opinion_id') or '')
+        for op in raw_ops
+        if isinstance(op, dict) and op.get('opinion_id')
+    }
+    raw_ledger_val = sess.get('opinion_ledger')
+    raw_ledger = raw_ledger_val if isinstance(raw_ledger_val, list) else []
+    out: list[dict] = []
+    for op in raw_ledger:
+        if not isinstance(op, dict):
+            continue
+        oid = str(op.get('opinion_id') or '')
+        if not oid or oid in active_ids:
+            continue
+        slim = {k: op[k] for k in _LEDGER_WIRE_KEYS if k in op and op[k] is not None and op[k] != ''}
+        if slim.get('opinion_id'):
+            out.append(slim)
+    return out
+
+
+def _is_user_visible_card(op: dict) -> bool:
+    """Only consult and draft (idea partner) cards belong on user-facing surfaces."""
+    if not isinstance(op, dict) or op.get('audience', 'user') == 'ai':
+        return False
+    if op.get('track') == 'consult' or op.get('origin') == 'consult':
+        return True
+    return op.get('source_track') == 'draft' or op.get('origin') == 'draft'
+
+
 def _compact_session_for_wire(sess: dict | None) -> dict | None:
-    """Keep mirrored session compact so a single PTY frame never overflows terminal scrollback."""
+    """Keep user-facing active opinions in full and strip opinion_ledger so snapshot frames never bloat."""
     if not isinstance(sess, dict):
         return None
     out = dict(sess)
     raw_ops = out.get('opinions')
     if isinstance(raw_ops, list):
-        compact_ops: list[dict] = []
-        for op in raw_ops[:MAX_WIRE_OPINIONS]:
-            if not isinstance(op, dict):
-                continue
-            item = dict(op)
-            body = str(item.get('body') or '')
-            if len(body) > MAX_WIRE_BODY_CHARS:
-                item['body'] = body[:MAX_WIRE_BODY_CHARS] + '…'
-            compact_ops.append(item)
-        out['opinions'] = compact_ops
+        out['opinions'] = [
+            dict(op) for op in raw_ops
+            if isinstance(op, dict) and _is_user_visible_card(op)
+        ]
+    out.pop('opinion_ledger', None)
+    return out
+
+
+def _merge_fallback_and_live(fallback: dict | None, live: dict | None) -> dict | None:
+    """Overlay live session state onto cached log fallback without wiping historical cards or denies."""
+    if live is None:
+        return dict(fallback) if isinstance(fallback, dict) else None
+    if not isinstance(fallback, dict):
+        return dict(live)
+    if str(fallback.get('id') or '') != str(live.get('id') or ''):
+        return dict(live)
+
+    fb_ops_val = fallback.get('opinions')
+    fb_ops = fb_ops_val if isinstance(fb_ops_val, list) else []
+    lv_ops_val = live.get('opinions')
+    lv_ops = lv_ops_val if isinstance(lv_ops_val, list) else []
+    fb_ledger_val = fallback.get('opinion_ledger')
+    fb_ledger = fb_ledger_val if isinstance(fb_ledger_val, list) else []
+    lv_ledger_val = live.get('opinion_ledger')
+    lv_ledger = lv_ledger_val if isinstance(lv_ledger_val, list) else []
+
+    merged_ledger: dict[str, dict] = {}
+    for rec in fb_ledger:
+        if isinstance(rec, dict) and rec.get('opinion_id'):
+            merged_ledger[str(rec['opinion_id'])] = dict(rec)
+    for rec in lv_ledger:
+        if isinstance(rec, dict) and rec.get('opinion_id'):
+            merged_ledger[str(rec['opinion_id'])] = dict(rec)
+
+    # Track same-track denies emitted by live so retracted fallback cards leave active opinions.
+    live_self_denied: set[str] = set()
+    target_tracks: dict[str, str] = {}
+    for rec in merged_ledger.values():
+        oid = str(rec.get('opinion_id') or '')
+        if oid and rec.get('kind') != 'deny':
+            target_tracks[oid] = str(rec.get('source_track') or '')
+    for rec in fb_ops:
+        if isinstance(rec, dict) and rec.get('opinion_id'):
+            oid = str(rec['opinion_id'])
+            target_tracks.setdefault(oid, str(rec.get('source_track') or ''))
+    for rec in lv_ledger:
+        if not isinstance(rec, dict) or rec.get('kind') != 'deny':
+            continue
+        ref = str(rec.get('ref_id') or '')
+        if not ref:
+            continue
+        d_track = str(rec.get('source_track') or '')
+        t_track = target_tracks.get(ref, '')
+        if not t_track or not d_track or d_track == t_track:
+            live_self_denied.add(ref)
+
+    merged_ops: dict[str, dict] = {}
+    for rec in fb_ops:
+        if isinstance(rec, dict) and rec.get('opinion_id'):
+            oid = str(rec['opinion_id'])
+            if oid not in live_self_denied:
+                merged_ops[oid] = dict(rec)
+    for rec in lv_ops:
+        if isinstance(rec, dict) and rec.get('opinion_id'):
+            merged_ops[str(rec['opinion_id'])] = dict(rec)
+
+    ledger_list = list(merged_ledger.values())
+    ledger_list.sort(key=lambda x: float(x.get('updated_at') or 0.0))
+
+    out = dict(live)
+    out['opinions'] = list(merged_ops.values())
+    out['opinion_ledger'] = ledger_list
+    return out
+
+
+def expand_wire_session(sess: dict | None) -> dict:
+    """Rehydrate full opinion_ledger by merging non-consult active opinions with ledger-only records while preserving original order."""
+    if not isinstance(sess, dict):
+        return {}
+    out = dict(sess)
+    raw_ops_val = out.get('opinions')
+    raw_ops = raw_ops_val if isinstance(raw_ops_val, list) else []
+    raw_ledger_val = out.get('opinion_ledger')
+    raw_ledger = raw_ledger_val if isinstance(raw_ledger_val, list) else []
+    ledger_ids = {
+        str(op.get('opinion_id') or '')
+        for op in raw_ledger
+        if isinstance(op, dict) and op.get('opinion_id')
+    }
+    merged: dict[str, dict] = {}
+    for op in raw_ops:
+        if not isinstance(op, dict) or op.get('track') == 'consult':
+            continue
+        oid = str(op.get('opinion_id') or '')
+        if oid and oid not in ledger_ids:
+            merged[oid] = {k: v for k, v in op.items() if k != 'denies'}
+    for op in raw_ledger:
+        if isinstance(op, dict):
+            oid = str(op.get('opinion_id') or '')
+            if oid:
+                merged[oid] = dict(op)
+    ledger = list(merged.values())
+    kept_ids = {
+        str(r.get('opinion_id') or '')
+        for r in ledger
+        if r.get('kind') != 'deny' and _is_user_visible_card(r) and r.get('opinion_id')
+    }
+    ledger = [
+        r for r in ledger
+        if (r.get('kind') != 'deny' and _is_user_visible_card(r))
+        or (r.get('kind') == 'deny' and str(r.get('ref_id') or '') in kept_ids)
+    ]
+    ledger.sort(key=lambda x: float(x.get('updated_at') or 0.0))
+    out['opinion_ledger'] = ledger
     return out
 
 
@@ -212,11 +355,12 @@ def _fallback_session_from_logs(platform: str, title: str, data_dir: Path) -> di
     if not cid:
         return None
     focus = ''
-    opinions_by_id: dict[str, dict] = {}
     turn_id = ''
+    from companion import OpinionStore, ParseResult
+    store = OpinionStore()
     logs_dir = data_dir / 'logs'
     if logs_dir.is_dir():
-        core_logs = sorted(logs_dir.glob('*-core.jsonl'), reverse=True)[:1]
+        core_logs = sorted(logs_dir.glob('*-core.jsonl'))[-2:]
         for lp in core_logs:
             try:
                 lines = lp.read_text(encoding='utf-8', errors='replace').splitlines()
@@ -233,46 +377,73 @@ def _fallback_session_from_logs(platform: str, title: str, data_dir: Path) -> di
                     continue
                 d = ev.get('data') or {}
                 ev_turn = str(ev.get('turn_id') or '')
-                if ev_turn and turn_id and ev_turn != turn_id:
-                    # Prune prior-turn observe cards just like OpinionStore.prune_stale_observe
-                    opinions_by_id = {k: v for k, v in opinions_by_id.items() if v.get('turn_id') == ev_turn}
                 if ev_turn:
                     turn_id = ev_turn
                 if d.get('focus'):
                     focus = str(d['focus'])
                 act = str(d.get('action') or '')
                 oid = str(d.get('opinion_id') or ev.get('opinion_id') or '')
-                if act == 'retract':
+                ev_ts = float(ev.get('ts_ms') or 0) / 1000.0
+                src_track = str(d.get('mode') or '')
+                deny_recs = d.get('deny_records')
+                if isinstance(deny_recs, list) and deny_recs:
+                    for dr in deny_recs:
+                        if not isinstance(dr, dict):
+                            continue
+                        ref_id = str(dr.get('ref_id') or '')
+                        if ref_id:
+                            store.retract(
+                                cid, ref_id,
+                                source_track=src_track,
+                                reason=str(dr.get('reason') or ''),
+                                turn_id=ev_turn,
+                                deny_id=str(dr.get('id') or '') or None,
+                            )
+                elif d.get('retracted_ids'):
+                    for rid in (d.get('retracted_ids') or ()):
+                        if rid:
+                            store.retract(cid, str(rid), source_track=src_track, turn_id=ev_turn)
+                elif act == 'retract':
                     tid_del = str(d.get('target_id') or oid)
                     if tid_del:
-                        opinions_by_id.pop(tid_del, None)
-                elif act == 'opinion' and oid and d.get('summary'):
-                    body = str(d.get('body') or '')
-                    lead = body.split('\n', 1)[0].strip() if body else ''
+                        store.retract(cid, tid_del, source_track=src_track, turn_id=ev_turn)
+                if act == 'opinion' and oid and d.get('summary'):
                     phr = str(d.get('draft_phrasing') or d.get('suggested_append') or '')
-                    opinions_by_id[oid] = {
-                        'opinion_id': oid,
-                        'track': 'observe',
-                        'origin': str(d.get('origin') or 'main'),
-                        'audience': str(d.get('audience') or 'user'),
-                        'turn_id': turn_id,
-                        'priority': str(d.get('priority') or 'normal'),
-                        'stance': str(d.get('stance') or 'aligned'),
-                        'revision': str(d.get('revision') or uuid.uuid4().hex[:8]),
-                        'summary': str(d.get('summary') or ''),
-                        'lead': lead,
-                        'body': body,
-                        'quotes': list(d.get('quotes') or []),
-                        'anchor_rect': None,
-                        'draft_phrasing': phr,
-                        'suggested_append': phr,
-                        'can_adopt': bool(phr),
-                        'updated_at': float(ev.get('ts_ms') or 0) / 1000.0,
-                    }
-    ops = sorted(
-        opinions_by_id.values(),
-        key=lambda x: (0 if x.get('priority') == 'risk' else 1, -float(x.get('updated_at') or 0.0)),
-    )[:MAX_WIRE_OPINIONS]
+                    parsed = ParseResult(
+                        action='opinion',
+                        target_id=str(d.get('ref_id') or d.get('target_id') or '') or None,
+                        priority=str(d.get('priority') or 'normal'),
+                        summary=str(d.get('summary') or ''),
+                        body=str(d.get('body') or ''),
+                        quotes=list(d.get('quotes') or []),
+                        suggested_append=phr,
+                        stance=str(d.get('stance') or 'aligned'),
+                        draft_phrasing=phr,
+                    )
+                    rec = store.apply(
+                        cid, ev_turn, 'observe', parsed,
+                        oid=oid,
+                        origin=str(d.get('origin') or 'main'),
+                        audience=str(d.get('audience') or 'user'),
+                        source_track=src_track,
+                    )
+                    if rec is not None:
+                        if d.get('revision'):
+                            rec['revision'] = str(d['revision'])
+                        if ev_ts > 0:
+                            rec['updated_at'] = ev_ts
+    ops = [o for o in store.list_sorted(cid, current_turn_id=turn_id) if _is_user_visible_card(o)]
+    raw_ledger = store.list_ledger(cid)
+    kept_ids = {
+        str(r.get('opinion_id') or '')
+        for r in raw_ledger
+        if r.get('kind') != 'deny' and _is_user_visible_card(r) and r.get('opinion_id')
+    }
+    vis_ledger = [
+        r for r in raw_ledger
+        if (r.get('kind') != 'deny' and _is_user_visible_card(r))
+        or (r.get('kind') == 'deny' and str(r.get('ref_id') or '') in kept_ids)
+    ]
     return {
         'id': cid,
         'platform': platform,
@@ -282,6 +453,7 @@ def _fallback_session_from_logs(platform: str, title: str, data_dir: Path) -> di
         'turn_id': turn_id,
         'last_event': '',
         'opinions': ops,
+        'opinion_ledger': vis_ledger,
         'updated_at': time.time(),
         'source': 'log_fallback',
     }
@@ -322,30 +494,82 @@ def run_server(data_dir: Path | None = None, *, idle_timeout_s: float = SERVER_I
     target_title = ''
     last_stat_sig: tuple[int, int] | None = None
     last_payload_hash = ''
+    fallback_cache: dict | None = None
+    fallback_loaded_for: tuple[str, str] = ('', '')
+    cached_ledger_entries: list[dict] = []
+    cached_ledger_hash = ''
+    cached_session_id = ''
     last_activity = time.monotonic()
 
+    def _emit_ledger_chunk(chunk_idx: int) -> None:
+        if not target_title:
+            return
+        total = (len(cached_ledger_entries) + _LEDGER_CHUNK_SIZE - 1) // _LEDGER_CHUNK_SIZE
+        if total == 0:
+            _emit({
+                'kind': 'ledger',
+                'host': host_name,
+                'query_title': target_title,
+                'session_id': cached_session_id,
+                'ledger_hash': cached_ledger_hash,
+                'chunk_idx': 0,
+                'chunk_total': 1,
+                'entries': [],
+                'ts': time.time(),
+            })
+            return
+        if chunk_idx < 0 or chunk_idx >= total:
+            return
+        start = chunk_idx * _LEDGER_CHUNK_SIZE
+        _emit({
+            'kind': 'ledger',
+            'host': host_name,
+            'query_title': target_title,
+            'session_id': cached_session_id,
+            'ledger_hash': cached_ledger_hash,
+            'chunk_idx': chunk_idx,
+            'chunk_total': total,
+            'entries': cached_ledger_entries[start:start + _LEDGER_CHUNK_SIZE],
+            'ts': time.time(),
+        })
+
     def _push_current(force: bool = False) -> None:
-        nonlocal last_payload_hash
+        nonlocal last_payload_hash, fallback_cache, fallback_loaded_for
+        nonlocal cached_ledger_entries, cached_ledger_hash, cached_session_id
         if not target_title:
             return
         snap = read_json_safe(live_p)
         matched = match_snapshot_session(snap, target_platform, target_title)
-        if matched is None:
-            matched = _fallback_session_from_logs(target_platform, target_title, ddir)
-        matched = _compact_session_for_wire(matched)
+        need_fallback = matched is None or (not matched.get('opinions') and not matched.get('opinion_ledger'))
+        if fallback_loaded_for != (target_platform, target_title) and need_fallback:
+            fallback_cache = _fallback_session_from_logs(target_platform, target_title, ddir)
+            fallback_loaded_for = (target_platform, target_title)
+        merged = _merge_fallback_and_live(fallback_cache, matched)
+        compacted = _compact_session_for_wire(merged)
+        ledger_entries = _slim_ledger_entries(merged) if merged is not None else []
+        ledger_hash = hashlib.sha256(
+            json.dumps(ledger_entries, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        ).hexdigest()
+        ledger_total_chunks = (len(ledger_entries) + _LEDGER_CHUNK_SIZE - 1) // _LEDGER_CHUNK_SIZE
+        cached_ledger_entries = ledger_entries
+        cached_ledger_hash = ledger_hash
+        cached_session_id = str((merged or {}).get('id') or '')
         payload = {
             'kind': 'snapshot',
             'host': host_name,
             'platform': target_platform,
             'query_title': target_title,
-            'found': matched is not None,
-            'session': matched,
+            'found': compacted is not None,
+            'session': compacted,
+            'ledger_hash': ledger_hash,
+            'ledger_total_chunks': ledger_total_chunks,
             'ts': time.time(),
         }
         sig_obj = {
             'found': payload['found'],
             'query_title': target_title,
-            'session': matched,
+            'session': compacted,
+            'ledger_hash': ledger_hash,
         }
         sig_hash = hashlib.sha256(
             json.dumps(sig_obj, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
@@ -375,6 +599,13 @@ def run_server(data_dir: Path | None = None, *, idle_timeout_s: float = SERVER_I
             if cmd == 'PING':
                 _emit({'kind': 'pong', 'host': host_name, 'ts': time.time()})
                 continue
+            if cmd.startswith('LEDGER '):
+                try:
+                    c_idx = int(cmd[7:].strip())
+                except ValueError:
+                    continue
+                _emit_ledger_chunk(c_idx)
+                continue
             if cmd.startswith('WATCH '):
                 raw_b64 = cmd[6:].strip()
                 try:
@@ -385,6 +616,11 @@ def run_server(data_dir: Path | None = None, *, idle_timeout_s: float = SERVER_I
                     target_platform = str(req.get('platform') or 'AGY').strip()
                     target_title = str(req.get('title') or '').strip()
                     last_payload_hash = ''
+                    fallback_cache = None
+                    fallback_loaded_for = ('', '')
+                    cached_ledger_entries = []
+                    cached_ledger_hash = ''
+                    cached_session_id = ''
                     if target_title:
                         # Ask peer CompanionEngine to attach this session as background-only if not already tracked.
                         atomic_write_json(watch_p, {
@@ -583,7 +819,7 @@ class RemoteMirrorClient:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _capture(self, lines: int = 900) -> str | None:
+    def _capture(self, lines: int = 2000) -> str | None:
         if not self._bin_dir or not self._ns or not self._sess:
             return None
         mux = str(self._bin_dir / 'uuyc-mux.exe')
@@ -745,6 +981,11 @@ class RemoteMirrorClient:
         return False
 
     def _run_loop(self) -> None:
+        want_ledger_hash = ''
+        want_ledger_total = 0
+        want_ledger_next = 0
+        inflight_ledger_chunk = -1
+        synced_ledger_hash = ''
         while not self._stop.is_set():
             with self._lock:
                 active = self._desired_active
@@ -781,8 +1022,13 @@ class RemoteMirrorClient:
                     self._next_probe_at = time.monotonic() + 3.0
                     continue
                 self._sent_gen = gen
+                want_ledger_hash = ''
+                want_ledger_total = 0
+                want_ledger_next = 0
+                inflight_ledger_chunk = -1
+                synced_ledger_hash = ''
 
-            cap = self._capture(900)
+            cap = self._capture(2000)
             if cap is None:
                 self._teardown_channel()
                 self._emit_cb({'kind': 'disconnected', 'reason': 'pane_lost'})
@@ -800,9 +1046,54 @@ class RemoteMirrorClient:
                     break
                 if kind == 'snapshot':
                     self._emit_cb(obj)
+                    l_hash = str(obj.get('ledger_hash') or '')
+                    l_total = int(obj.get('ledger_total_chunks') or 0)
+                    if obj.get('found') and l_total == 0:
+                        if synced_ledger_hash != l_hash:
+                            synced_ledger_hash = l_hash
+                            want_ledger_hash = ''
+                            want_ledger_total = 0
+                            want_ledger_next = 0
+                            inflight_ledger_chunk = -1
+                            self._emit_cb({
+                                'kind': 'ledger',
+                                'host': obj.get('host') or '',
+                                'query_title': obj.get('query_title') or '',
+                                'session_id': str((obj.get('session') or {}).get('id') or ''),
+                                'ledger_hash': l_hash,
+                                'chunk_idx': 0,
+                                'chunk_total': 1,
+                                'entries': [],
+                            })
+                    elif obj.get('found') and l_hash and l_hash != synced_ledger_hash and l_hash != want_ledger_hash:
+                        want_ledger_hash = l_hash
+                        want_ledger_total = l_total
+                        want_ledger_next = 0
+                        inflight_ledger_chunk = -1
+                elif kind == 'ledger':
+                    self._emit_cb(obj)
+                    l_hash = str(obj.get('ledger_hash') or '')
+                    c_idx = int(obj.get('chunk_idx') or 0)
+                    c_total = int(obj.get('chunk_total') or 0)
+                    if l_hash and l_hash == want_ledger_hash and c_idx == inflight_ledger_chunk:
+                        inflight_ledger_chunk = -1
+                        want_ledger_next = c_idx + 1
+                        if want_ledger_next >= max(c_total, want_ledger_total):
+                            synced_ledger_hash = l_hash
+                            want_ledger_hash = ''
+                            want_ledger_total = 0
+                            want_ledger_next = 0
 
             if not self._connected:
                 continue
+
+            if want_ledger_hash and inflight_ledger_chunk < 0 and want_ledger_next < want_ledger_total:
+                inflight_ledger_chunk = want_ledger_next
+                if not self._send_line(f'LEDGER {want_ledger_next}'):
+                    self._teardown_channel()
+                    self._emit_cb({'kind': 'disconnected', 'reason': 'ledger_send_failed'})
+                    self._next_probe_at = time.monotonic() + 3.0
+                    continue
 
             now = time.monotonic()
             if now - self._last_ping_at >= CLIENT_PING_INTERVAL_S:

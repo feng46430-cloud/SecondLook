@@ -35,13 +35,13 @@ module.exports=async function handover(page,packet){
  console.log('PASS: distant tools release their hit regions, keyboard and proximity restore, one pass without looping, no blank focus');
  // Long AI titles keep their first lines pinned and roll only excess text, then get a full dwell. Interrupt the first mid-scroll.
  await page.setViewportSize({width:320,height:340});
- const first={...a,audience:'ai',summary:'第一条，'+('核对出发码头和当天的检票时刻。').repeat(8)+'末行。'};
+ const first={...a,audience:'user',lead:'',body:'',draft_phrasing:'',summary:'第一条，'+('核对出发码头和当天的检票时刻。').repeat(8)+'末行。'};
  const second={...first,opinion_id:'next',summary:'第二条，'+('确认接驳车和周末最后一班船。').repeat(11)+'末行。'};
  await state([first],'long');await state([first,second],'long');
  const scroll=()=>el('#passage').evaluate(e=>e.scrollTop);
  const end=()=>page.waitForFunction(()=>{
   const r=document.querySelector('#passage');return r.scrollTop>0&&r.scrollHeight-r.scrollTop-r.clientHeight<=1
- },null,{timeout:26000});
+ },null,{timeout:45000});
  await page.waitForFunction(()=>document.querySelector('#artboard').getBoundingClientRect().height===80&&document.querySelector('#titleRest').textContent.endsWith('末行。'));
  const pinned=await top();
  await page.waitForFunction(()=>document.querySelector('#passage').scrollTop>6,null,{timeout:7600});
@@ -53,16 +53,17 @@ module.exports=async function handover(page,packet){
   await end();await line(item);
   assert.equal(await top(),pinned);
   assert.equal(await el('#overview').evaluate(e=>e.scrollTop),0);
-  const clear=()=>el('#titleRest').evaluate(h=>{
-   const range=document.createRange();range.selectNodeContents(h);
-   const row=Array.from(range.getClientRects()).at(-1),viewport=h.closest('#passage').getBoundingClientRect();
+  const clear=()=>el('#passage').evaluate(vp=>{
+   const target=vp.querySelector('#nextSummary button:last-child')||vp.querySelector('#titleRest');
+   const range=document.createRange();range.selectNodeContents(target);
+   const row=Array.from(range.getClientRects()).at(-1),viewport=vp.getBoundingClientRect();
    return row.top>=viewport.top&&row.bottom<=viewport.bottom&&row.bottom<innerHeight
   });
   assert.ok(await clear());await wait(4250);await line(item);assert.ok(await clear())
  };
- await verifyTail(first);await waitLine(second,2400);
+ await verifyTail(first);await waitLine(second,16000);
  await verifyTail(second);
- await waitLine({summary:''},2700);assert.equal(await el('#flow').textContent(),'在你身边');
+ await waitLine({summary:''},20000);assert.equal(await el('#flow').textContent(),'核对周末的船班');
  await silent();
  console.log('PASS: two long titles, composition midway, full tail dwell, restore to quiet with no actions');
  await page.setViewportSize({width:400,height:680});

@@ -7,19 +7,23 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
-from typing import Any
+from typing import Any, Sequence
 
 from surge_models import (
     EnvContext,
     NativeSnapshot,
     SurgeEvent,
-    _one_line,
+    UserMessage,
     classify_command,
-    compact_long_user_paste,
     extract_code_anchors,
     extract_key_result_line,
+    format_image_ref,
     has_inner_error,
+    make_turn_anchor_fp,
+    register_image_ref,
     relpath_clean,
+    render_user_message,
+    spill_long_content,
     strip_win_extended_prefix,
 )
 
@@ -61,27 +65,36 @@ def _as_list(val: Any) -> list[Any]:
     return [val] if val else []
 
 
-def _format_codex_item_readable(item_type: str, obj: dict[str, Any]) -> str:
-    """Format Codex thread_item payload cleanly with real newlines (no escaped JSON noise)."""
-    if item_type == 'commandExecution':
-        parts = [f"command:\n{obj.get('command', '')}"]
-        if obj.get('exitCode') is not None:
-            parts.append(f"exitCode: {obj['exitCode']}")
-        if obj.get('aggregatedOutput'):
-            parts.append(f"output:\n{obj['aggregatedOutput']}")
-        return '\n\n'.join(parts)
-    if item_type == 'fileChange':
-        parts = []
-        for idx, ch in enumerate(obj.get('changes') or [], start=1):
-            if not isinstance(ch, dict):
-                continue
-            k = ch.get('kind')
-            ktype = k.get('type') if isinstance(k, dict) else k
-            parts.append(f"file#{idx}: {strip_win_extended_prefix(str(ch.get('path') or ''))} ({ktype})\n{ch.get('diff', '')}")
-        return '\n\n'.join(parts)
-    if item_type == 'agentMessage':
-        return str(obj.get('text') or '')
-    return json.dumps(obj, ensure_ascii=False, indent=2)
+def _extract_codex_user_segments(obj: dict[str, Any], cwd_roots: tuple[str, ...] = ()) -> tuple[tuple[str, str], ...]:
+    segments: list[tuple[str, str]] = []
+    text_buf: list[str] = []
+    for c in (obj.get('content') or []):
+        if isinstance(c, dict):
+            ctype = str(c.get('type') or '')
+            if ctype == 'text' and c.get('text'):
+                text_buf.append(str(c['text']).strip())
+            elif ctype in ('image', 'localImage'):
+                if text_buf:
+                    merged = '\n'.join(text_buf).strip()
+                    if merged:
+                        segments.append(('text', merged))
+                    text_buf.clear()
+                raw_ref = str(c.get('path') or c.get('url') or c.get('image_url') or '').strip()
+                segments.append(('media', format_image_ref(raw_ref, cwd_roots=cwd_roots)))
+        elif isinstance(c, str) and c.strip():
+            text_buf.append(c.strip())
+    if text_buf:
+        merged = '\n'.join(text_buf).strip()
+        if merged:
+            segments.append(('text', merged))
+    return tuple(segments)
+
+
+def _codex_user_anchor(turn_id: str, item_id: Any, created_ms: Any, start_ms: Any, segments: tuple[tuple[str, str], ...]) -> tuple[str, str]:
+    raw_ms = created_ms if created_ms is not None else start_ms
+    ts_str = str(int(raw_ms)) if isinstance(raw_ms, (int, float)) else ''
+    raw_text = '\n'.join(v for _k, v in segments if v).strip()
+    return (str(turn_id or ''), make_turn_anchor_fp(f'item#{item_id}', ts_str, raw_text))
 
 
 class CodexNativeSource:
@@ -99,18 +112,15 @@ class CodexNativeSource:
         """Read-only probe checking whether thread_id exists in thread_history_1.sqlite."""
         if not thread_id:
             return False
-        try:
-            con = _open_ro(self.thread_history_db)
-            if con is None:
-                return False
-            with closing(con):
-                row = con.execute(
-                    'SELECT 1 FROM thread_items WHERE thread_id=? LIMIT 1',
-                    (str(thread_id),),
-                ).fetchone()
-                return row is not None
-        except sqlite3.Error:
+        con = _open_ro(self.thread_history_db)
+        if con is None:
             return False
+        with closing(con):
+            row = con.execute(
+                'SELECT 1 FROM thread_items WHERE thread_id=? LIMIT 1',
+                (str(thread_id),),
+            ).fetchone()
+            return row is not None
 
     def list_recent_threads(self, limit: int = 10) -> list[dict[str, Any]]:
         con = _open_ro(self.thread_history_db)
@@ -244,16 +254,40 @@ class CodexNativeSource:
         if con_q is not None:
             with closing(con_q):
                 qrows = con_q.execute(
-                    "SELECT payload_json FROM queued_items WHERE thread_id=? ORDER BY queue_order ASC LIMIT 5",
+                    "SELECT payload_json FROM queued_items WHERE thread_id=? ORDER BY queue_order ASC",
                     (thread_id,),
                 ).fetchall()
                 for (pj,) in qrows:
                     po = _safe_json(pj, ctx=f'queued_item:{thread_id}')
-                    msg = str(po.get('text') or po.get('message') or pj or '')
+                    msg = str(po.get('text') or po.get('message') or pj or '').strip()
                     if msg:
-                        env.queued_messages.append(_one_line(msg, 160))
+                        env.queued_messages.append(msg)
 
         return env, project_ns
+
+    def load_user_anchors(self, thread_id: str) -> tuple[tuple[str, str], ...]:
+        """Lightweight read-only query returning (turn_id, anchor_fp) from thread_history_1.sqlite only."""
+        if not thread_id:
+            return ()
+        con = _open_ro(self.thread_history_db)
+        if con is None:
+            return ()
+        with closing(con):
+            rows = con.execute(
+                """
+                SELECT turn_id, item_id, created_at_ms, started_at_ms, item_json
+                FROM thread_items
+                WHERE thread_id=? AND item_type='userMessage'
+                ORDER BY rollout_ordinal ASC
+                """,
+                (str(thread_id),),
+            ).fetchall()
+        out: list[tuple[str, str]] = []
+        for tid, item_id, created_ms, start_ms, item_json in rows:
+            obj = _safe_json(item_json, ctx=f'{thread_id}:{item_id}')
+            segs = _extract_codex_user_segments(obj)
+            out.append(_codex_user_anchor(str(tid or ''), item_id, created_ms, start_ms, segs))
+        return tuple(out)
 
     def load_thread(
         self,
@@ -261,7 +295,7 @@ class CodexNativeSource:
         *,
         max_turns: int | None = None,
         after_ordinal: int = -1,
-    ) -> tuple[EnvContext, list[SurgeEvent], list[tuple[str, str]], str]:
+    ) -> tuple[EnvContext, list[SurgeEvent], list[UserMessage], str]:
         """Load structured native surge events from SQLite with optional incremental `after_ordinal`.
 
         Strips base64 `$.result` from `imageGeneration` inside SQL to prevent multi-MB OOM spikes.
@@ -302,7 +336,7 @@ class CodexNativeSource:
             ).fetchall()
 
         events: list[SurgeEvent] = []
-        user_messages: list[tuple[str, str]] = []
+        user_messages: list[UserMessage] = []
         seq = 0
         u_idx = 0
         cur_u_num = 'Turn 1'
@@ -331,19 +365,10 @@ class CodexNativeSource:
             if it == 'userMessage':
                 u_idx += 1
                 cur_u_num = f'Turn {t_no or u_idx}'
-                parts: list[str] = []
-                for c in (obj.get('content') or []):
-                    if isinstance(c, dict):
-                        ctype = str(c.get('type') or '')
-                        if ctype == 'text' and c.get('text'):
-                            parts.append(str(c['text']).strip())
-                        elif ctype in ('image', 'localImage'):
-                            parts.append(f'[附图: {relpath_clean(str(c.get("path") or c.get("url") or "image"), cwd_roots)}]')
-                    elif isinstance(c, str) and c.strip():
-                        parts.append(c.strip())
-                txt = '\n'.join(parts).strip()
-                user_messages.append((cur_u_num, txt))
-                ev_title, was_ext = compact_long_user_paste(txt, handle, threshold=2500, head_keep=600, tail_keep=400)
+                segments = _extract_codex_user_segments(obj, cwd_roots=cwd_roots)
+                um = UserMessage(label=cur_u_num, parts=segments)
+                user_messages.append(um)
+                ev_title, was_ext = render_user_message(um)
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='用户', handle=cur_u_num, turn_id=tid_s, u_num=u_lbl,
                     title=ev_title, pull_ref=handle, truncated=was_ext,
@@ -356,10 +381,7 @@ class CodexNativeSource:
                 if not text:
                     continue
                 if phase == 'commentary':
-                    was_t = len(text) > 800
-                    disp = _one_line(text, 800)
-                    if was_t:
-                        disp += f'（原文共 {len(text)} 字，句柄 {handle}）'
+                    disp, was_t, _ = spill_long_content(text)
                     _push(SurgeEvent(
                         seq=0, ts=ts, ts_ms=ts_ms, kind='想', handle=handle, turn_id=tid_s, u_num=u_lbl,
                         title=disp, pull_ref=handle, truncated=was_t,
@@ -402,13 +424,10 @@ class CodexNativeSource:
                     or (not status_l and exit_code is None and not out and dur_ms is None)
                 )
                 is_ro, hr, rtags = classify_command(cmd)
-                key_res = extract_key_result_line(out, exit_code=exit_code, max_chars=240)
+                key_res = extract_key_result_line(out, exit_code=exit_code)
                 inner_err = has_inner_error(key_res)
                 ro = is_ro and (exit_code in (None, 0)) and (not inner_err)
-                was_t = len(cmd) > 220
-                cmd_disp = _one_line(cmd, 220)
-                if was_t:
-                    cmd_disp += f'（原文共 {len(cmd)} 字，句柄 {handle}）'
+                cmd_disp, was_t, _ = spill_long_content(cmd)
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='命令', handle=handle, turn_id=tid_s, u_num=u_lbl,
                     title=cmd_disp, detail=key_res,
@@ -427,6 +446,7 @@ class CodexNativeSource:
                 changes = obj.get('changes') or []
                 summaries: list[str] = []
                 all_anchors: list[str] = []
+                diff_chunks: list[tuple[str, str]] = []
                 tot_add = 0
                 tot_rem = 0
                 for ch in changes:
@@ -442,13 +462,27 @@ class CodexNativeSource:
                     tot_rem += rm
                     all_anchors.extend(a for a in ancs if a not in all_anchors)
                     summaries.append(f'{rp}({ktype})')
+                    if diff.strip():
+                        diff_chunks.append((rp, diff.strip()))
                 det = f'+{tot_add}/-{tot_rem}行'
                 if all_anchors:
-                    det += f'，锚点: {", ".join(all_anchors[:5])}'
+                    det += f'，锚点: {", ".join(all_anchors)}'
+                was_sp = False
+                if diff_chunks:
+                    body = (
+                        diff_chunks[0][1]
+                        if len(diff_chunks) == 1
+                        else '\n'.join(f'--- {rp} ---\n{txt}' for rp, txt in diff_chunks)
+                    )
+                    disp, was_sp, _p = spill_long_content(
+                        body, title=f'{"、".join(summaries)} {det}', threshold=2500,
+                    )
+                    det = f'{det}\n{disp}'
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='改盘', handle=handle, turn_id=tid_s, u_num=u_lbl,
-                    title='、'.join(summaries[:4]) + (f' 等{len(summaries)}文件' if len(summaries) > 4 else ''),
+                    title='、'.join(summaries),
                     detail=det, is_error=(status_l == 'failed'), pull_ref=handle,
+                    truncated=was_sp,
                     pending=is_pending, stable_key=f'codex:{handle}',
                 ))
                 continue
@@ -464,7 +498,7 @@ class CodexNativeSource:
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='MCP', handle=handle, turn_id=tid_s, u_num=u_lbl,
                     title=f'{srv}.{tool}' + (' [只读]' if ro_hint else ''),
-                    detail=_one_line(str(err), 160) if err else '',
+                    detail=str(err) if err else '',
                     duration_ms=dur_ms, is_error=bool(err) or (status_l == 'failed'),
                     is_readonly=ro_hint and not err,
                     readonly_path=f'{srv}.{tool}' if ro_hint else '',
@@ -485,7 +519,7 @@ class CodexNativeSource:
 
             if it == 'collabAgentToolCall':
                 tool = str(obj.get('tool') or '')
-                pr = _one_line(str(obj.get('prompt') or ''), 160)
+                pr = str(obj.get('prompt') or '').strip()
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='协作', handle=handle, turn_id=tid_s, u_num=u_lbl,
                     title=f'collab.{tool}' + (f'：{pr}' if pr else ''), pull_ref=handle,
@@ -495,15 +529,15 @@ class CodexNativeSource:
             if it == 'functionCallOutput':
                 nm = str(obj.get('name') or '')
                 out_raw = str(obj.get('output') or '')
-                was_t = len(out_raw) > 200
+                out_disp, was_t, _ = spill_long_content(out_raw, title=nm)
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='协作回信', handle=handle, turn_id=tid_s, u_num=u_lbl,
-                    title=f'{nm}：{_one_line(out_raw, 200)}', pull_ref=handle, truncated=was_t,
+                    title=f'{nm}：{out_disp}', pull_ref=handle, truncated=was_t,
                 ))
                 continue
 
             if it == 'webSearch':
-                q = _one_line(str(obj.get('query') or ''), 120)
+                q = str(obj.get('query') or '').strip()
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='搜索', handle=handle, turn_id=tid_s, u_num=u_lbl,
                     title=q, is_readonly=True, readonly_path=f'search:{q[:40]}', pull_ref=handle,
@@ -511,18 +545,24 @@ class CodexNativeSource:
                 continue
 
             if it == 'imageView':
-                rp = relpath_clean(str(obj.get('path') or ''), cwd_roots)
+                raw_p = str(obj.get('path') or '')
+                rp = relpath_clean(raw_p, cwd_roots)
+                info = register_image_ref(raw_p) if raw_p else None
+                ttl = f"{rp} → {info['path']}" if info else rp
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='看图', handle=handle, turn_id=tid_s, u_num=u_lbl,
-                    title=rp, is_readonly=True, readonly_path=rp, pull_ref=handle,
+                    title=ttl, is_readonly=True, readonly_path=rp, pull_ref=handle,
                 ))
                 continue
 
             if it == 'imageGeneration':
-                rp = relpath_clean(str(obj.get('savedPath') or ''), cwd_roots)
+                raw_p = str(obj.get('savedPath') or '')
+                rp = relpath_clean(raw_p, cwd_roots)
+                info = register_image_ref(raw_p) if raw_p else None
+                ttl = f"{rp} → {info['path']}" if (info and rp) else (rp or 'imageGeneration')
                 _push(SurgeEvent(
                     seq=0, ts=ts, ts_ms=ts_ms, kind='生图', handle=handle, turn_id=tid_s, u_num=u_lbl,
-                    title=rp or 'imageGeneration', is_error=bool(obj.get('failure')), pull_ref=handle,
+                    title=ttl, is_error=bool(obj.get('failure')), pull_ref=handle,
                 ))
                 continue
 
@@ -538,48 +578,20 @@ class CodexNativeSource:
                 texts = [str(x) for x in (_as_list(obj.get('summary')) + _as_list(obj.get('content'))) if x]
                 if texts:
                     full_t = ' '.join(texts)
-                    was_t = len(full_t) > 320
+                    disp, was_t, _ = spill_long_content(full_t)
                     _push(SurgeEvent(
                         seq=0, ts=ts, ts_ms=ts_ms, kind='想', handle=handle, turn_id=tid_s, u_num=u_lbl,
-                        title=_one_line(full_t, 320), pull_ref=handle, truncated=was_t,
+                        title=disp, pull_ref=handle, truncated=was_t,
                     ))
 
         return env, events, user_messages, project_ns
-
-    def pull_handle(self, thread_id: str, handle: str) -> dict[str, Any]:
-        """Lossless on-demand pull of raw item_json + clean readable text by item_id."""
-        item_id = handle[5:] if handle.startswith('item#') else handle
-        con = _open_ro(self.thread_history_db)
-        if con is None:
-            return {'ok': False, 'handle': handle, 'error': 'thread_history_1.sqlite missing'}
-        with closing(con):
-            row = con.execute(
-                """
-                SELECT item_type, item_json FROM thread_items
-                WHERE thread_id=? AND item_id=? LIMIT 1
-                """,
-                (thread_id, item_id),
-            ).fetchone()
-        if not row:
-            return {'ok': False, 'handle': handle, 'error': f'item {item_id} not found in thread {thread_id}'}
-        it, raw_json = str(row[0] or ''), str(row[1] or '')
-        obj = _safe_json(raw_json, ctx=f'pull:{thread_id}:{item_id}')
-        readable = _format_codex_item_readable(it, obj)
-        return {
-            'ok': True,
-            'handle': f'item#{item_id}',
-            'item_type': it,
-            'bytes': len(raw_json.encode('utf-8')),
-            'content': readable,
-            'raw_json': raw_json,
-            'payload': obj,
-        }
 
 
 def load_native_snapshot(
     *,
     cid: str,
     profile: str | None = None,
+    fallback_profiles: Sequence[str] = (),
     cwd: str | None = None,
     model: str | None = None,
     fallback_turn_id: str = '',
@@ -589,13 +601,28 @@ def load_native_snapshot(
     """Unified dialect adapter returning a cached NativeSnapshot for a Codex thread."""
     if not cid or cid == 'unbound':
         return None
-    codex_dir = Path.home() / (profile or '.codex')
-    try:
-        src = CodexNativeSource(codex_dir)
-        if not src.has_thread(cid):
-            return None
-    except Exception:
+    src: CodexNativeSource | None = None
+    matched_prof = ''
+    seen_profs: set[str] = set()
+    requested_prof = str(profile or '.codex').strip()
+    for prof in (requested_prof, *(fallback_profiles or ())):
+        p_name = str(prof or '').strip()
+        if not p_name or p_name in seen_profs:
+            continue
+        seen_profs.add(p_name)
+        try:
+            cand_src = CodexNativeSource(Path.home() / p_name)
+            if cand_src.has_thread(cid):
+                src = cand_src
+                matched_prof = p_name
+                break
+        except (OSError, sqlite3.Error) as exc:
+            print(f'[codex_native] skip profile {p_name}: {exc}', file=sys.stderr)
+            continue
+    if src is None:
         return None
+    if matched_prof and matched_prof != requested_prof:
+        print(f'[codex_native] thread {cid} resolved via fallback profile {matched_prof} (requested {requested_prof})', file=sys.stderr)
     db_sig_parts: list[tuple[str, int, int]] = []
     for db_p in (src.thread_history_db, src.state_db, src.goals_db, src.queue_db, src.memories_db):
         for cand in (db_p, Path(str(db_p) + '-wal')):
@@ -621,7 +648,8 @@ def load_native_snapshot(
     if model and not env.model:
         env.model = model
     cur_turn_id = events[-1].turn_id or fallback_turn_id or 'turn-1'
-    cur_u_num = events[-1].u_num or (user_msgs[-1][0] if user_msgs else 'Turn 1')
+    cur_u_num = events[-1].u_num or (user_msgs[-1].label if user_msgs else 'Turn 1')
+    turn_anchors = src.load_user_anchors(cid)
     snap = NativeSnapshot(
         platform='Codex',
         sig=sig,
@@ -631,8 +659,8 @@ def load_native_snapshot(
         turn_id=cur_turn_id,
         u_num=cur_u_num,
         default_u_num='Turn 1',
-        pull_handle=(lambda h, _s=src, _c=cid: _s.pull_handle(_c, h)),
         extra_north_star=codex_goal,
+        turn_anchors=turn_anchors,
     )
     if cache is not None:
         cache['Codex'] = snap

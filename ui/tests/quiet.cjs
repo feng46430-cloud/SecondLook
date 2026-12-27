@@ -34,8 +34,8 @@ module.exports=async(page,packet)=>{
  assert.deepEqual(await page.evaluate(()=>[window.sent,window.drags]),[[],[]]);
  await el('#headline').click();assert.ok(await el('#reason').isVisible());
  await el('#headline').click();assert.ok(await el('#reason').isHidden());
- await el('#tapHistory').click();assert.match(await el('#tapRows').innerText(),/核对构建号/);
- await el('#tapBack').click();await wait(300);await verify();
+ assert.equal(await el('#tapHistory,#tapLog').count(),0);
+ await verify();
  await page.emulateMedia({reducedMotion:'no-preference'});
  const hit=sel=>el(sel).evaluate(n=>{
   const r=n.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
@@ -49,7 +49,7 @@ module.exports=async(page,packet)=>{
   await el(part).click();
   assert.equal(await page.evaluate(()=>document.activeElement.id),'question');
   assert.equal(await el('#turnHome').getAttribute('aria-expanded'),'true');
-  assert.ok(await el('#question').isVisible()&&await el('#tapLog').isHidden());
+  assert.ok(await el('#question').isVisible());
   assert.ok(Math.abs((await pos())-y)<2);
   if(part==='#historyMark')await el('#question').fill('先别发，我还没写完。');
   else assert.equal(await el('#question').inputValue(),'先别发，我还没写完。');

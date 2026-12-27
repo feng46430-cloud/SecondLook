@@ -9,6 +9,28 @@ namespace SecondLook;
 
 internal enum BridgeStep { 原稿校验未过, 写入已请求, 写后未确认 }
 
+internal readonly record struct VerifyDiag(
+    bool PasteDispatched,
+    bool WriteRequested,
+    string NullReason,
+    int NullCount,
+    string LastValState,
+    string LastDocState,
+    int LastValLen,
+    int LastDocLen,
+    int LastValNl,
+    int LastDocNl,
+    int BeforeLen,
+    int BeforeNl,
+    int ExpectedLen,
+    int ExpectedNl,
+    int FirstDiffIdx,
+    string ValDiffKind,
+    string DocDiffKind)
+{
+    internal static VerifyDiag Empty => new(false, false, "none", 0, "none", "none", -1, -1, -1, -1, -1, -1, -1, -1, -1, "none", "none");
+}
+
 internal class DraftBridge
 {
     const ushort VK_CONTROL = 0x11, VK_SHIFT = 0x10, VK_MENU = 0x12, VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_END = 0x23, VK_RETURN = 0x0D, VK_V = 0x56, VK_Z = 0x5A;
@@ -30,6 +52,108 @@ internal class DraftBridge
     internal Action? OnInternalClipboardWrite { get; set; }
     internal ProofResult LastProofResult { get; private set; }
     internal int LastResolveCount { get; private set; }
+    internal VerifyDiag LastVerifyDiag { get; private set; } = VerifyDiag.Empty;
+
+    private string _verifyBeforeRaw = "";
+    private string _verifyExpectedRaw = "";
+    private string _verifyBeforeDisplay = "";
+    private string _verifyExpectedDisplay = "";
+    private int _verifyNullCount;
+    private string _verifyNullReason = "none";
+    private string _verifyLastValState = "none";
+    private string _verifyLastDocState = "none";
+    private int _verifyLastValLen = -1;
+    private int _verifyLastDocLen = -1;
+    private int _verifyLastValNl = -1;
+    private int _verifyLastDocNl = -1;
+    private int _verifyFirstDiffIdx = -1;
+    private string _verifyValDiffKind = "none";
+    private string _verifyDocDiffKind = "none";
+
+    private static int CountChar(string s, char ch)
+    {
+        int n = 0;
+        for (int i = 0; i < s.Length; i++)
+            if (s[i] == ch) n++;
+        return n;
+    }
+
+    private static string CharKind(string s, int idx)
+    {
+        if (idx < 0 || idx >= s.Length) return "eof";
+        return s[idx] switch
+        {
+            '\r' => "cr",
+            '\n' => "lf",
+            ' ' => "space",
+            '\t' => "tab",
+            '\u00A0' => "nbsp",
+            '\u200B' => "zwsp",
+            '\uFEFF' => "bom",
+            '\uFFFC' => "obj",
+            _ => "text",
+        };
+    }
+
+    private static (int Idx, string ValKind, string DocKind) FindFirstDiff(string cleanVal, string cleanDoc)
+    {
+        int max = Math.Min(cleanVal.Length, cleanDoc.Length);
+        for (int i = 0; i < max; i++)
+        {
+            if (cleanVal[i] != cleanDoc[i])
+                return (i, CharKind(cleanVal, i), CharKind(cleanDoc, i));
+        }
+        if (cleanVal.Length != cleanDoc.Length)
+            return (max, CharKind(cleanVal, max), CharKind(cleanDoc, max));
+        return (-1, "none", "none");
+    }
+
+    internal static (string State, int Len, int Nl) ClassifyRead(string? raw, string before, string expected)
+    {
+        if (raw == null) return ("null", -1, -1);
+        string clean = NativeBox.CleanComposerText(raw);
+        string cleanBefore = NativeBox.CleanComposerText(before);
+        string cleanExpected = NativeBox.CleanComposerText(expected);
+        int nl = CountChar(clean, '\n');
+        string state;
+        if (EditProof.NormalizedEquals(clean.AsSpan(), cleanExpected.AsSpan()))
+            state = "expected";
+        else if (EditProof.NormalizedEquals(clean.AsSpan(), cleanBefore.AsSpan()))
+            state = "before";
+        else if (string.Equals(clean.Replace("\n", ""), cleanExpected.Replace("\n", ""), StringComparison.Ordinal))
+            state = "expected_nl_diff";
+        else
+            state = "other";
+        return (state, clean.Length, nl);
+    }
+
+    private static bool UseDisplayAsRaw(string platform, bool rich) => !rich && platform is "AGY" or "Codex";
+
+    protected void RecordVerifyRead(string? nullReason, string? valRaw, string? docText)
+    {
+        bool shouldUpdateSnapshot = nullReason != null || _verifyNullCount == 0;
+        if (nullReason != null)
+        {
+            _verifyNullCount++;
+            _verifyNullReason = nullReason;
+        }
+        if (!shouldUpdateSnapshot) return;
+        var vc = ClassifyRead(valRaw, _verifyBeforeRaw, _verifyExpectedRaw);
+        var dc = ClassifyRead(docText, _verifyBeforeDisplay, _verifyExpectedDisplay);
+        _verifyLastValState = vc.State;
+        _verifyLastDocState = dc.State;
+        _verifyLastValLen = vc.Len;
+        _verifyLastDocLen = dc.Len;
+        _verifyLastValNl = vc.Nl;
+        _verifyLastDocNl = dc.Nl;
+        if (nullReason == "val_doc_mismatch" && valRaw != null && docText != null)
+        {
+            var diff = FindFirstDiff(NativeBox.CleanComposerText(valRaw), NativeBox.CleanComposerText(docText));
+            _verifyFirstDiffIdx = diff.Idx;
+            _verifyValDiffKind = diff.ValKind;
+            _verifyDocDiffKind = diff.DocKind;
+        }
+    }
 
     static bool HasConflictingModifier() =>
         (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
@@ -147,34 +271,55 @@ internal class DraftBridge
         if (!DraftEdit.SameEditor(source, box) || el == null ||
             el.GetCurrentPattern(10002) is not IUIAutomationValuePattern value || value.CurrentIsReadOnly != 0) return null;
         bool rich = HasRichChip(el, box!.Text!);
-        string? raw = value.CurrentValue;
-        if (raw == null || !Here(source, panel, focused) || (focused && !HasKeyboardFocus(el)) ||
-            NativeBox.ValueTailOf(raw) != box.ValueTail && box.ValueTail != null) return null;
-        if (!rich && NativeBox.CleanComposerText(raw) != box.Text) return null;
-        return new(box, el, value, raw, rich);
+        if (!NativeBox.TryReadElementDirect(el, source.Platform, out var valRaw, out _, out var displayText, out var valTail, requireReady: false)
+            || valRaw == null || displayText == null) return null;
+        if (!Here(source, panel, focused) || (focused && !HasKeyboardFocus(el)) ||
+            valTail != box.ValueTail && box.ValueTail != null) return null;
+        if (UseDisplayAsRaw(source.Platform, rich)) {
+            if (!string.Equals(displayText, box.Text, StringComparison.Ordinal)) return null;
+            return new(box, el, value, displayText, rich);
+        }
+        if (!rich && NativeBox.CleanComposerText(valRaw) != box.Text) return null;
+        return new(box, el, value, valRaw, rich);
     }
 
     internal virtual Snapshot? ReadFast(Snapshot basis, IntPtr panel, bool focused = false, bool forVerify = false) {
-        if (basis.Box.Text == null || string.IsNullOrWhiteSpace(basis.Box.Page) || !Here(basis.Box, panel, focused)) return null;
-        if (focused && !HasKeyboardFocus(basis.Element)) return null;
+        if (basis.Box.Text == null || string.IsNullOrWhiteSpace(basis.Box.Page) || !Here(basis.Box, panel, focused)) {
+            if (forVerify) RecordVerifyRead("not_here", null, null);
+            return null;
+        }
+        if (focused && !HasKeyboardFocus(basis.Element)) {
+            if (forVerify) RecordVerifyRead("lost_focus", null, null);
+            return null;
+        }
         if (!NativeBox.TryReadElementDirect(basis.Element, basis.Box.Platform, out var valRaw, out var docText, out var displayText, out var valTail)
-            || valRaw == null || displayText == null)
+            || valRaw == null || displayText == null) {
+            if (forVerify) RecordVerifyRead("direct_fail", valRaw, docText);
             return Read(basis.Box, panel, focused);
-        if (!Here(basis.Box, panel, focused) || (focused && !HasKeyboardFocus(basis.Element))) return null;
-        if (!forVerify) {
-            if (!basis.Rich && NativeBox.CleanComposerText(valRaw) != displayText)
-                return null;
-        } else if (!basis.Rich && docText != null) {
-            string cleanVal = NativeBox.CleanComposerText(valRaw);
-            string cleanDoc = NativeBox.CleanComposerText(docText);
-            if (!string.Equals(cleanVal, cleanDoc, StringComparison.Ordinal)) {
-                // Tolerate single-frame async desync between ValuePattern and TextPattern right after Ctrl+V:
-                // return null so EditProof retries after a short adaptive interval instead of falsely failing.
-                return null;
+        }
+        if (!Here(basis.Box, panel, focused) || (focused && !HasKeyboardFocus(basis.Element))) {
+            if (forVerify) RecordVerifyRead("not_here", valRaw, docText);
+            return null;
+        }
+        bool useDisplayAsRaw = UseDisplayAsRaw(basis.Box.Platform, basis.Rich);
+        if (!useDisplayAsRaw) {
+            if (!forVerify) {
+                if (!basis.Rich && NativeBox.CleanComposerText(valRaw) != displayText)
+                    return null;
+            } else if (!basis.Rich && docText != null) {
+                string cleanVal = NativeBox.CleanComposerText(valRaw);
+                string cleanDoc = NativeBox.CleanComposerText(docText);
+                if (!string.Equals(cleanVal, cleanDoc, StringComparison.Ordinal)) {
+                    // Tolerate single-frame async desync between ValuePattern and TextPattern right after Ctrl+V:
+                    // return null so EditProof retries after a short adaptive interval instead of falsely failing.
+                    RecordVerifyRead("val_doc_mismatch", valRaw, docText);
+                    return null;
+                }
             }
         }
+        if (forVerify) RecordVerifyRead(null, valRaw, docText);
         var nextBox = basis.Box with { Text = displayText, ValueTail = valTail };
-        return new Snapshot(nextBox, basis.Element, basis.Value, valRaw, basis.Rich);
+        return new Snapshot(nextBox, basis.Element, basis.Value, useDisplayAsRaw ? displayText : valRaw, basis.Rich);
     }
 
     Snapshot? Original(Anchor source, IntPtr panel, Snapshot? before = null, bool focused = false) {
@@ -239,29 +384,64 @@ internal class DraftBridge
                    CancellationToken token, out bool ignored, string? addedText = null,
                    int[]? intervalsMs = null, bool isUndo = false) {
         Snapshot? last = null;
-        var proof = EditProof.ConfirmDetailed(before.Raw, expected, () => {
-            var snap = ReadFast(before, panel, focused: false, forVerify: true);
-            if (snap == null) return null;
-            if (snap.Rich != before.Rich) throw new InvalidOperationException();
-            if (DraftEdit.Same(snap.Raw, before.Raw) && DraftEdit.Unchanged(before.Box, snap.Box))
-                return before.Raw;
-            if (MatchesStrictExpectedResult(snap.Raw, expected, snap.Box.Text, display)) {
-                last = snap;
-                return expected;
-            }
-            if (!isUndo && before.Rich && !string.IsNullOrEmpty(addedText)
-                && MatchesStrictRichInsertion(before.Raw, snap.Raw, addedText)) {
-                last = snap;
-                return expected;
-            }
-            // Reject any result where original text disappeared, suggestion was duplicated,
-            // or suggestion landed in the wrong position — never fall back to Contains(addedCanon).
-            return snap.Raw;
-        }, token, intervalsMs: intervalsMs, requiredConsecutiveMatches: 2);
-        LastProofResult = proof;
-        ignored = proof.Status == ProofStatus.NotApplied;
-        return proof.Status == ProofStatus.Confirmed && last != null && !token.IsCancellationRequested
-            ? new Change(last.Box, before.Raw, last.Raw, paste, before.Rich, before.Box.Text!) : null;
+        string cleanBefore = NativeBox.CleanComposerText(before.Raw);
+        string cleanExpected = NativeBox.CleanComposerText(expected);
+        _verifyBeforeRaw = before.Raw;
+        _verifyExpectedRaw = expected;
+        _verifyBeforeDisplay = before.Box.Text ?? "";
+        _verifyExpectedDisplay = display;
+        _verifyNullCount = 0;
+        _verifyNullReason = "none";
+        _verifyLastValState = "none";
+        _verifyLastDocState = "none";
+        _verifyLastValLen = -1;
+        _verifyLastDocLen = -1;
+        _verifyLastValNl = -1;
+        _verifyLastDocNl = -1;
+        _verifyFirstDiffIdx = -1;
+        _verifyValDiffKind = "none";
+        _verifyDocDiffKind = "none";
+        try {
+            var proof = EditProof.ConfirmDetailed(before.Raw, expected, () => {
+                var snap = ReadFast(before, panel, focused: false, forVerify: true);
+                if (snap == null) return null;
+                if (snap.Rich != before.Rich) throw new InvalidOperationException();
+                if (DraftEdit.Same(snap.Raw, before.Raw) && DraftEdit.Unchanged(before.Box, snap.Box))
+                    return before.Raw;
+                if (MatchesStrictExpectedResult(snap.Raw, expected, snap.Box.Text, display)) {
+                    last = snap;
+                    return expected;
+                }
+                if (!isUndo && before.Rich && !string.IsNullOrEmpty(addedText)
+                    && MatchesStrictRichInsertion(before.Raw, snap.Raw, addedText)) {
+                    last = snap;
+                    return expected;
+                }
+                if (EditProof.NormalizedEquals(snap.Raw.AsSpan(), expected.AsSpan())) {
+                    return null;
+                }
+                // Reject any result where original text disappeared, suggestion was duplicated,
+                // or suggestion landed in the wrong position — never fall back to Contains(addedCanon).
+                return snap.Raw;
+            }, token, intervalsMs: intervalsMs, requiredConsecutiveMatches: 2);
+            LastProofResult = proof;
+            ignored = proof.Status == ProofStatus.NotApplied;
+            return proof.Status == ProofStatus.Confirmed && last != null && !token.IsCancellationRequested
+                ? new Change(last.Box, before.Raw, last.Raw, paste, before.Rich, before.Box.Text!) : null;
+        } finally {
+            LastVerifyDiag = new VerifyDiag(
+                paste, false, _verifyNullReason, _verifyNullCount,
+                _verifyLastValState, _verifyLastDocState,
+                _verifyLastValLen, _verifyLastDocLen,
+                _verifyLastValNl, _verifyLastDocNl,
+                cleanBefore.Length, CountChar(cleanBefore, '\n'),
+                cleanExpected.Length, CountChar(cleanExpected, '\n'),
+                _verifyFirstDiffIdx, _verifyValDiffKind, _verifyDocDiffKind);
+            _verifyBeforeRaw = "";
+            _verifyExpectedRaw = "";
+            _verifyBeforeDisplay = "";
+            _verifyExpectedDisplay = "";
+        }
     }
 
     internal static bool AtEnd(IUIAutomationElement element) {
@@ -417,11 +597,14 @@ internal class DraftBridge
                            string mode = "append", Action<BridgeStep>? onStep = null, Action<string>? onReason = null) {
         LastProofResult = default;
         LastResolveCount = 0;
+        LastVerifyDiag = VerifyDiag.Empty;
         bool requested = false;
+        bool pasteDispatched = false;
         bool isReplace = undo == null && string.Equals(mode, "replace", StringComparison.OrdinalIgnoreCase);
         bool isInline = undo == null && string.Equals(mode, "inline", StringComparison.OrdinalIgnoreCase);
         void Request() { if (!requested) onStep?.Invoke(BridgeStep.写入已请求); requested = true; }
         Change? Fail(string reason = "原稿状态已变化或未确认写入") {
+            LastVerifyDiag = LastVerifyDiag with { PasteDispatched = pasteDispatched, WriteRequested = requested };
             onReason?.Invoke(reason);
             onStep?.Invoke(requested ? BridgeStep.写后未确认 : BridgeStep.原稿校验未过);
             return null;
@@ -465,10 +648,13 @@ internal class DraftBridge
             Change? verified = null;
             string pasteReason = "";
             // Reuse initial snapshot directly without an extra full-tree Resolve.
-            bool pasteDispatched = ApplyViaPaste(snap, panel, paste, token, Request,
+            pasteDispatched = ApplyViaPaste(snap, panel, paste, token, Request,
                 () => verified = Verify(snap, panel, expected, display, true, token, out _, addedText: extra, intervalsMs: PasteVerifyIntervalsMs),
                 r => pasteReason = r);
-            if (verified != null) return verified;
+            if (verified != null) {
+                LastVerifyDiag = LastVerifyDiag with { PasteDispatched = true, WriteRequested = requested };
+                return verified;
+            }
             if (token.IsCancellationRequested) return Fail("已取消写入");
             // Safety invariant: once Ctrl+V was dispatched, NEVER blindly resend via Unicode input.
             if (pasteDispatched || requested)

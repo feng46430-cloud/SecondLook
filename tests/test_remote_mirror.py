@@ -256,12 +256,19 @@ class RemoteMirrorTests(unittest.TestCase):
                         'thinking': False,
                         'turn_id': 'agy-9',
                         'opinions': [{
-                            'opinion_id': 'opA', 'track': 'observe', 'origin': 'main', 'audience': 'user',
+                            'opinion_id': 'opA', 'track': 'observe', 'origin': 'draft', 'source_track': 'draft', 'audience': 'user',
                             'turn_id': 'agy-9', 'priority': 'risk', 'stance': 'diverge', 'revision': 'rev12345',
                             'summary': '确认试用冻结边界', 'lead': '先确认再改', 'body': '详细说明',
                             'quotes': [], 'anchor_rect': None, 'draft_phrasing': '先确认当前是否仍在冻结期再动代码。',
                             'suggested_append': '先确认当前是否仍在冻结期再动代码。', 'can_adopt': True, 'updated_at': 100.0,
                         }],
+                        'opinion_ledger': [
+                            {'opinion_id': 'opA', 'turn_id': 'agy-9', 'origin': 'draft', 'source_track': 'draft', 'priority': 'risk', 'summary': '确认试用冻结边界', 'updated_at': 100.0},
+                            {'opinion_id': 'opMid', 'ref_id': 'opA', 'turn_id': 'agy-9', 'origin': 'draft', 'source_track': 'draft', 'priority': 'note', 'summary': '中间已撤回', 'updated_at': 110.0},
+                            {'opinion_id': 'denyMid', 'kind': 'deny', 'ref_id': 'opMid', 'source_track': 'draft', 'reason': '已核实误判', 'turn_id': 'agy-9', 'updated_at': 120.0},
+                            {'opinion_id': 'opFollow', 'ref_id': 'opMid', 'turn_id': 'agy-9', 'origin': 'draft', 'source_track': 'draft', 'priority': 'note', 'summary': '后续跟进', 'updated_at': 130.0},
+                            {'opinion_id': 'opAiHidden', 'turn_id': 'agy-9', 'origin': 'main', 'source_track': 'handin', 'audience': 'ai', 'priority': 'risk', 'summary': '内部纠偏不可见', 'updated_at': 135.0},
+                        ],
                     },
                 })
                 asyncio.run(eng.poll_tick())
@@ -272,12 +279,41 @@ class RemoteMirrorTests(unittest.TestCase):
                 self.assertEqual(st_a['status']['focus_label'], '远端镜像 · 核查配置边界')
                 self.assertEqual(len(st_a['opinions']), 1)
                 self.assertEqual(st_a['opinions'][0]['summary'], '确认试用冻结边界')
+                self.assertEqual([o['opinion_id'] for o in st_a['opinion_ledger']], ['opA', 'opMid', 'denyMid', 'opFollow'])
+
+                # 2b. Subsequent snapshot frame without inline opinion_ledger preserves cached ledger,
+                # and chunked kind='ledger' frames rehydrate cleanly.
+                eng._on_mirror_event({
+                    'kind': 'snapshot', 'host': 'CHINAMI-FFF2OVT', 'query_title': 'Office Task A', 'found': True,
+                    'session': {
+                        'id': '22222222-2222-2222-2222-222222222222', 'platform': 'AGY', 'title': 'Office Task A',
+                        'focus_label': '刷新中', 'thinking': True, 'turn_id': 'agy-10',
+                        'opinions': st_a['opinions'],
+                    },
+                })
+                asyncio.run(eng.poll_tick())
+                self.assertEqual([o['opinion_id'] for o in eng.snapshot_state()['opinion_ledger']], ['opA', 'opMid', 'denyMid', 'opFollow'])
+                eng._on_mirror_event({
+                    'kind': 'ledger', 'host': 'CHINAMI-FFF2OVT', 'query_title': 'Office Task A',
+                    'session_id': '22222222-2222-2222-2222-222222222222', 'ledger_hash': 'h2',
+                    'chunk_idx': 0, 'chunk_total': 2,
+                    'entries': [{'opinion_id': 'opMid', 'ref_id': 'opA', 'origin': 'draft', 'source_track': 'draft', 'summary': '中间已撤回', 'updated_at': 110.0}],
+                })
+                eng._on_mirror_event({
+                    'kind': 'ledger', 'host': 'CHINAMI-FFF2OVT', 'query_title': 'Office Task A',
+                    'session_id': '22222222-2222-2222-2222-222222222222', 'ledger_hash': 'h2',
+                    'chunk_idx': 1, 'chunk_total': 2,
+                    'entries': [{'opinion_id': 'denyMid', 'kind': 'deny', 'ref_id': 'opMid', 'source_track': 'draft', 'reason': '已复核', 'updated_at': 120.0}],
+                })
+                asyncio.run(eng.poll_tick())
+                self.assertEqual([o['opinion_id'] for o in eng.snapshot_state()['opinion_ledger']], ['opA', 'opMid', 'denyMid'])
                 # 严格验证隔离：绝不写本地 store、绝不落盘 nudge 或 discussions
                 self.assertEqual(eng.store.list_sorted('22222222-2222-2222-2222-222222222222'), [])
+                self.assertEqual(eng.store.list_ledger('22222222-2222-2222-2222-222222222222'), [])
                 self.assertFalse(nudge_dir.exists())
                 self.assertFalse(disc_dir.exists())
 
-                # 3. 镜像态下采纳话术可下发 exec_adopt；审草稿与追问温和拒绝且不写盘
+                # 3. 镜像态下采纳话术可下发 exec_adopt；审草稿温和拒绝且不写盘；本地追问可直接使用镜像上下文回答
                 emitted.clear()
                 eng.handle_adopt({'opinion_id': 'opA', 'expected_revision': 'rev12345'})
                 self.assertTrue(any(m.get('type') == 'exec_adopt' and m.get('session_id') == '22222222-2222-2222-2222-222222222222' for m in emitted))
@@ -285,9 +321,29 @@ class RemoteMirrorTests(unittest.TestCase):
                 eng.handle_review_draft({})
                 self.assertTrue(any(m.get('type') == 'receipt' and m.get('reason') == 'remote_mirror' for m in emitted))
                 emitted.clear()
-                asyncio.run(eng.handle_ask({'prompt': '追问一下'}))
-                self.assertTrue(any(m.get('type') == 'stream' and '只读镜像' in m.get('delta', '') for m in emitted))
-                self.assertFalse(disc_dir.exists())
+                ask_prompts: list[str] = []
+
+                class _FakeMirrorAgy:
+                    async def open_thread(self, model, contract='', *, effort=None, ctx_key=''):
+                        return 'mirror-ask-tid'
+
+                    async def run_turn(self, tid, model, text, on_delta, *, effort=None, images=None, on_reset=None):
+                        ask_prompts.append(text)
+                        on_delta('基于镜像上下文的本地回答')
+                        return {'sid': tid, 'text': '基于镜像上下文的本地回答', 'usage': {}, 'total': 0.01}
+
+                eng.agy = _FakeMirrorAgy()
+                eng._ensure_agy = lambda: asyncio.sleep(0, result=eng.agy)
+                orig_route = eng._resolve_task_route
+                eng._resolve_task_route = lambda mode, slot=None: ('AGY', 'model-alpha-high', 'high')
+                try:
+                    asyncio.run(eng.handle_ask({'prompt': '追问一下'}))
+                finally:
+                    eng._resolve_task_route = orig_route
+                self.assertTrue(ask_prompts and '确认试用冻结边界' in ask_prompts[0])
+                self.assertTrue(any(m.get('type') == 'stream' and '基于镜像上下文的本地回答' in m.get('delta', '') for m in emitted))
+                self.assertTrue(any(m.get('type') == 'stream' and m.get('done') is True for m in emitted))
+                self.assertFalse(nudge_dir.exists())
 
                 # 4. 直接从远端会话 A 切换到远端会话 B（验证会话标题同步更新，过期 A 快照被丢弃）
                 asyncio.run(eng.bind_snapshot({'platform': 'AGY', 'title': 'Office Task B', 'text': ''}))
@@ -350,11 +406,31 @@ class RemoteMirrorTests(unittest.TestCase):
                 eng._poll_mirror_watch()
                 # 前台仍是 Office Foreground，未被抢占
                 self.assertEqual(eng.session['id'], 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa')
-                # 新会话已挂载进后台槽位并导出到 mirror-live.json
+                # 新会话已挂载进后台槽位并导出到 mirror-live.json（含完整 opinion_ledger）
                 self.assertIn('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', eng.slots)
+                eng.store.apply(
+                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 't1', 'observe',
+                    companion.ParseResult(action='opinion', priority='normal', summary='待撤回卡片', body='详情'),
+                    oid='op-bg-1', origin='draft', source_track='draft',
+                )
+                eng.store.retract(
+                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'op-bg-1',
+                    source_track='draft', reason='已核实无需提醒', turn_id='t1', deny_id='deny-bg-1',
+                )
+                # AI-only cards must NEVER be exported to remote mirror live snapshot
+                eng.store.apply(
+                    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 't1', 'observe',
+                    companion.ParseResult(action='opinion', priority='risk', summary='内部AI纠偏', body='仅内部'),
+                    oid='op-ai-1', origin='main', source_track='realtime', audience='ai',
+                )
+                eng._export_mirror_live()
                 live = remote_mirror.read_json_safe(remote_mirror.mirror_live_path(mirror_dir))
                 self.assertIsNotNone(live)
                 self.assertIn('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', live['sessions'])
+                exported_ledger = live['sessions']['bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb']['opinion_ledger']
+                self.assertEqual([e['opinion_id'] for e in exported_ledger], ['op-bg-1', 'deny-bg-1'])
+                exported_ops = live['sessions']['bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb']['opinions']
+                self.assertEqual(exported_ops, [])
             finally:
                 locator.match_live_thread = orig_match
 
@@ -412,7 +488,7 @@ class RemoteMirrorTests(unittest.TestCase):
                         'thinking': False,
                         'turn_id': 'cdx-7',
                         'opinions': [{
-                            'opinion_id': 'opCdx', 'track': 'observe', 'origin': 'main', 'audience': 'user',
+                            'opinion_id': 'opCdx', 'track': 'observe', 'origin': 'draft', 'source_track': 'draft', 'audience': 'user',
                             'turn_id': 'cdx-7', 'priority': 'normal', 'stance': 'diverge', 'revision': 'rev99999',
                             'summary': '远端 Codex 建议', 'lead': '先复测再提交', 'body': '细节',
                             'quotes': [], 'anchor_rect': None, 'draft_phrasing': '', 'suggested_append': '',
@@ -439,6 +515,173 @@ class RemoteMirrorTests(unittest.TestCase):
                 self.assertEqual(st_local['session']['id'], 'cccccccc-cccc-cccc-cccc-cccccccccccc')
             finally:
                 locator.match_live_thread = orig_match
+
+    def test_fallback_session_from_logs_replays_cross_day_append_only_and_deny_records(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ddir = Path(td)
+            logs = ddir / 'logs'
+            logs.mkdir(parents=True)
+            cid = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee'
+            # Day 1: draft emits user-visible card a (risk) & b (normal); realtime emits internal AI card c (must stay hidden)
+            day1 = [
+                {'ts_ms': 1000, 'session_id': cid, 'turn_id': 't1', 'event': 'observe_done', 'data': {
+                    'action': 'opinion', 'mode': 'draft', 'opinion_id': 'card-a', 'priority': 'risk',
+                    'summary': '跨天风险A', 'body': '详A', 'origin': 'draft', 'audience': 'user',
+                }},
+                {'ts_ms': 2000, 'session_id': cid, 'turn_id': 't1', 'event': 'observe_done', 'data': {
+                    'action': 'opinion', 'mode': 'draft', 'opinion_id': 'card-b', 'priority': 'normal',
+                    'summary': '跨天普通B', 'body': '详B', 'origin': 'draft', 'audience': 'user',
+                }},
+                {'ts_ms': 2500, 'session_id': cid, 'turn_id': 't1', 'event': 'observe_done', 'data': {
+                    'action': 'opinion', 'mode': 'handin', 'opinion_id': 'card-ai', 'priority': 'risk',
+                    'summary': '旧交卷卡', 'body': '内部', 'origin': 'main', 'audience': 'user',
+                }},
+            ]
+            (logs / '20261226-core.jsonl').write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in day1) + '\n', encoding='utf-8')
+            # Day 2: turn changes to t2; handin cross-track denies card-a (must stay visible!), draft self-denies card-b (hidden!)
+            day2 = [
+                {'ts_ms': 3000, 'session_id': cid, 'turn_id': 't2', 'event': 'observe_done', 'data': {
+                    'action': 'retract', 'mode': 'handin', 'deny_records': [
+                        {'id': 'deny-cross-a', 'ref_id': 'card-a', 'reason': 'obsolete'},
+                    ],
+                }},
+                {'ts_ms': 3500, 'session_id': cid, 'turn_id': 't2', 'event': 'observe_done', 'data': {
+                    'action': 'retract', 'mode': 'draft', 'deny_records': [
+                        {'id': 'deny-self-b', 'ref_id': 'card-b', 'reason': 'resolved'},
+                    ],
+                }},
+            ]
+            (logs / '20261227-core.jsonl').write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in day2) + '\n', encoding='utf-8')
+            orig_match = locator.match_live_thread_for_mirror
+            locator.match_live_thread_for_mirror = lambda p, t: {'id': cid, 'title': 'CrossDay'}
+            try:
+                res = remote_mirror._fallback_session_from_logs('AGY', 'CrossDay', ddir)
+            finally:
+                locator.match_live_thread_for_mirror = orig_match
+            self.assertIsNotNone(res)
+            ids = [o['opinion_id'] for o in res['opinions']]
+            self.assertIn('card-a', ids)
+            self.assertNotIn('card-b', ids)
+            self.assertNotIn('card-ai', ids)
+            ledger_ids = [o['opinion_id'] for o in res['opinion_ledger']]
+            self.assertIn('card-a', ledger_ids)
+            self.assertIn('card-b', ledger_ids)
+            self.assertNotIn('card-ai', ledger_ids)
+            self.assertIn('deny-cross-a', ledger_ids)
+            self.assertIn('deny-self-b', ledger_ids)
+            compacted = remote_mirror._compact_session_for_wire(res)
+            self.assertIsNotNone(compacted)
+            self.assertNotIn('opinion_ledger', compacted)
+            slim = remote_mirror._slim_ledger_entries(res)
+            slim_ids = [o['opinion_id'] for o in slim]
+            self.assertNotIn('card-a', slim_ids)
+            self.assertIn('card-b', slim_ids)
+            self.assertIn('deny-cross-a', slim_ids)
+            self.assertIn('deny-self-b', slim_ids)
+            for item in slim:
+                self.assertNotIn('body', item)
+            expanded_ids = [o['opinion_id'] for o in remote_mirror.expand_wire_session({**compacted, 'opinion_ledger': slim})['opinion_ledger']]
+            self.assertEqual(expanded_ids, ['card-a', 'card-b', 'deny-cross-a', 'deny-self-b'])
+
+    def test_merge_fallback_and_live_survives_empty_attach_and_first_new_card(self) -> None:
+        fallback = {
+            'id': 'sid-merge', 'platform': 'AGY', 'title': 'Yesterday Chat',
+            'focus_label': '旧焦点', 'thinking': False, 'turn_id': 't1',
+            'opinions': [{'opinion_id': 'old-1', 'source_track': 'realtime', 'summary': '昨日风险', 'updated_at': 10.0}],
+            'opinion_ledger': [
+                {'opinion_id': 'old-1', 'source_track': 'realtime', 'summary': '昨日风险', 'updated_at': 10.0},
+                {'opinion_id': 'old-2', 'source_track': 'realtime', 'summary': '昨日已撤', 'updated_at': 20.0},
+                {'opinion_id': 'deny-2', 'kind': 'deny', 'ref_id': 'old-2', 'source_track': 'realtime', 'reason': '旧撤因', 'updated_at': 30.0},
+            ],
+        }
+        empty_live = {
+            'id': 'sid-merge', 'platform': 'AGY', 'title': 'Yesterday Chat',
+            'focus_label': '新挂载', 'thinking': True, 'turn_id': 't2',
+            'opinions': [], 'opinion_ledger': [],
+        }
+        m1 = remote_mirror._merge_fallback_and_live(fallback, empty_live)
+        self.assertIsNotNone(m1)
+        self.assertEqual(m1['focus_label'], '新挂载')
+        self.assertTrue(m1['thinking'])
+        self.assertEqual([o['opinion_id'] for o in m1['opinions']], ['old-1'])
+        self.assertEqual([o['opinion_id'] for o in m1['opinion_ledger']], ['old-1', 'old-2', 'deny-2'])
+
+        live_new = {
+            'id': 'sid-merge', 'platform': 'AGY', 'title': 'Yesterday Chat',
+            'focus_label': '新观察', 'thinking': False, 'turn_id': 't3',
+            'opinions': [{'opinion_id': 'new-1', 'source_track': 'realtime', 'summary': '今日新卡', 'updated_at': 40.0}],
+            'opinion_ledger': [
+                {'opinion_id': 'new-1', 'source_track': 'realtime', 'summary': '今日新卡', 'updated_at': 40.0},
+                {'opinion_id': 'deny-old-1', 'kind': 'deny', 'ref_id': 'old-1', 'source_track': 'realtime', 'reason': '今日已修', 'updated_at': 50.0},
+            ],
+        }
+        m2 = remote_mirror._merge_fallback_and_live(fallback, live_new)
+        self.assertIsNotNone(m2)
+        self.assertEqual([o['opinion_id'] for o in m2['opinions']], ['new-1'])
+        self.assertEqual([o['opinion_id'] for o in m2['opinion_ledger']], ['old-1', 'old-2', 'deny-2', 'new-1', 'deny-old-1'])
+
+    def test_server_chunked_ledger_pull_keeps_snapshot_compact_with_60_retracted_cards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ddir = Path(td)
+            live_p = remote_mirror.mirror_live_path(ddir)
+            ledger = []
+            for i in range(60):
+                ledger.append({
+                    'opinion_id': f'old-{i}', 'source_track': 'realtime',
+                    'summary': f'历史卡片 {i}', 'body': '冗长正文' * 200,
+                    'priority': 'note', 'updated_at': float(i),
+                })
+                ledger.append({
+                    'opinion_id': f'deny-{i}', 'kind': 'deny', 'ref_id': f'old-{i}',
+                    'source_track': 'realtime', 'reason': f'撤回原因 {i}', 'updated_at': float(i) + 0.5,
+                })
+            remote_mirror.atomic_write_json(live_p, {
+                'host': 'OFFICE-BIG',
+                'updated_at': time.time(),
+                'sessions': {
+                    'big-sid': {
+                        'id': 'big-sid', 'platform': 'AGY', 'title': 'Big History Session',
+                        'focus_label': '核查中', 'thinking': False, 'turn_id': 't99',
+                        'opinions': [{'opinion_id': 'active-1', 'summary': '最新高危', 'body': '重点详情', 'priority': 'risk', 'updated_at': 999.0}],
+                        'opinion_ledger': ledger,
+                        'updated_at': time.time(),
+                    }
+                },
+            })
+            proc = subprocess.Popen(
+                [sys.executable, '-I', '-B', '-X', 'utf8', str(CORE_DIR / 'remote_mirror.py'), '--serve', '--data-dir', str(ddir)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding='utf-8', errors='replace',
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                req_b64 = base64.b64encode(json.dumps({'platform': 'AGY', 'title': 'Big History Session'}).encode('utf-8')).decode('ascii')
+                proc.stdin.write(f'WATCH {req_b64}\n')
+                proc.stdin.flush()
+                time.sleep(0.25)
+                for idx in range(3):
+                    proc.stdin.write(f'LEDGER {idx}\n')
+                    proc.stdin.flush()
+                    time.sleep(0.1)
+                proc.stdin.write('QUIT\n')
+                proc.stdin.flush()
+                out, err = proc.communicate(timeout=8)
+                self.assertEqual(proc.returncode, 0, msg=err)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            frames = [obj for _, obj in remote_mirror.extract_frames(out, after_seq=0)]
+            snaps = [f for f in frames if f.get('kind') == 'snapshot']
+            chunks = [f for f in frames if f.get('kind') == 'ledger']
+            self.assertEqual(len(snaps), 1)
+            self.assertNotIn('opinion_ledger', snaps[0]['session'])
+            self.assertEqual(snaps[0]['ledger_total_chunks'], 3)
+            self.assertEqual(len(chunks), 3)
+            total_entries = sum(len(c['entries']) for c in chunks)
+            self.assertEqual(total_entries, 120)
+            for c in chunks:
+                for e in c['entries']:
+                    self.assertNotIn('body', e)
 
 
 if __name__ == '__main__':

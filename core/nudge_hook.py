@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from typing import Sequence
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -12,9 +13,17 @@ import trace_log
 import surge_prompts
 
 DEFAULT_NUDGE_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'SecondLook' / 'nudge'
-MAX_QUEUE_ITEMS = 3
 _RECEIPT_TTL_SECONDS = 600
 _KNOWN_PLATFORMS = ('agy', 'codex')
+TRACK_LABELS: dict[str, str] = {'realtime': '实时轨', 'handin': '交卷轨'}
+
+
+def norm_source_track(source_track: str | None) -> str:
+    return str(source_track or '').strip().lower()
+
+
+def track_label(source_track: str | None) -> str:
+    return TRACK_LABELS.get(norm_source_track(source_track), '')
 
 
 def _dir(nudge_dir: Path | str | None) -> Path:
@@ -110,29 +119,6 @@ def _load_sent(sent_file: Path) -> dict[str, str]:
     return {}
 
 
-def _evict_overflow(items: list[dict]) -> list[dict]:
-    """Enforce MAX_QUEUE_ITEMS on normal (non-carry_over) items, evicting oldest soft first."""
-    evicted: list[dict] = []
-    while sum(1 for it in items if not it.get('carry_over')) > MAX_QUEUE_ITEMS:
-        soft_idx = next(
-            (i for i, it in enumerate(items) if not it.get('carry_over') and _norm_level(it.get('level')) == 'soft'),
-            None,
-        )
-        fallback_idx = next((i for i, it in enumerate(items) if not it.get('carry_over')), None)
-        rm_idx = soft_idx if soft_idx is not None else fallback_idx
-        if rm_idx is None:
-            break
-        removed = items.pop(rm_idx)
-        evicted.append({
-            'opinion_id': str(removed.get('opinion_id') or ''),
-            'revision': str(removed.get('revision') or ''),
-            'turn_id': str(removed.get('turn_id') or ''),
-            'platform': str(removed.get('platform') or ''),
-            'reason': 'evicted',
-        })
-    return evicted
-
-
 def write_nudge_detailed(
     session_id: str,
     turn_id: str,
@@ -146,16 +132,21 @@ def write_nudge_detailed(
     platform: str = '',
     *,
     carry_over: bool = False,
+    source_track: str = '',
+    ref_id: str = '',
     enqueued_tool_count: int | None = None,
     observe_elapsed_ms: float | None = None,
+    origin_anchor_idx: int | None = None,
+    origin_anchor_fp: str = '',
 ) -> dict:
-    """Atomically enqueue/update a note in its platform+session bucket file (supports single-slot carry_over)."""
+    """Atomically enqueue/update a note in its platform+session bucket file (preserves multiple distinct carry_over items)."""
     d = _dir(nudge_dir)
     is_carry = bool(carry_over)
-    lvl = 'hard' if is_carry else _norm_level(level)
+    lvl = _norm_level(level)
     fp = _item_fp(opinion_id, lvl, summary, evidence)
     req_plat = str(platform or '')
     req_rev = str(revision or '')
+    req_track = norm_source_track(source_track)
     sent_file = _sent_path(d, session_id, req_plat)
     sent = _load_sent(sent_file)
     target = _note_path(d, session_id, req_plat)
@@ -180,10 +171,17 @@ def write_nudge_detailed(
         'fp': fp,
         'carry_over': is_carry,
     }
+    if req_track:
+        new_item['source_track'] = req_track
+    if ref_id:
+        new_item['ref_id'] = str(ref_id)
     if enqueued_tool_count is not None:
         new_item['enqueued_tool_count'] = int(enqueued_tool_count)
     if observe_elapsed_ms is not None:
         new_item['observe_elapsed_ms'] = round(float(observe_elapsed_ms), 1)
+    if origin_anchor_fp and origin_anchor_idx is not None:
+        new_item['origin_anchor_idx'] = int(origin_anchor_idx)
+        new_item['origin_anchor_fp'] = str(origin_anchor_fp)
 
     evicted_items: list[dict] = []
     existing_idx = next((i for i, it in enumerate(items) if it.get('opinion_id') == opinion_id), None)
@@ -194,29 +192,27 @@ def write_nudge_detailed(
         if old_fp == fp and old_carry == is_carry:
             old_rev = str(old.get('revision') or '')
             old_plat = str(old.get('platform') or '')
+            old_track = norm_source_track(old.get('source_track'))
             need_rev = bool(req_rev) and old_rev != req_rev
             need_plat = bool(req_plat) and not old_plat
-            if need_rev or need_plat:
+            need_track = bool(req_track) and not old_track
+            if need_rev or need_plat or need_track:
                 if need_rev:
                     old['revision'] = req_rev
                 if need_plat:
                     old['platform'] = req_plat
+                if need_track:
+                    old['source_track'] = req_track
                 items[existing_idx] = old
                 _atomic_write_json(target, {'session_id': session_id, 'platform': req_plat, 'turn_id': turn_id, 'items': items})
                 return {'ok': True, 'result': 'updated_revision_in_queue', 'fp': fp, 'evicted': [], 'evicted_items': [], 'queue_size': len(items)}
             return {'ok': False, 'result': 'skipped_same_fp', 'fp': fp, 'evicted': [], 'evicted_items': [], 'queue_size': len(items)}
-        if is_carry:
-            items = [it for i, it in enumerate(items) if i == existing_idx or not it.get('carry_over')]
-            existing_idx = next(i for i, it in enumerate(items) if it.get('opinion_id') == opinion_id)
         items[existing_idx] = new_item
         result = 'updated_in_queue'
     else:
         if not is_carry and sent.get(str(opinion_id)) == fp:
             return {'ok': False, 'result': 'skipped_same_fp', 'fp': fp, 'evicted': [], 'evicted_items': [], 'queue_size': len(items)}
-        if is_carry:
-            items = [it for it in items if not it.get('carry_over')]
         items.append(new_item)
-        evicted_items = _evict_overflow(items)
         result = 'enqueued'
 
     _atomic_write_json(target, {'session_id': session_id, 'platform': req_plat, 'turn_id': turn_id, 'items': items})
@@ -245,17 +241,67 @@ def write_nudge(
     platform: str = '',
     *,
     carry_over: bool = False,
+    source_track: str = '',
+    ref_id: str = '',
     enqueued_tool_count: int | None = None,
     observe_elapsed_ms: float | None = None,
+    origin_anchor_idx: int | None = None,
+    origin_anchor_fp: str = '',
 ) -> bool:
-    """Atomically enqueue or update a shoulder-tap note deduped by content fingerprint (max 3 normal + 1 carry_over)."""
+    """Atomically enqueue or update a shoulder-tap note deduped by content fingerprint (no cross-track cap)."""
     return bool(write_nudge_detailed(
         session_id, turn_id, opinion_id, summary, evidence,
         ttl_seconds=ttl_seconds, nudge_dir=nudge_dir, level=level,
         revision=revision, platform=platform, carry_over=carry_over,
+        source_track=source_track, ref_id=ref_id,
         enqueued_tool_count=enqueued_tool_count,
         observe_elapsed_ms=observe_elapsed_ms,
+        origin_anchor_idx=origin_anchor_idx,
+        origin_anchor_fp=origin_anchor_fp,
     )['ok'])
+
+
+def append_nudge_deny(
+    session_id: str,
+    turn_id: str,
+    deny_id: str,
+    target_id: str,
+    *,
+    source_track: str = '',
+    reason: str = '',
+    ttl_seconds: int = 120,
+    nudge_dir: Path | str | None = None,
+    platform: str = '',
+) -> dict:
+    """Append an immutable deny annotation for a queued target_id without modifying or deleting it."""
+    d = _dir(nudge_dir)
+    req_plat = str(platform or '')
+    target = _note_path(d, session_id, req_plat)
+    if not target.is_file() or not target_id or not deny_id:
+        return {'ok': False, 'result': 'target_not_queued'}
+    try:
+        items = _load_queue_data(json.loads(target.read_text(encoding='utf-8')))
+    except (OSError, ValueError):
+        return {'ok': False, 'result': 'queue_unreadable'}
+    if not any(it.get('opinion_id') == target_id and it.get('kind') != 'deny' for it in items):
+        return {'ok': False, 'result': 'target_not_queued'}
+    if any(it.get('opinion_id') == deny_id for it in items):
+        return {'ok': False, 'result': 'already_appended'}
+    items.append({
+        'opinion_id': str(deny_id),
+        'kind': 'deny',
+        'ref_id': str(target_id),
+        'source_track': norm_source_track(source_track),
+        'reason': str(reason or '').strip(),
+        'turn_id': str(turn_id or ''),
+        'platform': req_plat,
+        'created_at': time.time(),
+        'ttl_seconds': ttl_seconds,
+        'level': 'soft',
+        'carry_over': False,
+    })
+    _atomic_write_json(target, {'session_id': session_id, 'platform': req_plat, 'turn_id': turn_id, 'items': items})
+    return {'ok': True, 'result': 'appended_deny', 'queue_size': len(items)}
 
 
 def list_receipt_files(nudge_dir: Path | str | None = None) -> list[Path]:
@@ -305,6 +351,11 @@ def record_sent_receipts(
         }
         if n.get('carry_over'):
             rcpt_it['carry_over'] = True
+        src_track = norm_source_track(n.get('source_track'))
+        if src_track:
+            rcpt_it['source_track'] = src_track
+        if n.get('ref_id'):
+            rcpt_it['ref_id'] = str(n['ref_id'])
         if n.get('created_at') is not None:
             try:
                 rcpt_it['queue_wait_ms'] = round(max(0.0, (now_ts - float(n['created_at'])) * 1000.0), 1)
@@ -333,7 +384,7 @@ def record_sent_receipts(
             continue
         reason = str(dr.get('reason') or 'dropped')
         phase = 'expired' if reason == 'expired' else 'dropped'
-        items.append({
+        dr_item = {
             'opinion_id': oid,
             'turn_id': str(dr.get('turn_id') or fallback_turn_id or ''),
             'revision': rev,
@@ -341,7 +392,11 @@ def record_sent_receipts(
             'phase': phase,
             'reason': reason,
             'sent_at': now_ts,
-        })
+        }
+        dr_track = norm_source_track(dr.get('source_track'))
+        if dr_track:
+            dr_item['source_track'] = dr_track
+        items.append(dr_item)
     if not items:
         return None
     d = _dir(nudge_dir)
@@ -500,6 +555,7 @@ def clear_session_nudges(
     *,
     platform: str = '',
     keep_carryover: bool = False,
+    clear_sent: bool = False,
 ) -> None:
     """Remove leftover unconsumed nudge queue items; preserve unexpired carry_over only when keep_carryover=True."""
     d = _dir(nudge_dir)
@@ -513,10 +569,128 @@ def clear_session_nudges(
                 target.unlink(missing_ok=True)
             except OSError:
                 pass
+        if clear_sent and not keep_carryover:
+            try:
+                _sent_path(d, session_id, plat).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def purge_turns(
+    session_id: str,
+    turn_ids: set[str] | Sequence[str],
+    *,
+    nudge_dir: Path | str | None = None,
+    platform: str = '',
+    opinion_ids: set[str] | Sequence[str] = (),
+) -> int:
+    """Remove queued notes/carry_overs/denies and sent fingerprints belonging to rolled-back turns."""
+    bad_tids = {str(t) for t in turn_ids if t}
+    bad_oids = {str(o) for o in opinion_ids if o}
+    if not bad_tids and not bad_oids:
+        return 0
+    d = _dir(nudge_dir)
+    plats = (_norm_platform(platform),) if _norm_platform(platform) else ('', *_KNOWN_PLATFORMS)
+    removed = 0
+    removed_oids: set[str] = set(bad_oids)
+    for plat in plats:
+        target = _note_path(d, session_id, plat)
+        if target.is_file():
+            try:
+                raw_data = json.loads(target.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                raw_data = None
+            loaded = _load_queue_data(raw_data)
+            kept: list[dict] = []
+            for it in loaded:
+                oid = str(it.get('opinion_id') or '')
+                ref_id = str(it.get('ref_id') or '')
+                tid = str(it.get('turn_id') or '')
+                if (tid and tid in bad_tids) or (oid and oid in bad_oids) or (ref_id and ref_id in bad_oids):
+                    removed += 1
+                    if oid:
+                        removed_oids.add(oid)
+                    continue
+                kept.append(it)
+            if len(kept) != len(loaded):
+                if kept:
+                    outer_tid = raw_data.get('turn_id', '') if isinstance(raw_data, dict) else ''
+                    plat_field = raw_data.get('platform', plat) if isinstance(raw_data, dict) else plat
+                    _atomic_write_json(target, {'session_id': session_id, 'platform': plat_field, 'turn_id': outer_tid, 'items': kept})
+                else:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if removed_oids:
+            sent_file = _sent_path(d, session_id, plat)
+            if sent_file.is_file():
+                sent = _load_sent(sent_file)
+                filtered = {k: v for k, v in sent.items() if k not in removed_oids}
+                if len(filtered) != len(sent):
+                    if filtered:
+                        _atomic_write_json(sent_file, filtered)
+                    else:
+                        try:
+                            sent_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+    return removed
+
+
+def _queue_has_anchored_carryover(session_id: str, platform: str, nudge_dir: Path | str | None) -> bool:
+    d = _dir(nudge_dir)
+    target = _note_path(d, session_id, platform)
+    if not target.is_file():
+        return False
     try:
-        (d / f'{_safe_name(session_id)}.state.json').unlink(missing_ok=True)
-    except OSError:
-        pass
+        items = _load_queue_data(json.loads(target.read_text(encoding='utf-8')))
+    except (OSError, ValueError):
+        return False
+    return any(
+        it.get('carry_over') and it.get('origin_anchor_fp') and isinstance(it.get('origin_anchor_idx'), int)
+        for it in items
+    )
+
+
+def _load_agy_live_anchors(session_id: str) -> tuple[tuple[str, str], ...] | None:
+    if not session_id:
+        return None
+    env_root = os.environ.get('SECONDLOOK_AGY_BRAIN_DIR', '').strip()
+    brain_dir = (Path(env_root) / session_id) if env_root else (Path.home() / '.gemini' / 'antigravity' / 'brain' / session_id)
+    logs_dir = brain_dir / '.system_generated' / 'logs'
+    src_p = logs_dir / 'transcript_full.jsonl'
+    if not src_p.is_file():
+        src_p = logs_dir / 'transcript.jsonl'
+    if not src_p.is_file():
+        return None
+    try:
+        import agy_native
+        rows = agy_native._parse_jsonl_safe(src_p.read_text(encoding='utf-8', errors='replace'))
+        pruned, _ = agy_native.prune_agy_rollback_rows(rows)
+        return agy_native.extract_turn_anchors(pruned)
+    except Exception:
+        return None
+
+
+def _load_codex_live_anchors(session_id: str) -> tuple[tuple[str, str], ...] | None:
+    if not session_id:
+        return None
+    try:
+        import codex_native
+        env_home = os.environ.get('SECONDLOOK_CODEX_HOME', '').strip()
+        if env_home:
+            src = codex_native.CodexNativeSource(Path(env_home))
+            return src.load_user_anchors(session_id) if src.has_thread(session_id) else None
+        import locator
+        profiles = list(locator.list_codex_accounts()) or ['.codex']
+        for prof in profiles:
+            src = codex_native.CodexNativeSource(Path.home() / prof)
+            if src.has_thread(session_id):
+                return src.load_user_anchors(session_id)
+        return None
+    except Exception:
+        return None
 
 
 def _consume_from_file(
@@ -529,6 +703,8 @@ def _consume_from_file(
     filter_platform: bool,
     carryover_only: bool = False,
     require_carryover_turn_change: bool = False,
+    active_anchors: Sequence[tuple[str, str]] | None = None,
+    defer_unverified_anchors: bool = False,
 ) -> dict:
     if not target.is_file():
         return {'queue_exists': False, 'delivered': [], 'dropped': [], 'kept_count': 0}
@@ -550,19 +726,38 @@ def _consume_from_file(
     hard_only = _norm_level(min_level) == 'hard'
 
     def _drop(item: dict, reason: str) -> None:
-        dropped.append({
+        dr = {
             'opinion_id': str(item.get('opinion_id') or ''),
             'revision': str(item.get('revision') or ''),
             'turn_id': str(item.get('turn_id') or ''),
             'platform': str(item.get('platform') or platform or ''),
             'reason': reason,
-        })
+        }
+        src_track = norm_source_track(item.get('source_track'))
+        if src_track:
+            dr['source_track'] = src_track
+        dropped.append(dr)
 
-    for item in _load_queue_data(raw_data):
+    loaded_items = _load_queue_data(raw_data)
+    raw_denies = [it for it in loaded_items if it.get('kind') == 'deny']
+    for item in loaded_items:
+        if item.get('kind') == 'deny':
+            continue
         if filter_platform and platform and not _platform_matches(item.get('platform'), platform):
             kept.append(item)
             continue
         is_carry = bool(item.get('carry_over'))
+
+        def _anchor_state(it: dict) -> str:
+            """Return 'ok' | 'rolled_back' | 'unverified' for anchored carry_over items."""
+            fp = str(it.get('origin_anchor_fp') or '')
+            raw_idx = it.get('origin_anchor_idx')
+            if not fp or not isinstance(raw_idx, int) or isinstance(raw_idx, bool):
+                return 'ok'
+            if active_anchors is None:
+                return 'unverified' if defer_unverified_anchors else 'ok'
+            return 'ok' if (0 <= raw_idx < len(active_anchors) and active_anchors[raw_idx][1] == fp) else 'rolled_back'
+
         if carryover_only:
             if not is_carry:
                 _drop(item, 'turn_reset')
@@ -570,11 +765,25 @@ def _consume_from_file(
             if now_ts - float(item.get('created_at', 0)) > float(item.get('ttl_seconds', 600)):
                 _drop(item, 'expired')
                 continue
+            astate = _anchor_state(item)
+            if astate == 'rolled_back':
+                _drop(item, 'rolled_back')
+                continue
+            if astate == 'unverified':
+                kept.append(item)
+                continue
             delivered.append(item)
             continue
         if is_carry:
             if now_ts - float(item.get('created_at', 0)) > float(item.get('ttl_seconds', 600)):
                 _drop(item, 'expired')
+                continue
+            astate = _anchor_state(item)
+            if astate == 'rolled_back':
+                _drop(item, 'rolled_back')
+                continue
+            if astate == 'unverified':
+                kept.append(item)
                 continue
             if require_carryover_turn_change and active_turn_id and item.get('turn_id') and item['turn_id'] == active_turn_id:
                 kept.append(item)
@@ -591,6 +800,14 @@ def _consume_from_file(
             _drop(item, 'below_level')
             continue
         delivered.append(item)
+    delivered_ids = {str(it.get('opinion_id') or '') for it in delivered}
+    kept_ids = {str(it.get('opinion_id') or '') for it in kept}
+    for d_it in raw_denies:
+        ref = str(d_it.get('ref_id') or '')
+        if ref in delivered_ids:
+            delivered.append(d_it)
+        elif ref in kept_ids:
+            kept.append(d_it)
     if kept:
         outer_tid = raw_data.get('turn_id') if isinstance(raw_data, dict) else ''
         plat_field = raw_data.get('platform', platform) if isinstance(raw_data, dict) else platform
@@ -607,6 +824,8 @@ def consume_nudges_detailed(
     *,
     carryover_only: bool = False,
     require_carryover_turn_change: bool = False,
+    active_anchors: Sequence[tuple[str, str]] | None = None,
+    defer_unverified_anchors: bool = False,
 ) -> dict:
     """Atomically claim and drain the platform+session queue file."""
     d = _dir(nudge_dir)
@@ -616,6 +835,8 @@ def consume_nudges_detailed(
             filter_platform=False,
             carryover_only=carryover_only,
             require_carryover_turn_change=require_carryover_turn_change,
+            active_anchors=active_anchors,
+            defer_unverified_anchors=defer_unverified_anchors,
         )
     merged = {'queue_exists': False, 'delivered': [], 'dropped': [], 'kept_count': 0}
     for plat in ('', *_KNOWN_PLATFORMS):
@@ -624,6 +845,8 @@ def consume_nudges_detailed(
             filter_platform=False,
             carryover_only=carryover_only,
             require_carryover_turn_change=require_carryover_turn_change,
+            active_anchors=active_anchors,
+            defer_unverified_anchors=defer_unverified_anchors,
         )
         merged['queue_exists'] = bool(merged['queue_exists'] or res['queue_exists'])
         merged['delivered'].extend(res['delivered'])
@@ -651,39 +874,59 @@ def consume_nudge(session_id: str, active_turn_id: str | None = None,
 
 
 def format_nudge_context(notes: list[dict]) -> str:
+    denies_by_target: dict[str, list[dict]] = {}
+    cards: list[dict] = []
+    for note in notes:
+        if note.get('kind') == 'deny':
+            ref = str(note.get('ref_id') or '')
+            if ref:
+                denies_by_target.setdefault(ref, []).append(note)
+        else:
+            cards.append(note)
     blocks = []
     has_hard = False
     has_carry = False
-    for note in notes:
+    for note in cards:
         is_carry = bool(note.get('carry_over'))
-        is_hard = is_carry or _norm_level(note.get('level')) == 'hard'
-        if is_carry:
+        is_hard = _norm_level(note.get('level')) == 'hard'
+        if is_carry and is_hard:
             has_carry = True
-            lvl_label = '上轮交卷未结高危核查'
+            has_hard = True
+            lvl_label = '上轮交卷高危核查'
+        elif is_carry:
+            has_carry = True
+            lvl_label = '上轮交卷跨轮提醒'
         elif is_hard:
             has_hard = True
             lvl_label = '高危核查'
         else:
             lvl_label = '轻提示'
+        oid = str(note.get('opinion_id') or '')
+        ref_id = str(note.get('ref_id') or '')
+        id_part = f'update:{ref_id} → reply:{oid}' if ref_id else oid
+        t_lbl = track_label(note.get('source_track'))
+        header = f"[{id_part} | {t_lbl} | {lvl_label}]" if t_lbl else f"[{id_part} | {lvl_label}]"
+        deny_lines = [
+            f"[deny by {track_label(d.get('source_track')) or '未知'} id:{d.get('opinion_id', '')} reason:{d.get('reason') or 'unspecified'}] {oid}"
+            for d in denies_by_target.get(oid, ())
+        ]
+        prefix = ('\n'.join(deny_lines) + '\n') if deny_lines else ''
         blocks.append(
-            f"[{note.get('opinion_id', '')} | {lvl_label}]\n"
+            f"{prefix}{header}\n"
             f"要点：{note.get('summary', '')}\n"
             f"一手依据：{note.get('evidence', '')}"
         )
     tail = '\n\n' + surge_prompts.MAIN_AI_NUDGE_GUIDE
     if has_hard:
-        tail += '\n以上包含高危核查项，请优先对照一手事实核实后再继续。'
+        tail += '\n以上包含高危核查项，请优先对照一手事实核实后再继续；但高危核查同样无权推翻、搁置或打折执行用户已明确拍板的原话指令，冲突时必须服从用户原话。'
     if has_carry:
-        tail += '\n以上包含上一轮交卷未结的高危核查项（用户尚未在面板中采纳或忽略）；若本轮任务仍在其影响范围内请结合一手事实核实处理，若用户本轮已转向其他任务请直接忽略。'
+        tail += '\n以上包含上一轮交卷轨留给你的跨轮提醒；若本轮任务仍在其影响范围内请结合一手事实核实处理，若用户本轮已转向其他任务请直接忽略。'
     return (
         '[SecondLook 轻拍肩提醒]\n'
+        '（位阶声明：本提醒仅为模型间辅助参考，权重永久低于用户本人的显式原话与拍板决定；与用户明确指令冲突时以用户原话为准。）\n'
         + '\n\n'.join(blocks)
         + tail
     )
-
-
-def format_hook_output(note: dict) -> dict:
-    return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': format_nudge_context([note])}}
 
 
 def _parse_cli_args(argv: list[str]) -> tuple[str, str | None, str | None] | None:
@@ -819,20 +1062,26 @@ def main() -> int:
             require_carryover_turn_change = True
 
         hook_platform = 'AGY' if hook_name == 'agy' else 'Codex'
+        live_anchors: tuple[tuple[str, str], ...] | None = None
+        has_anchored = _queue_has_anchored_carryover(sid, hook_platform, arg_nudge_dir)
+        if has_anchored:
+            live_anchors = (
+                _load_agy_live_anchors(sid)
+                if hook_name == 'agy'
+                else _load_codex_live_anchors(sid)
+            )
         res = consume_nudges_detailed(
             sid, tid or None, min_level=min_level, nudge_dir=arg_nudge_dir, platform=hook_platform,
             carryover_only=carryover_only,
             require_carryover_turn_change=require_carryover_turn_change,
+            active_anchors=live_anchors,
+            defer_unverified_anchors=has_anchored,
         )
         notes = res['delivered']
         dropped = res['dropped']
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         if carryover_only:
-            try:
-                (_dir(arg_nudge_dir) / f'{_safe_name(sid)}.state.json').unlink(missing_ok=True)
-            except OSError:
-                pass
             cleared_cnt = sum(1 for d_it in dropped if d_it.get('reason') == 'turn_reset')
             trace_log.log_event(
                 'hook', 'nudge', 'hook_turn_reset',
@@ -912,6 +1161,7 @@ def main() -> int:
                 'hook': hook_name, 'event': event_name, 'invocation_num': inv_num,
                 'cwd': cwd, 'workspace_paths': workspace_paths,
                 'opinion_ids': [str(n.get('opinion_id') or '') for n in notes],
+                'source_tracks': [norm_source_track(n.get('source_track')) for n in notes],
                 'revisions': [str(n.get('revision') or '') for n in notes],
                 'levels': [_norm_level(n.get('level')) for n in notes],
                 'carry_over': any(bool(n.get('carry_over')) for n in notes),
@@ -930,7 +1180,7 @@ def main() -> int:
             session_id=sid, turn_id=tid,
             data={
                 'hook': hook_name, 'event': event_name,
-                'error_type': type(e).__name__, 'error': str(e)[:300],
+                'error_type': type(e).__name__, 'error': str(e),
                 'elapsed_ms': round((time.perf_counter() - t0) * 1000, 2),
             },
         )

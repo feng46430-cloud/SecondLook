@@ -7,8 +7,7 @@ module.exports=async(page,packet)=>{
  const state=(o=sample,id='A')=>packet({type:'state',session:{platform:'AGY',bound:true,id},
   status:{current_turn_id:'t',focus_label:'核对船班'},opinions:[o]});
  const wait=t=>page.waitForTimeout(t),q=page.locator('#tip [data-append]');
- await page.evaluate(()=>{window.SecondLookHost.highlightQuote=()=>window.requests.push('highlight');
-  window.SecondLookHost.focus=()=>window.requests.push('focus')});
+ await page.evaluate(()=>{window.SecondLookHost.focus=()=>window.requests.push('focus')});
  const silent=async()=>assert.deepEqual(await page.evaluate(()=>window.sent),[]);
  await page.mouse.move(0,640);await state();await wait(480);
  assert.equal(await page.locator('#meta [data-append],#tip [title]').count(),0);

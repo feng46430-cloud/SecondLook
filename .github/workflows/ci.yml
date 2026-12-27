@@ -24,6 +24,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install optional Python test dependencies
+        run: python -m pip install --disable-pip-version-check openai-agents
+
       - name: Run Python unit tests
         run: python -B -X utf8 -m unittest discover -s tests
 

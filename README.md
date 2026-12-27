@@ -9,37 +9,46 @@
 把下面整段复制给你本机的编程 AI（Codex、Antigravity、Claude Code 或 Cursor 等）：
 
 ```text
-请帮我在这台 Windows 电脑上部署 SecondLook，按顺序操作。全程不要向我索要或打印 API Key，也不要把明文 Key 写进任何文件或日志。
+请帮我在这台 Windows 电脑上部署 SecondLook（另想），按顺序操作。不要假设我已装好任何依赖；先做只读盘点，把缺项和命令一次列清，经我明确确认后再装任何全局软件或修改环境变量。全程不要向我索要、打印或落盘明文 API Key。
 
-1. 检查我指定的目录，未指定就从当前目录开始。如果已有 SecondLook 仓库，先核对远端地址和 git status，保留未提交的改动。如果还没有，请运行 git clone https://github.com/feng46430-cloud/SecondLook.git。遇到同名目录或仓库来源不符，先停下告诉我。后续命令都在仓库根目录运行。
+1. 仓库准备：检查我指定的目录，未指定就从当前目录开始。若已有 SecondLook 仓库，先核对远端地址和 git status，保留未提交改动；若没有，请运行 git clone https://github.com/feng46430-cloud/SecondLook.git。遇到同名目录或来源不符先停下告诉我。后续命令均在仓库根目录运行。
 
-2. 只读检查系统是否为 Windows 10/11（x64），以及是否已安装 .NET 10 SDK、Python 3.11+ 和 Microsoft Edge WebView2 Runtime。确认我打算跟随的 Codex 或 Antigravity（AGY）会话可用，再核对对应 CLI 是否已安装并登录，或问我是否准备用自定义 OpenAI 兼容端点。缺少所选方案的必备项时，说明缺项，给出对应的官方安装或登录指引后暂停。不要替我安装全局软件或修改系统 PATH。
+2. 只读盘点本机环境（此时不要安装任何东西）：
+   - 基础环境：Windows 10/11（x64）、Git、.NET 10 SDK、Microsoft Edge WebView2 Runtime、Node.js 24+（含 npm；@modelcontextprotocol/server-filesystem 2.6.0 要求 Node 24+，补装后请在新终端复查 node -v）、uv（或 PATH 中已有 serena）。
+   - 宿主选用 Python 解释器：按实际启动优先级确认——先看环境变量 SECONDLOOK_PYTHON，其次看 %USERPROFILE%\.local\share\ai-runtime\venv\Scripts\python.exe，最后看 PATH 默认 python（需 Python 3.11+）。记录这个最终解释器路径，后面检查和安装 Python 可选依赖都用这同一份，不要为了过检查去改全局 PATH。
+   - 必需的只读 MCP 工具（伴随通道启动时需要）：
+     * serena（建议通过 uv 安装：uv tool install --from git+https://github.com/oraios/serena serena-agent，或按官方 Serena CLI 安装指南）
+     * @modelcontextprotocol/server-filesystem@2.6.0（通过 npm install -g @modelcontextprotocol/server-filesystem@2.6.0 安装；需要 >=2.2.0 才支持 --read-only 和 --confine-roots，本机已实测 2.6.0；若发现已装旧版/日期版请一并升级确认）
+   - 可选工具（仅在我需要时安装）：
+     * @cyanheads/git-mcp-server@3.0.5（npm install -g @cyanheads/git-mcp-server@3.0.5）—— 提供只读 Git 历史与差异查询；不装也能正常启动，只是安全跳过 Git 查询，不会借用宿主带写权限的旧 Git MCP。
+     * openai-agents（使用上面确认的同一份 Python 执行 -m pip install openai-agents）—— 仅在接入自定义 OpenAI 兼容 API 端点时需要。
+   - 宿主窗口与模型通道检查（分开确认两件事）：
+     * 跟随哪个宿主窗口：问我平时用 Codex 还是 Antigravity（AGY）窗口对话（浮窗需要绑定其中一个宿主会话；自定义 API 不能代替宿主窗口）。
+     * 用哪个模型通道：默认跟随对应 CLI，只读核对所选 CLI 是否已安装且已登录；若我另外打算给某些任务接自定义 OpenAI 兼容 API 端点，再检查上面那份 Python 里的 openai-agents 以及端点地址/环境变量是否就绪。
 
-3. 按 README 逐条运行以下验证，每条成功后再继续。自检前若发现已有 selftest.json，先暂停，保留原文件。
+3. 一次确认并补齐缺项：把上一步查出的「必需缺项 + 我选中的可选项 + 对应安装命令」合并成一张清单展示给我，等我明确确认后再执行安装。若某项失败，停下说明报错和原因，不要静默跳过或换用带写权限的替代品。
 
-   python -B -X utf8 -m unittest discover -s tests
-   python -B -X utf8 -m py_compile scripts/secondlook_nudge_launcher.py scripts/setup_hooks.py
+4. 编译（不需要为装浮窗额外跑开发者测试套件或完整桌面自检）：
    dotnet build SecondLook.v2.csproj -c Release --nologo
-   .\bin\Release\net10.0-windows\SecondLook.v2.exe --self-test --self-test-out selftest.json
+   编译失败就停下汇报原因。只有后续启动或浮窗异常需要排查时，再按下方「开发与测试」里的 `--self-test`（使用 `Start-Process -Wait -PassThru`）做诊断。
 
-   等待自检进程结束，读取本次生成的 selftest.json，确认 all_ok 是布尔值 true 后删掉这个临时文件。任一步失败就停下，告诉我哪一步出错和已查明的原因。
+5. 正式安装：问我是否需要开机自启。等我答复后运行 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1；仅在我明确要求自启时才追加 -CreateStartupShortcut。
 
-4. 安装前问我是否需要开机自启。等我答复后，运行 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1。只有我选择自启时，才在命令末尾加 -CreateStartupShortcut。
+6. 可选步间轻拍 Hook：问我是否需要让主 AI 在执行步骤间自动收到另想提醒。若需要，先用第 2 步记录的同一份 Python 运行 <Python路径> scripts/setup_hooks.py --dry-run 把预计改动的位置和内容完整展示给我，经我确认后再运行 --install；未经确认不要修改全局 Hook。
 
-5. 问我是否需要可选的步间轻拍 Hook。如果需要，先运行 python scripts/setup_hooks.py --dry-run，把预计改动的位置展示给我。等我看过并明确确认后，再运行 python scripts/setup_hooks.py --install。未经确认不要修改全局 Hook。
+7. 模型路由提醒：提示我启动后右键托盘图标打开「任务路由配置…」。如需让浮窗「理清原话」按钮走快模型消歧义，建议在「语义润色」行单独指定一个快模型（默认跟随当前会话主模型并以低档运行）；如接入自定义兼容 API，密钥优先填 $ENV_VAR 环境变量引用。
 
-6. 如果我选择了自定义 API，提醒我在程序启动后右键单击托盘图标，打开“任务路由配置…”自行填写，密钥优先使用 $ENV_VAR 引用。
-
-7. 完成后用简短中文告诉我安装目录是 %LocalAppData%\SecondLook\app-v2，以及怎样试用：切回 Codex 或 AGY 的已有对话，输入草稿，发送前按 Ctrl+Alt+K 审阅；点击浮窗光丝，或按 Ctrl+Alt+L、Ctrl+Alt+J 中的任意一组打开讨论。附上仓库根目录下的卸载命令 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1。如果安装了 Hook，也提醒我卸载前先运行 python scripts/setup_hooks.py --uninstall。
+8. 验收与卸载说明：用简短中文告诉我安装目录是 %LocalAppData%\SecondLook\app-v2，以及怎样做一次不发消息的安全试用：切回 Codex 或 AGY 的已有对话，在输入框打一句草稿先不发送，试一次「理清原话」或草稿思路建议（Ctrl+Alt+K）以及独立讨论（点光丝或 Ctrl+Alt+L / Ctrl+Alt+J）。同时附上卸载命令 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall.ps1（若装过 Hook，提醒先用同一份 Python 运行 <Python路径> scripts/setup_hooks.py --uninstall）。
 ```
 
 ## 5 分钟上手教程
 
 ### 1. 准备环境
 
-- **系统**　Windows 10 或 11（x64），安装 Microsoft Edge WebView2 Runtime，用于显示浮窗。
-- **编译与运行**　编译需要 .NET 10 SDK，运行伴随引擎需要 Python 3.11 或更高版本。将 Python 加入 `PATH`，或用 `SECONDLOOK_PYTHON` 指定解释器。
-- **会话与模型**　打开一个 Codex 或 Antigravity 会话供另想跟随。默认使用本机已安装并登录的对应 CLI 调用模型，也可以在第 4 步为任务指定自定义 OpenAI 兼容端点。端点提供模型，浮窗仍从宿主窗口识别当前会话。
+- **系统与基础运行时**　Windows 10 或 11（x64），安装 Git、Microsoft Edge WebView2 Runtime、.NET 10 SDK、Python 3.11+（可用 `SECONDLOOK_PYTHON` 指定解释器），以及 Node.js 24+（含 `npm`）。
+- **必需的只读 MCP 工具**　伴随通道启动时会用到 `serena`（如通过 `uv` 安装 `serena-agent`）和 `@modelcontextprotocol/server-filesystem@2.6.0`（通过 `npm install -g @modelcontextprotocol/server-filesystem@2.6.0` 安装；需 `>=2.2.0` 才支持 `--read-only` 与 `--confine-roots`）。
+- **可选组件**　`@cyanheads/git-mcp-server@3.0.5` 提供只读 Git 历史查询（未安装时安全跳过，不会借用带写权限的宿主 Git MCP）；Python 包 `openai-agents` 仅在接入自定义 OpenAI 兼容 API 端点时需要。
+- **会话与模型**　打开一个 Codex 或 Antigravity 会话供另想跟随。默认使用本机已安装并登录的对应 CLI 调用模型，也可以在第 4 步为任务指定自定义 OpenAI 兼容端点。
 
 ### 2. 编译并安装
 
@@ -75,7 +84,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
 
 默认跟随当前会话的主模型和思考深度。想单独调整时，右键单击托盘图标，打开 **任务路由配置…**。
 
-先看主对话开在哪个平台，再找到对应的 `AGY` 或 `Codex` 分区。每个分区都有 **执行期盯梢、停手交卷、审阅草稿、自由讨论** 四行，可逐行选择模型和可用的思考深度。例如，平时在 Codex 工作，只想让 AGY 帮忙看草稿，就在 `Codex` 分区的 **审阅草稿** 一行选择 AGY 模型，其余行保留跟随。点 **保存并生效**。
+先看主对话开在哪个平台，再找到对应的 `AGY` 或 `Codex` 分区。每个分区都有 **执行期盯梢、停手交卷、思路建议、语义润色、自由讨论** 五行（其中 **语义润色** 对应浮窗上的 **理清原话** 按钮），可逐行选择模型和可用的思考深度。其中 **语义润色** 未单独指定时会默认跟随当前会话主模型并以低档运行；希望更跟手时建议为它单独选一个快模型。例如，平时在 Codex 工作，只想让 AGY 帮忙看思路或理清原话，就在 `Codex` 分区对应行选择 AGY 模型，其余行保留跟随。点 **保存并生效**。
 
 要接入自己的 OpenAI Chat Completions 兼容服务：
 
@@ -143,7 +152,7 @@ dotnet build SecondLook.v2.csproj -c Release --nologo
 本地还可以运行宿主自检，将结果写入 `selftest.json`：
 
 ```powershell
-.\bin\Release\net10.0-windows\SecondLook.v2.exe --self-test --self-test-out selftest.json
+Start-Process -FilePath '.\bin\Release\net10.0-windows\SecondLook.v2.exe' -ArgumentList '--self-test','--self-test-out','selftest.json' -Wait -PassThru
 ```
 
 前端无头回归需要 Node.js、Playwright 和已安装的 **Google Chrome**。先安装 Chrome，再用 npm 安装项目声明的 Playwright 依赖。第一条测试命令运行基础面板用例，后两条分别验证中文输入法和阅读高度：

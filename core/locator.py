@@ -920,7 +920,7 @@ def match_live_thread_for_mirror(provider: str, page: str) -> dict | None:
         return hit
     matches: list[dict] = []
     seen_ids: set[str] = set()
-    for prof in codex_profiles():
+    for prof in list_codex_accounts():
         if prof == '.codex':
             continue
         found = match_live_thread('Codex', page, prof)
@@ -932,19 +932,7 @@ def match_live_thread_for_mirror(provider: str, page: str) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def codex_profiles() -> list[str]:
-    """Return validated .codex / .codex-* profile directory names under HOME."""
-    found: list[str] = []
-    try:
-        for p in sorted(HOME.glob('.codex*')):
-            if not p.is_dir():
-                continue
-            acct = codex_account(p.name)
-            if acct and acct not in found:
-                found.append(acct)
-    except (OSError, RuntimeError):
-        return found
-    return found
+codex_profiles = list_codex_accounts
 
 
 def discover_recent_sessions(max_age_s: float = 1800.0, limit: int = 8) -> list[dict]:
@@ -998,7 +986,7 @@ def discover_recent_sessions(max_age_s: float = 1800.0, limit: int = 8) -> list[
             }
 
     # 2. Codex non-archived interactive sessions across all local profiles
-    for prof in codex_profiles():
+    for prof in list_codex_accounts():
         db = codex_home(prof) / 'state_5.sqlite'
         if not db.is_file():
             continue

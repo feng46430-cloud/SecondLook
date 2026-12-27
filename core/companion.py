@@ -9,15 +9,16 @@ import re
 import sys
 import threading
 import time
+from typing import Any, Callable
 import uuid
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
-from channels import AgyChannel, AgyChannelError, CODEX_OFF, CodexChannel, OpenAICompatChannel
+from channels import AGY_ASK_IDLE_TIMEOUT_S, AgyChannel, CODEX_ASK_IDLE_TIMEOUT_S, CodexChannel, OpenAICompatChannel
 import agy_native, codex_native, collector, locator, nudge_hook, remote_mirror, surge_compiler, surge_models, surge_prompts, trace_log
 
-_NATIVE_SOURCE_LOADERS = {
+_NATIVE_SOURCE_LOADERS: dict[str, Callable[..., surge_models.NativeSnapshot | None]] = {
     'AGY': agy_native.load_native_snapshot,
     'Codex': codex_native.load_native_snapshot,
 }
@@ -29,20 +30,16 @@ MERGE_WINDOW_S = 1.5
 HANDIN_DEBOUNCE_S = MERGE_WINDOW_S
 READONLY_MERGE_WINDOW_S = 8.0
 REALTIME_MIN_INTERVAL_S = 12.0
-NUDGE_COOLDOWN_S = 35.0
 SESSION_IDLE_RETIRE_S = 3600.0
 SUBAGENT_DISCOVER_INTERVAL_S = 3.0
 SUBAGENT_URGENT_MERGE_S = 3.0
 SUBAGENT_URGENT_MIN_INTERVAL_S = 15.0
 DEFAULT_DISCUSSIONS_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'SecondLook' / 'discussions'
-MAX_SAVED_DISCUSSION_MSGS = 60
-MAX_SAVED_DISCUSSION_BYTES = 128 * 1024
-TASK_ROUTE_MODES = ('realtime', 'handin', 'draft', 'consult')
+TASK_ROUTE_MODES = ('realtime', 'handin', 'draft', 'polish', 'consult')
 PLATFORM_BUCKETS = ('AGY', 'Codex')
 _MENTION_SEPS = '，,：:、'
 
 _HIGH_RISK_TOOL_NAME_RE = collector._HIGH_RISK_TOOL_NAME_RE
-_HIGH_RISK_CMD_RE = collector._HIGH_RISK_CMD_RE
 
 
 _NON_URGENT_FAIL_TOOL_NAMES = collector._NON_EXEC_TOOL_NAMES | collector._META_TOOL_NAMES | frozenset(('stop_hook_blocked',))
@@ -71,13 +68,47 @@ _USER_ERR_RULES = (
 )
 
 
+def _http_status_code(e: BaseException) -> int | None:
+    sc = getattr(e, 'status_code', None)
+    return sc if isinstance(sc, int) and not isinstance(sc, bool) else None
+
+
 def _classify_channel_error(
     e: BaseException, *, provider: str = '', codex_profile: str | None = None, max_len: int = 28,
 ) -> tuple[str, bool, bool]:
     """Return (user_label, reset_thread, reset_channel). Only persistent/unknown errors reset thread."""
-    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+    is_custom = str(provider or '').lower().startswith('custom:')
+    status_code = _http_status_code(e)
+    err_cls = type(e).__name__
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or err_cls == 'APITimeoutError':
+        if is_custom or err_cls == 'APITimeoutError':
+            return '响应超时，稍后自动重试', False, False
         is_agy = provider == 'AGY'
+        raw_t = ' '.join(str(e or '').split())
+        if max_len > 28 and raw_t:
+            return (raw_t if len(raw_t) <= max_len else raw_t[:max_len - 1] + '…'), is_agy, is_agy
         return ('响应超时，通道已重置' if is_agy else '响应超时，稍后自动重试'), is_agy, is_agy
+    if is_custom:
+        if status_code == 401:
+            return '第三方接口鉴权失败，请检查密钥', True, True
+        if status_code == 403:
+            return '第三方接口拒绝访问(403)', False, False
+        if status_code == 404:
+            return '第三方接口或模型不可用(404)', False, False
+        if status_code == 429:
+            return '请求过于频繁，稍后自动重试', False, False
+        if status_code is not None and 500 <= status_code < 600:
+            return f'上游服务异常({status_code})，稍后自动重试', False, False
+        if status_code is not None:
+            return f'请求失败({status_code})', True, False
+        raw_sentinel = str(e or '').strip()
+        if raw_sentinel == 'custom_api_missing_base_url':
+            return '自定义接口地址未配置', True, False
+        if raw_sentinel in _CHANNEL_ERR_TOKENS:
+            return '通道已断开，等待重连', True, True
+        if err_cls == 'APIConnectionError':
+            return '网络连接失败，稍后自动重试', False, False
+        return '请求失败', True, bool(getattr(e, 'channel_reset', False))
     raw_msg = str(e or '').strip()
     m_msg = re.search(r"['\"]message['\"]\s*:\s*(['\"])(.*?)\1", raw_msg, re.S)
     if m_msg is None:
@@ -106,10 +137,29 @@ def _classify_channel_error(
     return (clean_msg if len(clean_msg) <= max_len else clean_msg[:max_len - 1] + '…'), True, reset_channel
 
 
+def _log_error_fields(e: BaseException, *, provider: str = '', label: str = '') -> dict[str, object]:
+    sc = _http_status_code(e)
+    out: dict[str, object] = {'error_type': type(e).__name__}
+    if sc is not None:
+        out['status_code'] = sc
+    if (
+        str(provider or '').lower().startswith('custom:')
+        or sc is not None
+        or type(e).__module__.startswith('openai')
+    ):
+        out['error'] = label or _classify_channel_error(e, provider=provider or 'Custom:')[0]
+    else:
+        out['error'] = str(e)
+    return out
+
+
 def _is_quota_or_rate_limit_error(e: BaseException, provider: str = '') -> bool:
     low = str(e or '').lower()
     prov = str(provider or '').lower()
     if prov.startswith('custom:'):
+        sc = _http_status_code(e)
+        if sc is not None:
+            return sc in (429, 503)
         return any(k in low for k in (
             'http 429', '429', 'rate_limit', 'rate limit', 'insufficient_quota',
             'quota', 'usage limit', 'http 503', 'service unavailable', 'overloaded',
@@ -173,8 +223,8 @@ def _is_high_risk_tool_event(ev: dict) -> bool:
         return False
     if ev.get('high_risk'):
         return True
-    haystack = f"{ev.get('summary') or ''}\n{ev.get('target') or ''}"
-    return bool(_HIGH_RISK_TOOL_NAME_RE.search(name) or _HIGH_RISK_CMD_RE.search(haystack))
+    haystack = str(ev.get('target') or ev.get('summary') or '')
+    return bool(_HIGH_RISK_TOOL_NAME_RE.search(name) or surge_models.is_high_risk_text(haystack))
 
 
 def _parse_mention_prefix(text: str) -> str | None:
@@ -196,14 +246,6 @@ def _parse_mention_prefix(text: str) -> str | None:
         i += 1
     body = rest[i:].strip()
     return body or None
-_SHORT_CMD_RE = re.compile(
-    r'^(?:继续|好的|好|行|可以|确认|没问题|谢谢|收到|跑下测试|运行测试|再试试|重试|改吧|可以的|ok|yes|go|run|next|continue)[。！!.,，\s]*$',
-    re.I,
-)
-_REJECT_OR_DEFER_RE = re.compile(
-    r'^(?:先看|先看看|先看一下|先不用|暂不|不用改|别改|先不管|算了|没事|稍等)',
-    re.I,
-)
 _WRAP_STRIP = ' \t\r\n*_`~。.'
 _LEAD_PREFIX_RE = re.compile(r'^[#>*\-+\s]+')
 _MULTI_SPACE_RE = re.compile(r'\s{2,}')
@@ -289,24 +331,10 @@ def _split_lead_and_body(body: str) -> tuple[str, str]:
     return lead, norm_body
 
 
-def _is_ghost_eligible(text: str, ime_composing: bool, suggested_append: str = '') -> bool:
-    """Return True only when user has typed a substantive half-sentence outside IME composition."""
-    if ime_composing:
-        return False
-    clean = (text or '').strip()
-    if len(clean) < 4 or clean.startswith(('/', '@', '＠', '#', '`', '另想')):
-        return False
-    if _SHORT_CMD_RE.match(clean) or _REJECT_OR_DEFER_RE.match(clean):
-        return False
-    if suggested_append:
-        sug_clean = suggested_append.replace('\r\n', '\n').strip()
-        if not sug_clean or sug_clean in clean.replace('\r\n', '\n'):
-            return False
-    return True
-
-OBSERVE_CONTRACT = surge_prompts.REALTIME_CONTRACT_WITH_PULL
-HANDIN_OBSERVE_CONTRACT = surge_prompts.HANDIN_CONTRACT_WITH_PULL
+OBSERVE_CONTRACT = surge_prompts.REALTIME_CONTRACT
+HANDIN_OBSERVE_CONTRACT = surge_prompts.HANDIN_CONTRACT
 DRAFT_OBSERVE_CONTRACT = surge_prompts.DRAFT_CONTRACT
+POLISH_CONTRACT = surge_prompts.POLISH_CONTRACT
 CONSULT_CONTRACT = surge_prompts.CONSULT_CONTRACT
 POLL_INTERVAL_S = 0.4
 MENTION_DEBOUNCE_S = 1.2
@@ -342,53 +370,24 @@ class ParseResult:
     stance: str = 'aligned'  # 'aligned' | 'diverge'
     focus: str = ''
     draft_phrasing: str = ''
-    need_read: dict | None = None
-    need_read_suppressed: bool = False
     retract_ids: list[str] = field(default_factory=list)
     retract_reasons: dict[str, str] = field(default_factory=dict)
-
-
-_NATIVE_HANDLE_TOKEN_RE = re.compile(
-    r'^(?:step#\d+|item#[^\s,，;；`"\'<>]+|task-[A-Za-z0-9_.-]+|subagent:[A-Za-z0-9_-]+)$',
-    re.I,
-)
-
-
-def _parse_native_handles(raw_tail: str) -> list[str]:
-    """Parse one or more comma/whitespace-separated native handles, normalizing step leading zeros."""
-    tokens = re.split(r'[\s,，;；]+', (raw_tail or '').strip())
-    out: list[str] = []
-    for tok in tokens:
-        t = tok.strip('`"\'<>。；，,')
-        if not t or not _NATIVE_HANDLE_TOKEN_RE.fullmatch(t):
-            return []
-        if t.lower().startswith('step#'):
-            t = f'step#{int(t[5:])}'
-        elif t.lower().startswith('item#'):
-            t = f'item#{t[5:]}'
-        elif t.lower().startswith('task-'):
-            t = f'task-{t[5:]}'
-        elif t.lower().startswith('subagent:'):
-            t = f'subagent:{t[9:]}'
-        if t not in out:
-            out.append(t)
-    return out
 
 
 class StreamParser:
     """Zero-flicker parser buffering only potential control/marker prefixes for instant short-text emission."""
     _MARKERS = ('\n---QUOTE---', '\n---PHRASING---', '\n---APPEND---')
-    _HEAD_PREFIXES = ('SILENT', 'RETRACT', 'NEED_READ', 'RISK:', 'NUDGE:', 'UPDATE ', 'DIVERGE:')
-    _NEED_READ_LINE_RE = re.compile(r'^NEED_READ\s+(.+?):(\d+)-(\d+)$')
-    _NEED_READ_ANY_RE = re.compile(r'^NEED_READ\s+(.+)$', re.I)
-    _NATIVE_HANDLE_RE = re.compile(r'^(?:step#\d+|item#[^\s,，;；`"\'<>]+|task-[A-Za-z0-9_.-]+|subagent:[A-Za-z0-9_-]+)$', re.I)
-    _RETRACT_LINE_RE = re.compile(r'^RETRACT\s+([A-Za-z0-9_-]+)(?:\s+(resolved|obsolete|superseded|self_corrected))?$', re.I)
+    _HEAD_PREFIXES = ('SILENT', 'RETRACT', 'RISK:', 'NUDGE:', 'UPDATE ', 'DIVERGE:')
+    _RETRACT_LINE_RE = re.compile(
+        r'^RETRACT\s+([A-Za-z0-9_-]+)(?:[\s,，:：]+(resolved|obsolete|superseded|self_corrected))?[\s.。,，;；:：!！`*_~]*$',
+        re.I,
+    )
     _FOCUS_LINE_RE = re.compile(r'^FOCUS\s*[:：]\s*(.+)$', re.I)
     _FOCUS_START_RE = re.compile(r'^FOCUS\s*[:：]', re.I)
     _SILENT_LINE_RE = re.compile(r'^SILENT(?:[\s:：\-—.,。！!~`*_]+(.*))?$')
     _MEANINGFUL_TEXT_RE = re.compile(r'[\u4e00-\u9fffA-Za-z]')
 
-    def __init__(self, *, allow_need_read: bool = True) -> None:
+    def __init__(self) -> None:
         self._raw = ''
         self._focus_done = False
         self._focus = ''
@@ -401,9 +400,6 @@ class StreamParser:
         self._priority = 'normal'
         self._stance = 'aligned'
         self._nudge = False
-        self._need_read: dict | None = None
-        self._allow_need_read = bool(allow_need_read)
-        self._need_read_suppressed = False
         self._section = 'body'
         self._pending_body = ''
         self._emitted = ''
@@ -442,35 +438,6 @@ class StreamParser:
             if m.group(2):
                 self._retract_reasons[rid] = m.group(2).lower()
             return ''
-        nr_clean = clean.strip('`*').strip()
-        if m := self._NEED_READ_LINE_RE.fullmatch(nr_clean):
-            if self._allow_need_read:
-                self._action = 'need_read'
-                self._need_read = {
-                    'kind': 'file',
-                    'path': m.group(1).strip().strip('`\'"<>'),
-                    'start': int(m.group(2)),
-                    'end': int(m.group(3)),
-                    'raw_line': first.strip(),
-                }
-            else:
-                self._action = 'silent'
-                self._need_read_suppressed = True
-            return ''
-        if m_any := self._NEED_READ_ANY_RE.fullmatch(nr_clean):
-            parsed_handles = _parse_native_handles(m_any.group(1))
-            if parsed_handles:
-                if self._allow_need_read:
-                    self._action = 'need_read'
-                    self._need_read = {
-                        'kind': 'handles',
-                        'handles': parsed_handles,
-                        'raw_line': first.strip(),
-                    }
-                else:
-                    self._action = 'silent'
-                    self._need_read_suppressed = True
-                return ''
         line = first.strip()
         while True:
             if m := re.match(r'^UPDATE\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$', line):
@@ -623,8 +590,6 @@ class StreamParser:
                 action=self._action,
                 target_id=self._target_id,
                 focus=self._focus,
-                need_read=self._need_read,
-                need_read_suppressed=self._need_read_suppressed,
                 retract_ids=list(self._retract_ids),
                 retract_reasons=dict(self._retract_reasons),
             )
@@ -652,7 +617,7 @@ class StreamParser:
 
 
 class OpinionStore:
-    """Per-conversation store supporting in-place UPDATE, RETRACT, RISK sorting, and rejected_directions."""
+    """Append-only immutable opinion ledger: updates and retracts append independent records referencing ref_id."""
     _NUDGE_PHASE_ORDER = {'sent': 1, 'received': 2, 'checking': 3}
     _NUDGE_TERMINAL_FAIL_PHASES = frozenset(('expired', 'dropped', 'evicted'))
 
@@ -661,42 +626,51 @@ class OpinionStore:
         self.rejected: dict[str, list[str]] = {}
         self.done_keys: set[tuple[str, str, str]] = set()
 
-    def apply(self, conv_id: str, turn_id: str, track: str, res: ParseResult, oid: str | None = None, origin: str | None = None, audience: str = 'user') -> dict | None:
+    def apply(self, conv_id: str, turn_id: str, track: str, res: ParseResult, oid: str | None = None, origin: str | None = None, audience: str = 'user', source_track: str = '') -> dict | None:
         bucket = self._items.setdefault(conv_id, {})
         if res.action == 'silent':
             return None
         if res.action == 'retract' and res.target_id:
-            bucket.pop(res.target_id, None)
+            self.retract(
+                conv_id, res.target_id, source_track=source_track,
+                reason=str(res.retract_reasons.get(res.target_id) or ''),
+                turn_id=turn_id,
+            )
             return None
-        key = res.target_id or oid or uuid.uuid4().hex[:10]
         eff_origin = origin or ('consult' if track == 'consult' else 'main')
         eff_audience = 'ai' if audience == 'ai' else 'user'
+        eff_source_track = nudge_hook.norm_source_track(source_track)
+        eff_ref_id = str(res.target_id or '')
         clean_summary = _clean_plain_line(res.summary)
         lead, norm_body = _split_lead_and_body(res.body)
         # Hard backend switch: AI-directed mid-execution nudges never carry adoptable phrasing.
         eff_phrasing = '' if eff_audience == 'ai' else (res.draft_phrasing or res.suggested_append or '').strip()
+        key = oid or uuid.uuid4().hex[:10]
         existing = bucket.get(key)
-        if existing is not None and existing.get('origin') != eff_origin:
-            # Never allow one origin (e.g. draft review) to overwrite another origin's slot (e.g. main observation).
-            key = uuid.uuid4().hex[:10]
-            existing = None
-        if (
-            existing is not None
-            and existing.get('track') == track
-            and existing.get('origin') == eff_origin
-            and existing.get('audience', 'user') == eff_audience
-            and existing.get('turn_id') == turn_id
-            and existing.get('priority') == res.priority
-            and existing.get('stance') == res.stance
-            and existing.get('summary') == clean_summary
-            and existing.get('body') == norm_body
-            and existing.get('quotes') == res.quotes
-            and (existing.get('draft_phrasing') or existing.get('suggested_append') or '') == eff_phrasing
-        ):
-            # Same turn, ID, origin, audience, and content: keep revision and any existing nudge_status intact.
-            return existing
+        if existing is not None:
+            if (
+                existing.get('kind', 'opinion') == 'opinion'
+                and existing.get('track') == track
+                and existing.get('origin') == eff_origin
+                and existing.get('audience', 'user') == eff_audience
+                and existing.get('source_track', '') == eff_source_track
+                and existing.get('turn_id') == turn_id
+                and existing.get('priority') == res.priority
+                and existing.get('stance') == res.stance
+                and existing.get('summary') == clean_summary
+                and existing.get('body') == norm_body
+                and existing.get('quotes') == res.quotes
+                and str(existing.get('ref_id') or '') == eff_ref_id
+                and (existing.get('draft_phrasing') or existing.get('suggested_append') or '') == eff_phrasing
+            ):
+                # Identical record: return existing without changing revision or nudge_status.
+                return existing
+            # Never overwrite an existing record: allocate a fresh unique ID.
+            while key in bucket:
+                key = uuid.uuid4().hex[:10]
         rec = {
-            'opinion_id': key, 'track': track, 'origin': eff_origin, 'audience': eff_audience,
+            'opinion_id': key, 'kind': 'opinion', 'track': track, 'origin': eff_origin, 'audience': eff_audience,
+            'source_track': eff_source_track,
             'turn_id': turn_id, 'priority': res.priority,
             'stance': res.stance, 'revision': uuid.uuid4().hex[:8],
             'summary': clean_summary, 'lead': lead, 'body': norm_body,
@@ -705,6 +679,8 @@ class OpinionStore:
             'suggested_append': eff_phrasing, 'can_adopt': bool(eff_phrasing),
             'updated_at': time.time(),
         }
+        if eff_ref_id:
+            rec['ref_id'] = eff_ref_id
         bucket[key] = rec
         return rec
 
@@ -722,7 +698,7 @@ class OpinionStore:
         if not conv_id or not opinion_id or not revision or not (is_prog or is_fail):
             return False
         rec = self._items.get(conv_id, {}).get(opinion_id)
-        if not rec:
+        if not rec or rec.get('kind') == 'deny':
             return False
         if rec.get('track') != 'observe' or rec.get('origin') != 'main':
             return False
@@ -743,48 +719,126 @@ class OpinionStore:
         rec['nudge_status'] = {'revision': revision, 'phase': phase}
         return True
 
-    def retract(self, conv_id: str, opinion_id: str | None) -> bool:
+    def retract(
+        self,
+        conv_id: str,
+        opinion_id: str | None,
+        *,
+        source_track: str = '',
+        reason: str = '',
+        turn_id: str = '',
+        deny_id: str | None = None,
+    ) -> dict | None:
+        """Append an immutable deny record referencing opinion_id; never mutates or deletes the target card."""
         if not opinion_id:
-            return False
-        return self._items.get(conv_id, {}).pop(opinion_id, None) is not None
-
-    def demote_stale_risks(self, conv_id: str, current_turn_id: str) -> bool:
-        """Demote prior-turn observe RISK items to normal without breaking matching sent receipts."""
-        if not current_turn_id:
-            return False
-        changed = False
-        for rec in self._items.get(conv_id, {}).values():
-            if rec.get('track') != 'consult' and rec.get('turn_id') != current_turn_id and rec.get('priority') == 'risk':
-                rec['priority'] = 'normal'
-                # Preserve revision on demotion-only change so retired sent items stay matched and do not replay.
-                changed = True
-        return changed
-
-    def prune_stale_observe(self, conv_id: str, current_turn_id: str) -> list[str]:
-        """Remove prior-turn observe opinions after a successful new turn, keeping consult items intact."""
-        if not current_turn_id:
-            return []
-        bucket = self._items.get(conv_id, {})
-        stale_ids = [
-            oid for oid, rec in bucket.items()
-            if rec.get('track') != 'consult' and rec.get('turn_id') != current_turn_id
-        ]
-        for oid in stale_ids:
-            bucket.pop(oid, None)
-        return stale_ids
+            return None
+        bucket = self._items.setdefault(conv_id, {})
+        existing = bucket.get(opinion_id)
+        if existing is None or existing.get('kind') == 'deny':
+            return None
+        b = str(deny_id or uuid.uuid4().hex[:10])
+        while b in bucket:
+            b = uuid.uuid4().hex[:10]
+        deny_rec = {
+            'opinion_id': b,
+            'kind': 'deny',
+            'ref_id': str(opinion_id),
+            'source_track': nudge_hook.norm_source_track(source_track),
+            'reason': str(reason or '').strip(),
+            'turn_id': str(turn_id or existing.get('turn_id') or ''),
+            'origin': str(existing.get('origin') or 'main'),
+            'track': str(existing.get('track') or 'observe'),
+            'updated_at': time.time(),
+        }
+        bucket[b] = deny_rec
+        return deny_rec
 
     def dismiss(self, conv_id: str, opinion_id: str) -> bool:
         if rec := self._items.get(conv_id, {}).pop(opinion_id, None):
             lst = self.rejected.setdefault(conv_id, [])
-            if rec['summary'] and rec['summary'] not in lst:
+            if rec.get('summary') and rec['summary'] not in lst:
                 lst.append(rec['summary'])
                 del lst[:-10]
             return True
         return False
 
-    def list_sorted(self, conv_id: str) -> list[dict]:
-        vals = list(self._items.get(conv_id, {}).values())
-        return sorted(vals, key=lambda x: (0 if x['priority'] == 'risk' else 1, -x['updated_at']))
+    def list_sorted(self, conv_id: str, *, current_turn_id: str = '', include_denied: bool = False) -> list[dict]:
+        bucket = self._items.get(conv_id, {})
+        vals = list(bucket.values())
+        self_denied_ids: set[str] = set()
+        cross_denies_by_ref: dict[str, list[dict]] = {}
+        for r in vals:
+            if r.get('kind') != 'deny':
+                continue
+            ref = str(r.get('ref_id') or '')
+            target = bucket.get(ref)
+            if not target:
+                continue
+            d_track = nudge_hook.norm_source_track(r.get('source_track'))
+            c_track = nudge_hook.norm_source_track(target.get('source_track'))
+            # Only same-track deny hides a card from the active panel; cross-track deny stays as annotation.
+            if not d_track or not c_track or d_track == c_track:
+                self_denied_ids.add(ref)
+            else:
+                cross_denies_by_ref.setdefault(ref, []).append({
+                    'opinion_id': str(r.get('opinion_id') or ''),
+                    'source_track': d_track,
+                    'reason': str(r.get('reason') or ''),
+                    'turn_id': str(r.get('turn_id') or ''),
+                    'updated_at': float(r.get('updated_at') or 0.0),
+                })
+        cards: list[dict] = []
+        for r in vals:
+            if r.get('kind') == 'deny':
+                continue
+            oid_str = str(r.get('opinion_id') or '')
+            if not include_denied and oid_str in self_denied_ids:
+                continue
+            denies = cross_denies_by_ref.get(oid_str)
+            if denies:
+                sorted_denies = sorted(denies, key=lambda d: d['updated_at'])
+                cards.append({**r, 'denies': sorted_denies})
+            else:
+                cards.append(r)
+        if current_turn_id:
+            return sorted(
+                cards,
+                key=lambda x: (
+                    0 if (x.get('turn_id') == current_turn_id or x.get('track') == 'consult') else 1,
+                    0 if x.get('priority') == 'risk' else 1,
+                    -x['updated_at'],
+                ),
+            )
+        return sorted(cards, key=lambda x: (0 if x.get('priority') == 'risk' else 1, -x['updated_at']))
+
+    def list_ledger(self, conv_id: str, *, origin: str | None = None, turn_id: str = '') -> list[dict]:
+        """Return append-only observe ledger records for prompt rendering, closing ref_id/deny links across turns."""
+        bucket = self._items.get(conv_id, {})
+        if not bucket:
+            return []
+        seed_ids = {
+            oid for oid, r in bucket.items()
+            if r.get('track') != 'consult'
+            and (origin is None or r.get('origin') == origin)
+            and (not turn_id or r.get('turn_id') == turn_id)
+        }
+        closed = set(seed_ids)
+        queue = list(seed_ids)
+        while queue:
+            cur_id = queue.pop()
+            cur = bucket.get(cur_id)
+            if not cur:
+                continue
+            ref = str(cur.get('ref_id') or '')
+            if ref and ref in bucket and ref not in closed:
+                closed.add(ref)
+                queue.append(ref)
+        for oid, r in bucket.items():
+            if r.get('kind') == 'deny' and str(r.get('ref_id') or '') in closed:
+                closed.add(oid)
+        out = [r for oid, r in bucket.items() if oid in closed]
+        out.sort(key=lambda x: float(x.get('updated_at') or 0.0))
+        return out
 
     def has_done(self, conv_id: str, turn_id: str, packet: str) -> bool:
         return (conv_id, turn_id, hashlib.sha256(packet.encode('utf-8')).hexdigest()) in self.done_keys
@@ -792,9 +846,48 @@ class OpinionStore:
     def mark_done(self, conv_id: str, turn_id: str, packet: str) -> None:
         self.done_keys.add((conv_id, turn_id, hashlib.sha256(packet.encode('utf-8')).hexdigest()))
 
+    def purge_turns(self, conv_id: str, invalidated_turn_ids: set[str]) -> list[str]:
+        """Remove observe records, dependent denies, and done_keys belonging to rolled-back turns."""
+        if not invalidated_turn_ids:
+            return []
+        bucket = self._items.get(conv_id)
+        removed_ids: list[str] = []
+        if bucket:
+            removed_set: set[str] = set()
+            for oid, rec in list(bucket.items()):
+                if rec.get('track') == 'consult':
+                    continue
+                if str(rec.get('turn_id') or '') in invalidated_turn_ids:
+                    removed_set.add(oid)
+            # Also drop deny records whose target was purged on the rolled-back branch.
+            changed = True
+            while changed:
+                changed = False
+                for oid, rec in list(bucket.items()):
+                    if oid in removed_set:
+                        continue
+                    if rec.get('kind') == 'deny' and str(rec.get('ref_id') or '') in removed_set:
+                        removed_set.add(oid)
+                        changed = True
+            for oid in removed_set:
+                bucket.pop(oid, None)
+                removed_ids.append(oid)
+            if not bucket:
+                self._items.pop(conv_id, None)
+        self.done_keys = {
+            k for k in self.done_keys
+            if not (k[0] == conv_id and k[1] in invalidated_turn_ids)
+        }
+        return removed_ids
+
     def purge_conversation(self, conv_id: str) -> None:
         """Drop live opinion cards while preserving lightweight rejected directions and done_keys."""
         self._items.pop(conv_id, None)
+
+    def retire_conversation(self, conv_id: str) -> None:
+        """Fully retire an idle conversation, reclaiming done_keys while preserving lightweight rejected directions."""
+        self._items.pop(conv_id, None)
+        self.done_keys = {k for k in self.done_keys if k[0] != conv_id}
 
 
 @dataclass(frozen=True, slots=True)
@@ -810,8 +903,9 @@ class RouteSpec:
 
 ROUTE_TABLE: dict[str, RouteSpec] = {
     'realtime': RouteSpec('realtime', 'main', 'ai', True, False, False, False),
-    'handin': RouteSpec('handin', 'main', 'user', False, True, True, True),
+    'handin': RouteSpec('handin', 'main', 'ai', True, False, True, True),
     'draft': RouteSpec('draft', 'draft', 'user', False, True, False, False),
+    'polish': RouteSpec('polish', 'polish', 'user', False, True, True, True),
     'consult': RouteSpec('consult', 'consult', 'user', False, True, True, True),
 }
 
@@ -831,11 +925,11 @@ class ThreadTrack:
     """Isolated remote thread and send cursor bound to (track_group, exec_provider, exec_model)."""
     provider: str = ''
     model: str = ''
+    account_id: str = ''
     tid: str | None = None
     turn_id: str | None = None
     turns: int = 0
     bytes: int = 0
-    cursor: collector.PacketCursor = field(default_factory=collector.PacketCursor)
     surge_cursor: surge_models.TrackCursor = field(default_factory=surge_models.TrackCursor)
     sent_disc_total: int = 0
 
@@ -851,28 +945,29 @@ class SessionSlot:
     profile: str | None = None
     record_path: str | None = None
     tail: collector.TailState = field(default_factory=collector.TailState)
-    active_tid: str | None = None
     active_turn_id: str | None = None
-    turn_turns: int = 0
-    turn_bytes: int = 0
-    draft_tid: str | None = None
-    draft_turn_id: str | None = None
-    draft_turns: int = 0
-    draft_bytes: int = 0
     draft_seq: int = 0
-    obs_task: asyncio.Task | None = None
-    obs_running: bool = False
+    obs_tasks: dict[str, asyncio.Task] = field(default_factory=dict)
     obs_dirty: bool = False
     dirty_since: float = 0.0
     last_editor_text: str = ''
     main_dirty: bool = False
     editor_dirty: bool = False
     last_stat: tuple[int, int] | None = None
-    focus_label: str = ''
+    _focus_text: str = ''
+    focus_errors: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def focus_label(self) -> str:
+        return next(iter(self.focus_errors.values()), '') or self._focus_text
+
+    @focus_label.setter
+    def focus_label(self, v: str) -> None:
+        self._focus_text = v
     active_ops: int = 0
     consult_threads: dict[str, str] = field(default_factory=dict)
-    consult_meta: dict[str, tuple[str, str]] = field(default_factory=dict)
-    consult_cursors: dict[str, tuple[collector.PacketCursor, surge_models.TrackCursor]] = field(default_factory=dict)
+    consult_meta: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    consult_cursors: dict[str, surge_models.TrackCursor] = field(default_factory=dict)
     resolved_doc_root: Path | None = None
     route_tracks: dict[tuple[str, str, str], ThreadTrack] = field(default_factory=dict)
     sent_disc_total: int = 0
@@ -885,11 +980,15 @@ class SessionSlot:
     handin_pending: bool = False
     handin_since: float = 0.0
     handin_done_sig: tuple[str, int, int] = ('', -1, -1)
+    handin_mid_dirty: bool = False
+    draft_mid_dirty: bool = False
     auto_discovered: bool = False
     dirty_high_signal: bool = False
     dirty_urgent: bool = False
+    post_compaction_pending: bool = False
     last_realtime_done_at: float = 0.0
     last_tool_update_seq: int = 0
+    last_edit_at: float = 0.0
     last_activity_at: float = field(default_factory=time.monotonic)
     sent_nudge_meta: dict[str, dict] = field(default_factory=dict)
     subagent_tracker: collector.SubagentTracker = field(default_factory=collector.SubagentTracker)
@@ -897,6 +996,19 @@ class SessionSlot:
     subagent_urgent_since: float = 0.0
     last_subagent_wake_at: float = 0.0
     native_cache: dict = field(default_factory=dict)
+    _receipt_scan_path: str = ''
+    _receipt_scan_offset: int = 0
+    _receipt_scan_ids: set[str] = field(default_factory=set)
+    branch_anchors: tuple[tuple[str, str], ...] = ()
+    branch_epoch: int = 0
+    _last_codex_db_stat: tuple | None = None
+    last_draft_idea_sig: tuple[int, int] | None = None
+    polish_task: asyncio.Task | None = None
+    polish_req_id: str = ''
+
+    @property
+    def obs_running(self) -> bool:
+        return any(not t.done() for t in self.obs_tasks.values())
 
 
 class CompanionEngine:
@@ -935,6 +1047,8 @@ class CompanionEngine:
         self._mirror_pending: list[dict] = []
         self._mirror_view: dict | None = None
         self._mirror_last_live_hash: str = ''
+        self._mirror_ledger_chunks: dict[str, dict[int, list[dict]]] = {}
+        self._mirror_ledger_entries: dict[str, list[dict]] = {}
         self._mirror_watch_sig: tuple[int, int] | None = None
         self._loaded_disc_cids: set[str] = set()
         self._inflight_ask_count: int = 0
@@ -943,12 +1057,14 @@ class CompanionEngine:
         self.quiet = False
         self.session: dict = {'id': '', 'title': '', 'platform': '', 'bound': False}
         self._default_slot = SessionSlot(session_id='')
+        self._mirror_slots: dict[str, SessionSlot] = {}
         self.slots: dict[str, SessionSlot] = {}
         self.discussions: dict[str, dict[str, list[dict]]] = {}
         self.receipts: dict[str, str] = {}
         self._ime_composing = False
         self._last_emitted_bg_risk = False
         self._last_emitted_bg_sig: tuple = ()
+        self._last_emitted_fleet_sig: tuple | None = None
         self._seen_risks: set[tuple[str, str, str]] = set()
         self._pending_mention: str | None = None
         self._mention_since = 0.0
@@ -957,9 +1073,9 @@ class CompanionEngine:
         self.agy_channels: dict[str, AgyChannel] = {}
         self.custom_apis: dict[str, dict] = {}
         self.custom_channels: dict[str, OpenAICompatChannel] = {}
+        self._closing_channels: list[Any] = []
         self._bg_tasks: set[asyncio.Task] = set()
         self._recent_risk_history: list[dict] = []
-        self._nudge_cooldown: dict[tuple[str, str, str], tuple[float, str, str]] = {}
         self.agy_model: str = 'follow'
         self.agy_effort: str = 'follow'
         self.codex_model: str = 'follow'
@@ -978,6 +1094,19 @@ class CompanionEngine:
         }
         self.subagent_agy_dir: Path | None = None
         self.subagent_codex_dir: Path | None = None
+        try:
+            _agy_cli = locator.agy_cli_path() or ''
+        except (ValueError, OSError):
+            _agy_cli = ''
+        try:
+            _codex_cli = locator.codex_cli_path() or ''
+        except (ValueError, OSError):
+            _codex_cli = ''
+        self._cli_paths: dict[str, str] = {
+            'AGY': _agy_cli,
+            'Codex': _codex_cli,
+        }
+        self._agy_accounts_root: str = str(locator.agy_accounts_root())
         if self.nudge_dir is None:
             self._load_recent_risk_history()
 
@@ -1010,15 +1139,37 @@ class CompanionEngine:
                 summary = str(data.get('summary') or '').strip()
                 if not summary:
                     continue
-                items.append({'ts': ts, 'cwd': str(data.get('cwd') or ''), 'files': list(data.get('files') or ()), 'summary': summary})
+                items.append({
+                    'ts': ts,
+                    'session_id': str(ev.get('session_id') or ''),
+                    'cwd': str(data.get('cwd') or ''),
+                    'project_root': str(data.get('project_root') or ''),
+                    'files': list(data.get('files') or ()),
+                    'summary': summary,
+                })
             self._recent_risk_history = items[-64:]
         except Exception:
             pass
 
-    def _record_recent_risk(self, cwd: str, files: set[str], summary: str) -> None:
+    def _record_recent_risk(
+        self,
+        cwd: str,
+        files: set[str],
+        summary: str,
+        *,
+        session_id: str = '',
+        project_root: str = '',
+    ) -> None:
         if not summary:
             return
-        self._recent_risk_history.append({'ts': time.time(), 'cwd': cwd or '', 'files': sorted(files), 'summary': summary})
+        self._recent_risk_history.append({
+            'ts': time.time(),
+            'session_id': session_id or '',
+            'cwd': cwd or '',
+            'project_root': project_root or '',
+            'files': sorted(files),
+            'summary': summary,
+        })
         if len(self._recent_risk_history) > 64:
             self._recent_risk_history = self._recent_risk_history[-64:]
 
@@ -1059,21 +1210,6 @@ class CompanionEngine:
     def _active_ops(self, v: int) -> None: self._slot().active_ops = max(0, v)
 
     @property
-    def turn_turns(self) -> int: return self._slot().turn_turns
-    @turn_turns.setter
-    def turn_turns(self, v: int) -> None: self._slot().turn_turns = v
-
-    @property
-    def turn_bytes(self) -> int: return self._slot().turn_bytes
-    @turn_bytes.setter
-    def turn_bytes(self, v: int) -> None: self._slot().turn_bytes = v
-
-    @property
-    def active_tid(self) -> str | None: return self._slot().active_tid
-    @active_tid.setter
-    def active_tid(self, v: str | None) -> None: self._slot().active_tid = v
-
-    @property
     def active_turn_id(self) -> str | None: return self._slot().active_turn_id
     @active_turn_id.setter
     def active_turn_id(self, v: str | None) -> None: self._slot().active_turn_id = v
@@ -1104,16 +1240,6 @@ class CompanionEngine:
     def session_gen(self, v: int) -> None: self._slot().session_gen = v
 
     @property
-    def obs_task(self) -> asyncio.Task | None: return self._slot().obs_task
-    @obs_task.setter
-    def obs_task(self, v: asyncio.Task | None) -> None: self._slot().obs_task = v
-
-    @property
-    def _obs_running(self) -> bool: return self._slot().obs_running
-    @_obs_running.setter
-    def _obs_running(self, v: bool) -> None: self._slot().obs_running = v
-
-    @property
     def _obs_dirty(self) -> bool: return self._slot().obs_dirty
     @_obs_dirty.setter
     def _obs_dirty(self, v: bool) -> None: self._slot().obs_dirty = v
@@ -1136,17 +1262,48 @@ class CompanionEngine:
     @property
     def consult_threads(self) -> dict[str, str]: return self._slot().consult_threads
 
+    @staticmethod
+    def _norm_codex_key(profile: str | None) -> str:
+        raw = str(profile or '').strip()
+        if not raw or raw.lower() == 'default':
+            return '.codex'
+        return locator.codex_account(raw) or raw
+
+    def _mirror_slot(self, remote_cid: str) -> SessionSlot:
+        key = str(remote_cid or '').strip()
+        if not key:
+            return self._default_slot
+        ms = self._mirror_slots.get(key)
+        if ms is None:
+            ms = SessionSlot(session_id=key)
+            self._mirror_slots[key] = ms
+        return ms
+
+    def _all_channels(self) -> list[Any]:
+        return (
+            list(self.codex_channels.values())
+            + list(self.agy_channels.values())
+            + list(self.custom_channels.values())
+            + list(self._closing_channels)
+        )
+
     @property
     def codex(self) -> CodexChannel | None:
-        return self.codex_channels.get(self._slot().profile)
+        eff = self._norm_codex_key(self._slot().profile)
+        ch = self.codex_channels.get(eff)
+        if ch is None and eff == '.codex':
+            ch = self.codex_channels.get(None)
+        return ch
 
     @codex.setter
     def codex(self, ch: CodexChannel | None) -> None:
-        prof = self._slot().profile
+        eff = self._norm_codex_key(self._slot().profile)
         if ch is None:
-            self.codex_channels.pop(prof, None)
+            self.codex_channels.pop(eff, None)
+            if eff == '.codex':
+                self.codex_channels.pop(None, None)
         else:
-            self.codex_channels[prof] = ch
+            self.codex_channels[eff] = ch
 
     def _begin_op(self, slot: SessionSlot | None = None) -> None:
         s = slot or self._slot()
@@ -1162,6 +1319,9 @@ class CompanionEngine:
         for thread_msgs in self.discussions.get(cid, {}).values():
             msgs.extend(thread_msgs)
         return msgs
+
+    def _effective_discussions(self, cid: str) -> list[dict]:
+        return [m for m in self._flat_discussions(cid) if not m.get('error')]
 
     def _disc_path(self, cid: str) -> Path | None:
         if not cid or cid == 'unbound':
@@ -1211,30 +1371,7 @@ class CompanionEngine:
             except OSError:
                 pass
             return
-
-        def _total_msgs() -> int:
-            return sum(len(v) for v in threads.values())
-
-        def _pop_oldest() -> None:
-            for tk in list(threads.keys()):
-                if threads[tk]:
-                    threads[tk].pop(0)
-                    if not threads[tk]:
-                        threads.pop(tk, None)
-                    return
-
-        while _total_msgs() > MAX_SAVED_DISCUSSION_MSGS:
-            _pop_oldest()
         payload = {'session_id': cid, 'updated_at': time.time(), 'threads': threads}
-        while threads and len(json.dumps(payload, ensure_ascii=False).encode('utf-8')) > MAX_SAVED_DISCUSSION_BYTES:
-            _pop_oldest()
-            payload['threads'] = threads
-        if not threads:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return
         try:
             self.discussions_dir.mkdir(parents=True, exist_ok=True)
             nudge_hook._atomic_write_json(p, payload)
@@ -1303,6 +1440,10 @@ class CompanionEngine:
         slot = self.slots.get(cid)
         if slot is not None:
             slot.disc_gen += 1
+            for tk_ui, old_ctid in list(slot.consult_threads.items()):
+                meta = slot.consult_meta.get(tk_ui)
+                prov = meta[0] if isinstance(meta, tuple) and meta else ''
+                self._schedule_close_tid(prov, old_ctid)
             slot.consult_threads.clear()
             slot.consult_meta.clear()
             slot.consult_cursors.clear()
@@ -1354,11 +1495,39 @@ class CompanionEngine:
     def extract_mention(text: str) -> str | None:
         return _parse_mention_prefix(text)
 
+    @staticmethod
+    def _is_user_visible_card(o: dict) -> bool:
+        """Strictly allow only consult and draft (idea partner) cards on user-facing surfaces."""
+        if not isinstance(o, dict) or o.get('audience', 'user') == 'ai':
+            return False
+        if o.get('track') == 'consult' or o.get('origin') == 'consult':
+            return True
+        return o.get('source_track') == 'draft' or o.get('origin') == 'draft'
+
+    def _user_visible_opinions_and_ledger(self, cid: str, current_turn_id: str = '') -> tuple[list[dict], list[dict]]:
+        """Return strictly user-facing opinions and their dependent deny ledger records (zero AI-track leakage)."""
+        opinions = [
+            o for o in self.store.list_sorted(cid, current_turn_id=current_turn_id)
+            if self._is_user_visible_card(o)
+        ]
+        raw_ledger = self.store.list_ledger(cid)
+        kept_ids: set[str] = {
+            str(r.get('opinion_id') or '')
+            for r in raw_ledger
+            if r.get('kind') != 'deny' and self._is_user_visible_card(r) and r.get('opinion_id')
+        }
+        ledger = [
+            r for r in raw_ledger
+            if (r.get('kind') != 'deny' and self._is_user_visible_card(r))
+            or (r.get('kind') == 'deny' and str(r.get('ref_id') or '') in kept_ids)
+        ]
+        return opinions, ledger
+
     def _mark_fg_risks_seen(self, cid: str) -> None:
         if not cid or cid == 'unbound':
             return
         for o in self.store.list_sorted(cid):
-            if o.get('priority') == 'risk':
+            if self._is_user_visible_card(o) and o.get('priority') == 'risk':
                 self._seen_risks.add((cid, o['opinion_id'], o.get('revision', '')))
 
     def _collect_background_risks(self, fg_cid: str) -> list[dict]:
@@ -1367,7 +1536,11 @@ class CompanionEngine:
             if other_cid == fg_cid:
                 continue
             for o in self.store.list_sorted(other_cid):
-                if o.get('priority') == 'risk' and (other_cid, o['opinion_id'], o.get('revision', '')) not in self._seen_risks:
+                if (
+                    self._is_user_visible_card(o)
+                    and o.get('priority') == 'risk'
+                    and (other_cid, o['opinion_id'], o.get('revision', '')) not in self._seen_risks
+                ):
                     items.append((
                         float(o.get('updated_at') or 0.0),
                         {
@@ -1386,7 +1559,11 @@ class CompanionEngine:
             if other_cid == fg_cid:
                 continue
             for o in self.store.list_sorted(other_cid):
-                if o.get('priority') == 'risk' and (other_cid, o['opinion_id'], o.get('revision', '')) not in self._seen_risks:
+                if (
+                    self._is_user_visible_card(o)
+                    and o.get('priority') == 'risk'
+                    and (other_cid, o['opinion_id'], o.get('revision', '')) not in self._seen_risks
+                ):
                     sig.append((other_cid, o['opinion_id'], o.get('revision', '')))
         sig.sort()
         return tuple(sig)
@@ -1394,9 +1571,100 @@ class CompanionEngine:
     def _has_background_risk(self, fg_cid: str) -> bool:
         return bool(self._collect_background_risks(fg_cid))
 
+    def _collect_window_fleet(self, fg_cid: str) -> list[dict]:
+        """Build a zero-LLM overview of all active sessions, separating main AI run state from SecondLook review state."""
+        items: list[tuple[tuple, dict]] = []
+        for sid, slot in self.slots.items():
+            if not sid:
+                continue
+            is_fg = (sid == fg_cid)
+            cur_turn = slot.tail.turn_id
+            cards = self.store.list_sorted(sid, current_turn_id=cur_turn)
+            risk_cards = [] if is_fg else [
+                o for o in cards
+                if self._is_user_visible_card(o)
+                and o.get('priority') == 'risk'
+                and (sid, o['opinion_id'], o.get('revision', '')) not in self._seen_risks
+            ]
+            risk_count = len(risk_cards)
+            unread_risk = bool(risk_cards)
+            main_running = bool(slot.tail.in_progress)
+            sl_thinking = bool(slot.active_ops > 0)
+            consec_errors = 0
+            start_idx = max(0, int(slot.tail._turn_tool_start))
+            pending_idxs = set(slot.tail._pending_tool_idxs)
+            events_slice = slot.tail.tool_events[start_idx:]
+            for rel_i in range(len(events_slice) - 1, -1, -1):
+                abs_i = start_idx + rel_i
+                ev = events_slice[rel_i]
+                if not isinstance(ev, dict):
+                    continue
+                tname = str(ev.get('name') or '').strip().lower()
+                if tname in surge_models.READONLY_TOOL_NAMES or tname in _NON_URGENT_FAIL_TOOL_NAMES:
+                    continue
+                if abs_i in pending_idxs or str(ev.get('result') or '').strip().lower() == 'still_running':
+                    continue
+                if _is_structured_tool_failure(ev):
+                    consec_errors += 1
+                else:
+                    break
+            has_error = bool(consec_errors >= 2 or slot.focus_errors)
+            if unread_risk:
+                state = 'risk'
+            elif has_error:
+                state = 'error'
+            elif main_running:
+                state = 'running'
+            else:
+                state = 'idle'
+            title = (slot.title or (Path(slot.cwd).name if slot.cwd else '') or sid[:8]).strip()
+            entry = {
+                'session_id': sid,
+                'platform': slot.platform,
+                'title': title,
+                'is_fg': is_fg,
+                'main_running': main_running,
+                'sl_thinking': sl_thinking,
+                'consec_errors': consec_errors,
+                'has_error': has_error,
+                'risk_count': risk_count,
+                'unread_risk': unread_risk,
+                'state': state,
+            }
+            sort_key = (
+                0 if is_fg else 1,
+                0 if unread_risk else 1,
+                0 if has_error else 1,
+                0 if main_running else 1,
+                -float(slot.last_activity_at or 0.0),
+            )
+            items.append((sort_key, entry))
+        items.sort(key=lambda pair: pair[0])
+        return [entry for _, entry in items[:8]]
+
+    def _window_fleet_sig(self, fg_cid: str) -> tuple:
+        fleet = self._collect_window_fleet(fg_cid)
+        return tuple(
+            (
+                w['session_id'],
+                w['is_fg'],
+                w['state'],
+                w['main_running'],
+                w['consec_errors'],
+                w['risk_count'],
+                w['unread_risk'],
+                w['title'][:24],
+            )
+            for w in fleet
+        )
+
     def _agy_catalog(self) -> list[dict]:
-        if self.agy is not None and getattr(self.agy, 'discovered_models', None):
-            return list(self.agy.discovered_models)
+        preferred = [self.agy_channels.get('default')] + [
+            ch for k, ch in self.agy_channels.items() if k != 'default'
+        ]
+        for ch in preferred:
+            if ch is not None and (models := getattr(ch, 'discovered_models', None)):
+                return list(models)
         return locator.default_agy_models()
 
     def _codex_catalog(self, profile: str | None = None) -> list[dict]:
@@ -1626,7 +1894,7 @@ class CompanionEngine:
 
     def _mark_account_cooldown(self, platform: str, acc_id: str | None, *, duration_s: float | None = None) -> str:
         if platform == 'Codex':
-            eff = locator.codex_account(acc_id) or '.codex'
+            eff = self._norm_codex_key(acc_id)
         elif platform == 'AGY':
             eff = locator.agy_account(acc_id) or 'default'
         else:
@@ -1760,7 +2028,7 @@ class CompanionEngine:
             }
             if plat == 'Codex':
                 entry['account_info'] = {
-                    acc: {k: info[k] for k in ('name', 'plan', 'plan_label', 'label')}
+                    acc: {k: info[k] for k in ('name', 'plan', 'plan_label', 'label', 'short_label')}
                     for acc in avail
                     for info in (locator.codex_account_info(acc),)
                 }
@@ -1781,51 +2049,97 @@ class CompanionEngine:
             'cooldowns': cdx['cooldowns'],
         }
 
-    async def _reset_channel(self, provider: str, codex_profile: str | None = None, agy_profile: str | None = None) -> None:
+    def _invalidate_channel_threads(self, provider: str, account_id: str = '') -> None:
+        prov = str(provider or '')
+        acc = str(account_id or '')
+        if prov == 'Codex' and acc:
+            acc = self._norm_codex_key(acc)
+        elif prov == 'AGY' and acc:
+            acc = locator.agy_account(acc) or 'default'
+        for sl in list(self.slots.values()) + list(self._mirror_slots.values()):
+            for tk in sl.route_tracks.values():
+                if tk.provider != prov:
+                    continue
+                if acc and tk.account_id and tk.account_id != acc:
+                    continue
+                tk.tid = None
+                tk.turn_id = ''
+                tk.turns = 0
+                tk.bytes = 0
+                tk.surge_cursor = surge_models.TrackCursor()
+                tk.sent_disc_total = 0
+            for tk_ui in list(sl.consult_meta.keys()):
+                meta = sl.consult_meta.get(tk_ui)
+                if not (isinstance(meta, tuple) and meta and meta[0] == prov):
+                    continue
+                m_acc = meta[2] if len(meta) >= 3 else ''
+                if prov == 'Codex' and m_acc:
+                    m_acc = self._norm_codex_key(m_acc)
+                elif prov == 'AGY' and m_acc:
+                    m_acc = locator.agy_account(m_acc) or 'default'
+                if acc and m_acc and m_acc != acc:
+                    continue
+                old_ctid = sl.consult_threads.pop(tk_ui, None)
+                sl.consult_meta.pop(tk_ui, None)
+                sl.consult_cursors.pop(tk_ui, None)
+                del old_ctid
+
+    async def _reset_channel(
+        self,
+        provider: str,
+        codex_profile: str | None = None,
+        agy_profile: str | None = None,
+        *,
+        expected_ch=None,
+    ) -> None:
         if provider == 'Codex':
-            await self._reset_codex_channel(codex_profile)
+            await self._reset_codex_channel(codex_profile, expected_ch=expected_ch)
         elif provider == 'AGY':
             eff = locator.agy_account(agy_profile) or 'default'
             ch = self.agy_channels.get(eff)
+            if expected_ch is not None and ch is not expected_ch:
+                return
             if ch is not None and hasattr(ch, 'reset'):
                 try:
                     await ch.reset()
                 except Exception:
                     pass
+            if ch is not None and self.agy_channels.get(eff) is not ch:
+                return
+            self._invalidate_channel_threads('AGY', eff)
         elif self._is_custom_provider(provider):
-            ch = self.custom_channels.get(self._custom_api_id(provider))
+            aid = self._custom_api_id(provider)
+            ch = self.custom_channels.get(aid)
+            if expected_ch is not None and ch is not expected_ch:
+                return
             if ch is not None and hasattr(ch, 'reset'):
                 try:
                     await ch.reset()
                 except Exception:
                     pass
 
-    async def _reset_codex_channel(self, profile: str | None) -> None:
-        ch = self.codex_channels.get(profile)
+    async def _reset_codex_channel(
+        self,
+        profile: str | None,
+        *,
+        expected_ch=None,
+    ) -> None:
+        eff = self._norm_codex_key(profile)
+        ch = self.codex_channels.get(eff)
+        lookup_key: str | None = eff
+        if ch is None and eff == '.codex' and None in self.codex_channels:
+            ch = self.codex_channels.get(None)
+            lookup_key = None
+        if expected_ch is not None and ch is not expected_ch:
+            return
         if ch is not None and hasattr(ch, 'reset'):
             try:
                 await ch.reset()
-            except Exception:
-                pass
-        for sl in self.slots.values():
-            if self._resolve_codex_profile(sl) != profile:
-                continue
-            for tk in sl.route_tracks.values():
-                if tk.provider == 'Codex':
-                    tk.tid = None
-                    tk.turn_id = ''
-                    tk.cursor = collector.PacketCursor()
-                    tk.surge_cursor = surge_models.TrackCursor()
-                    tk.sent_disc_total = 0
-            if (sl.platform or '') == 'Codex' and not sl.route_tracks:
-                sl.active_tid = None
-                sl.active_turn_id = ''
-            for tk_ui in list(sl.consult_meta.keys()):
-                meta = sl.consult_meta.get(tk_ui)
-                if isinstance(meta, tuple) and meta and meta[0] == 'Codex':
-                    sl.consult_threads.pop(tk_ui, None)
-                    sl.consult_meta.pop(tk_ui, None)
-                    sl.consult_cursors.pop(tk_ui, None)
+            except (OSError, RuntimeError, asyncio.TimeoutError) as exc:
+                trace_log.log_event('core', 'channel', 'codex_reset_error', data={'error': str(exc)})
+        if ch is not None and self.codex_channels.get(lookup_key) is not ch:
+            return
+        self._invalidate_channel_threads('Codex', eff)
 
     def _resolve_task_route(self, mode: str, slot: SessionSlot | None = None) -> tuple[str, str | None, str | None]:
         s = slot or self._slot()
@@ -1837,6 +2151,23 @@ class CompanionEngine:
         eff_ov = route_cfg.get('effort', 'follow')
         # Backward compat: fall back to legacy per-platform overrides when task route is all follow.
         if prov == 'follow' and model_ov == 'follow' and eff_ov == 'follow':
+            if mode == 'polish':
+                if source_platform == 'AGY':
+                    cat = self._agy_catalog()
+                    cat_ids = {str(m.get('id') or '') for m in cat}
+                    del cat_ids
+                    pick = s.model or ''
+                    fam, eff, label = locator.resolve_agy_model_effort(pick or s.model, pick or 'follow', 'low', cat)
+                    return 'AGY', (label or fam or pick or s.model), (eff or 'low')
+                if source_platform == 'Codex':
+                    cdx_profile = self._resolve_codex_profile(s)
+                    cat = self._codex_catalog(cdx_profile)
+                    cat_ids = {str(m.get('id') or '') for m in cat}
+                    del cat_ids
+                    pick = s.model or ''
+                    m, eff = locator.resolve_codex_model_effort(pick or s.model, pick or 'follow', 'low', cat)
+                    return 'Codex', (m or pick or s.model), (eff or 'low')
+                return source_platform, s.model, 'low'
             if source_platform == 'AGY':
                 fam, eff, label = locator.resolve_agy_model_effort(
                     s.model, self.agy_model, self.agy_effort, self._agy_catalog(),
@@ -1884,37 +2215,31 @@ class CompanionEngine:
             if plat_filter and (s.platform or '').lower() != plat_filter:
                 continue
             if group == 'consult':
+                for tk_ui, old_ctid in list(s.consult_threads.items()):
+                    meta = s.consult_meta.get(tk_ui)
+                    prov = meta[0] if isinstance(meta, tuple) and meta else ''
+                    self._schedule_close_tid(prov, old_ctid)
                 s.consult_threads.clear()
                 s.consult_meta.clear()
                 s.consult_cursors.clear()
                 continue
             for k in [k for k in s.route_tracks if k[0] == group]:
-                s.route_tracks.pop(k, None)
-            if group == 'main':
-                s.active_tid = None
-                s.active_turn_id = None
-                s.turn_turns = 0
-                s.turn_bytes = 0
-            elif group == 'draft':
-                s.draft_tid = None
-                s.draft_turn_id = None
-                s.draft_turns = 0
-                s.draft_bytes = 0
+                old_tr = s.route_tracks.pop(k, None)
+                if old_tr is not None:
+                    self._schedule_close_tid(old_tr.provider, old_tr.tid)
 
     def _invalidate_platform_threads(self, platform: str) -> None:
         plat = platform.lower()
         for s in self.slots.values():
             for k in [k for k in s.route_tracks if k[1].lower() == plat]:
-                s.route_tracks.pop(k, None)
+                old_tr = s.route_tracks.pop(k, None)
+                if old_tr is not None:
+                    self._schedule_close_tid(old_tr.provider, old_tr.tid)
             if (s.platform or '').lower() == plat:
-                s.active_tid = None
-                s.active_turn_id = None
-                s.turn_turns = 0
-                s.turn_bytes = 0
-                s.draft_tid = None
-                s.draft_turn_id = None
-                s.draft_turns = 0
-                s.draft_bytes = 0
+                for tk_ui, old_ctid in list(s.consult_threads.items()):
+                    meta = s.consult_meta.get(tk_ui)
+                    prov = meta[0] if isinstance(meta, tuple) and meta else ''
+                    self._schedule_close_tid(prov, old_ctid)
                 s.consult_threads.clear()
                 s.consult_meta.clear()
                 s.consult_cursors.clear()
@@ -1960,6 +2285,7 @@ class CompanionEngine:
         for sid, s in list(self.slots.items()):
             if not sid or not s.title:
                 continue
+            vis_ops, vis_ledger = self._user_visible_opinions_and_ledger(sid)
             sessions_out[sid] = {
                 'id': sid,
                 'platform': s.platform or '',
@@ -1968,7 +2294,8 @@ class CompanionEngine:
                 'thinking': s.active_ops > 0,
                 'turn_id': s.tail.turn_id or '',
                 'last_event': s.last_event or '',
-                'opinions': self.store.list_sorted(sid),
+                'opinions': vis_ops,
+                'opinion_ledger': vis_ledger,
                 'updated_at': round(time.time(), 3),
             }
         sig_payload = {
@@ -2034,7 +2361,6 @@ class CompanionEngine:
             cwd=found.get('cwd'),
             profile=found.get('profile'),
             record_path=found.get('path'),
-            focus_label='',
             auto_discovered=True,
         )
         self._check_file_stat(slot)
@@ -2088,6 +2414,13 @@ class CompanionEngine:
                     continue
                 if ev.get('found') and isinstance(ev.get('session'), dict):
                     rsess = dict(ev['session'])
+                    sid = str(rsess.get('id') or '')
+                    if isinstance(rsess.get('opinion_ledger'), list):
+                        self._mirror_ledger_entries[sid] = [
+                            dict(op) for op in rsess['opinion_ledger'] if isinstance(op, dict)
+                        ]
+                    elif sid and sid in self._mirror_ledger_entries:
+                        rsess['opinion_ledger'] = list(self._mirror_ledger_entries[sid])
                     self._mirror_view = {
                         'state': 'matched',
                         'host': host,
@@ -2097,19 +2430,47 @@ class CompanionEngine:
                     }
                     trace_log.log_event(
                         'core', 'binding', 'mirror_synced',
-                        session_id=str(rsess.get('id') or ''),
+                        session_id=sid,
                         turn_id=str(rsess.get('turn_id') or ''),
                         data={
                             'host': host,
                             'title': str(rsess.get('title') or cur_title),
                             'opinions': len(rsess.get('opinions') or []),
-                            'focus': str(rsess.get('focus_label') or '')[:80],
+                            'focus': str(rsess.get('focus_label') or ''),
                         },
                     )
                     changed = True
                 else:
                     self._mirror_view = {'state': 'not_found', 'host': host, 'platform': cur_plat, 'query_title': cur_title, 'session': None}
                     changed = True
+            elif kind == 'ledger':
+                q_title = str(ev.get('query_title') or '').strip()
+                if q_title and q_title != cur_title:
+                    continue
+                sid = str(ev.get('session_id') or '').strip()
+                l_hash = str(ev.get('ledger_hash') or '')
+                c_idx = int(ev.get('chunk_idx') or 0)
+                c_total = int(ev.get('chunk_total') or 0)
+                raw_entries = ev.get('entries')
+                if not sid or c_total <= 0 or not isinstance(raw_entries, list):
+                    continue
+                chunk_key = f'{sid}:{l_hash}'
+                bucket = self._mirror_ledger_chunks.setdefault(chunk_key, {})
+                bucket[c_idx] = [dict(op) for op in raw_entries if isinstance(op, dict)]
+                if len(bucket) >= c_total and all(i in bucket for i in range(c_total)):
+                    flat: list[dict] = []
+                    for i in range(c_total):
+                        flat.extend(bucket[i])
+                    self._mirror_ledger_chunks.pop(chunk_key, None)
+                    self._mirror_ledger_entries[sid] = flat
+                    if (
+                        isinstance(self._mirror_view, dict)
+                        and self._mirror_view.get('state') == 'matched'
+                        and isinstance(self._mirror_view.get('session'), dict)
+                        and str(self._mirror_view['session'].get('id') or '') == sid
+                    ):
+                        self._mirror_view['session']['opinion_ledger'] = list(flat)
+                        changed = True
         if changed:
             self.emit(self.snapshot_state())
         return changed
@@ -2124,10 +2485,15 @@ class CompanionEngine:
         mirror_view = None if self.session.get('bound') else self._mirror_view
         if isinstance(mirror_view, dict) and mirror_view.get('state') == 'matched' and isinstance(mirror_view.get('session'), dict):
             rsess = mirror_view['session']
+            rsess_id = str(rsess.get('id') or '')
             rhost = str(mirror_view.get('host') or '对端')
             rfocus = str(rsess.get('focus_label') or '').strip()
+            mslot = self._mirror_slots.get(rsess_id)
+            if rsess_id and rsess_id not in self._loaded_disc_cids:
+                self._load_discussions_if_needed(rsess_id, mslot or self._default_slot)
+            mdisc = self.discussions.get(rsess_id, {})
             eff_session = {
-                'id': str(rsess.get('id') or ''),
+                'id': rsess_id,
                 'title': str(rsess.get('title') or self.session.get('title') or ''),
                 'platform': str(rsess.get('platform') or self.session.get('platform') or 'AGY'),
                 'bound': True,
@@ -2135,16 +2501,21 @@ class CompanionEngine:
                 'remote_host': rhost,
             }
             eff_focus = f'远端镜像 · {rfocus}' if rfocus else f'远端镜像 · {rhost} 正在观察'
-            eff_thinking = bool(rsess.get('thinking'))
-            opinions = list(rsess.get('opinions') or [])
+            eff_thinking = bool(rsess.get('thinking')) or (mslot.active_ops > 0 if mslot is not None else False)
+            opinions = [o for o in (rsess.get('opinions') or []) if self._is_user_visible_card(o)]
+            ledger_src = rsess if isinstance(rsess.get('opinion_ledger'), list) else {
+                **rsess, 'opinion_ledger': self._mirror_ledger_entries.get(rsess_id, [])
+            }
+            opinion_ledger = list(remote_mirror.expand_wire_session(ledger_src).get('opinion_ledger') or [])
             eff_turn_id = str(rsess.get('turn_id') or '')
             eff_last_event = str(rsess.get('last_event') or '')
-            eff_discussions: list[dict] = []
+            eff_discussions = [{'thread_id': k, 'messages': v} for k, v in mdisc.items()]
         else:
             eff_session = self.session
             eff_thinking = slot.active_ops > 0
-            opinions = self.store.list_sorted(cid)
             eff_turn_id = slot.tail.turn_id if self.session.get('bound') else ''
+            opinions, raw_vis_ledger = self._user_visible_opinions_and_ledger(cid, current_turn_id=eff_turn_id)
+            opinion_ledger = raw_vis_ledger if self.session.get('bound') else []
             eff_last_event = slot.last_event
             eff_discussions = [{'thread_id': k, 'messages': v} for k, v in disc.items()]
             eff_focus = slot.focus_label
@@ -2157,11 +2528,24 @@ class CompanionEngine:
                     eff_focus = f'远端镜像 · {mhost} 暂未找到该会话'
                 elif mstate == 'unavailable':
                     eff_focus = '非本机会话（对端离线或未启 UU 远程）'
-        primary_sug = next((o.get('suggested_append', '') for o in opinions if o.get('can_adopt') and o.get('suggested_append')), '')
         bg_risks = self._collect_background_risks(cid)
         bg_risk = bool(bg_risks)
         self._last_emitted_bg_risk = bg_risk
         self._last_emitted_bg_sig = self._background_risk_sig(cid)
+        window_fleet = self._collect_window_fleet(cid)
+        self._last_emitted_fleet_sig = tuple(
+            (
+                w['session_id'],
+                w['is_fg'],
+                w['state'],
+                w['main_running'],
+                w['consec_errors'],
+                w['risk_count'],
+                w['unread_risk'],
+                w['title'][:24],
+            )
+            for w in window_fleet
+        )
         eff_model, eff_effort = self._effective_model_effort(slot)
         effective_routes = {}
         for m in TASK_ROUTE_MODES:
@@ -2176,9 +2560,9 @@ class CompanionEngine:
                 'focus_label': eff_focus,
                 'thinking': eff_thinking,
                 'editor_has_text': bool(slot.last_editor_text.strip()),
-                'ghost_eligible': bool(primary_sug) and _is_ghost_eligible(slot.last_editor_text, self._ime_composing, primary_sug),
                 'background_risk': bg_risk,
                 'background_risks': bg_risks,
+                'window_fleet': window_fleet,
                 'ime_composing': self._ime_composing,
                 'mention_active': slot.mention_active,
                 'current_turn_id': eff_turn_id,
@@ -2195,6 +2579,8 @@ class CompanionEngine:
                     'codex_effort': self.codex_effort,
                     'codex_account': self._codex_account_snapshot(slot),
                     'account_pools': self._account_pools_snapshot(slot),
+                    'cli_paths': dict(self._cli_paths),
+                    'agy_accounts_root': self._agy_accounts_root,
                     'effective_model': eff_model or '',
                     'effective_effort': eff_effort or 'follow',
                 },
@@ -2206,13 +2592,14 @@ class CompanionEngine:
             },
             'last_event': eff_last_event,
             'opinions': opinions,
+            'opinion_ledger': opinion_ledger,
             'discussions': eff_discussions,
         }
 
-    def should_rotate_thread(self, turn_id: str, slot: SessionSlot | None = None, provider: str | None = None) -> bool:
-        s = slot or self._slot()
+    @staticmethod
+    def _track_needs_rotate(track: ThreadTrack, provider: str | None = None) -> bool:
         limit = _max_delta_turns(provider)
-        return s.active_tid is None or s.turn_turns >= limit or s.turn_bytes >= MAX_THREAD_BYTES
+        return track.tid is None or track.turns >= limit or track.bytes >= MAX_THREAD_BYTES
 
     def handle_control(self, msg: dict) -> None:
         cid = self._conv_id()
@@ -2419,18 +2806,34 @@ class CompanionEngine:
                 ):
                     if aid in self.custom_channels:
                         old_ch = self.custom_channels.pop(aid)
+                        self._closing_channels.append(old_ch)
                         try:
-                            asyncio.get_running_loop().create_task(old_ch.close())
+                            loop = asyncio.get_running_loop()
                         except RuntimeError:
-                            pass
+                            if hasattr(old_ch, 'work_dir'):
+                                from channels import _cleanup_tempdir
+                                _cleanup_tempdir(old_ch.work_dir)
+                            if old_ch in self._closing_channels:
+                                self._closing_channels.remove(old_ch)
+                        else:
+                            async def _close_and_drop(target_ch=old_ch) -> None:
+                                await target_ch.close()
+                                if target_ch in self._closing_channels:
+                                    self._closing_channels.remove(target_ch)
+                            t = loop.create_task(_close_and_drop())
+                            self._bg_tasks.add(t)
+                            t.add_done_callback(lambda done: (self._bg_tasks.discard(done), None if done.cancelled() else done.exception()))
                     if old_c is not None:
                         custom_apis_changed.append(aid)
                         prov_key = f'Custom:{aid}'.lower()
                         for s in self.slots.values():
                             for k in [k for k in s.route_tracks if k[1].lower() == prov_key]:
-                                s.route_tracks.pop(k, None)
+                                old_tr = s.route_tracks.pop(k, None)
+                                if old_tr is not None:
+                                    self._schedule_close_tid(old_tr.provider, old_tr.tid)
                             for tk in [tk for tk, meta in s.consult_meta.items() if meta and meta[0].lower() == prov_key]:
-                                s.consult_threads.pop(tk, None)
+                                old_ctid = s.consult_threads.pop(tk, None)
+                                self._schedule_close_tid(f'Custom:{aid}', old_ctid)
                                 s.consult_meta.pop(tk, None)
                                 s.consult_cursors.pop(tk, None)
             self.custom_apis = new_apis
@@ -2456,8 +2859,7 @@ class CompanionEngine:
                             target_changed = (new_cfg['provider'], new_cfg['model']) != (old_cfg['provider'], old_cfg['model'])
                             self.task_routes[bucket_plat][mode] = new_cfg
                             if target_changed:
-                                grp = 'main' if mode in ('realtime', 'handin') else mode
-                                changed_targets.add((bucket_plat, grp))
+                                changed_targets.add((bucket_plat, mode))
             else:
                 # Backward compat: legacy flat {realtime, handin, draft, consult} format
                 active_plat = self._normalize_provider(plat)
@@ -2477,16 +2879,13 @@ class CompanionEngine:
                             target_changed = (new_cfg['provider'], new_cfg['model']) != (old_cfg['provider'], old_cfg['model'])
                             self.task_routes[bucket_plat][mode] = dict(new_cfg)
                             if target_changed:
-                                grp = 'main' if mode in ('realtime', 'handin') else mode
-                                changed_targets.add((bucket_plat, grp))
+                                changed_targets.add((bucket_plat, mode))
             route_groups_reset = sorted(f'{bp}:{grp}' for bp, grp in changed_targets)
             for bp, grp in changed_targets:
                 self._invalidate_route_group(grp, source_platform=bp)
         dismiss_oid = msg.get('dismiss_opinion_id')
         if dismiss_oid:
             if self.store.dismiss(cid, dismiss_oid):
-                for ck in [k for k in self._nudge_cooldown if k[0] == cid and k[2] == dismiss_oid]:
-                    self._nudge_cooldown.pop(ck, None)
                 removed = nudge_hook.remove_nudge(cid, dismiss_oid, nudge_dir=self.nudge_dir, platform=plat)
                 trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid, opinion_id=str(dismiss_oid), data={'reason': 'dismiss', 'removed_from_queue': removed, 'platform': plat})
                 slot.last_event = {
@@ -2509,7 +2908,25 @@ class CompanionEngine:
                     r['request_id'] = req_id
                 return r
             if self._is_remote_mirror_active():
-                self.emit(_clear_rcpt(req_sid, False, '当前为远端只读镜像，暂不支持清空讨论', 'remote_mirror'))
+                m_sid = str((self._mirror_view.get('session') or {}).get('id') or '').strip()
+                if not m_sid:
+                    self.emit(_clear_rcpt(req_sid, False, '远端镜像会话缺少标识，无法清空本地讨论', 'unbound'))
+                else:
+                    ok, err, _ = self.clear_session_discussions(m_sid)
+                    ms = self._mirror_slots.get(m_sid)
+                    if ok and ms is not None:
+                        ms.disc_gen += 1
+                        for tk_ui, old_ctid in list(ms.consult_threads.items()):
+                            meta = ms.consult_meta.get(tk_ui)
+                            prov = meta[0] if isinstance(meta, tuple) and meta else ''
+                            self._schedule_close_tid(prov, old_ctid)
+                        ms.consult_threads.clear()
+                        ms.consult_meta.clear()
+                        ms.consult_cursors.clear()
+                    if not ok:
+                        self.emit(_clear_rcpt(m_sid, False, f'清空本地讨论存档失败：{err}', 'delete_failed'))
+                    else:
+                        self.emit(_clear_rcpt(m_sid, True, '已清空本会话讨论'))
             elif not bound_cid:
                 self.emit(_clear_rcpt(req_sid, False, '当前未绑定会话，无法清空讨论', 'unbound'))
             elif req_sid and req_sid != bound_cid:
@@ -2614,7 +3031,10 @@ class CompanionEngine:
             return
         rid = uuid.uuid4().hex[:12]
         self.receipts[rid] = oid
-        nudge_hook.remove_nudge(cid, oid, nudge_dir=self.nudge_dir, platform=slot.platform)
+        if len(self.receipts) > 512:
+            self.receipts.pop(next(iter(self.receipts)), None)
+        if not self._is_remote_mirror_active():
+            nudge_hook.remove_nudge(cid, oid, nudge_dir=self.nudge_dir, platform=slot.platform)
         trace_log.log_event('core', 'adopt', 'adopt_dispatched', session_id=cid, opinion_id=oid, data={'receipt_id': rid, 'mode': mode, 'source': 'opinion', 'text_len': len(phrasing), 'client_req_id': client_req_id})
         exec_msg: dict = {
             'type': 'exec_adopt', 'session_id': cid, 'receipt_id': rid,
@@ -2625,15 +3045,6 @@ class CompanionEngine:
         if origin_click is not None:
             exec_msg['origin_click'] = origin_click
         self.emit(exec_msg)
-
-    def handle_complete_accept(self, msg: dict) -> None:
-        cid = self._conv_id()
-        trace_log.log_event('core', 'completion', 'complete_accept_removed', session_id=cid)
-        self.emit({
-            'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
-            'action': 'adopt', 'ok': False, 'can_undo': False, 'source': 'completion',
-            'reason': 'completion_removed', 'message': '自动补写已下线',
-        })
 
     def handle_review_draft(self, msg: dict) -> None:
         cid = self._conv_id()
@@ -2668,38 +3079,297 @@ class CompanionEngine:
             })
             return
         draft = slot.last_editor_text
-        if not draft.strip():
-            self.emit({
-                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
-                'action': 'review_draft', 'ok': False, 'can_undo': False,
-                'reason': 'empty_draft', 'message': '当前输入框为空，暂无草稿可审阅',
-            })
-            return
         slot.last_activity_at = time.monotonic()
+        draft_busy = self._mode_running(slot, 'draft')
         trace_log.log_event(
             'core', 'observe', 'review_draft_triggered',
             session_id=cid, turn_id=slot.tail.turn_id,
-            data={'draft_len': len(draft), 'queued': slot.obs_running},
+            data={'draft_len': len(draft), 'queued': draft_busy, 'empty_draft': not draft.strip()},
         )
-        if slot.obs_running:
+        if draft_busy:
             slot.editor_dirty = True
             slot.obs_dirty = True
             slot.dirty_since = 0.0
             self.emit({
                 'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
                 'action': 'review_draft', 'ok': True, 'can_undo': False,
-                'reason': 'queued', 'message': '已排队，当前核对完成后立刻审阅草稿',
+                'reason': 'queued', 'message': '已排队，当前思路完成后立刻更新',
             })
             return
         slot.editor_dirty = False
         slot.obs_dirty = False
         slot.dirty_since = 0.0
-        self._spawn_observe(draft, slot=slot, origin='draft')
+        self._spawn_observe(draft if draft.strip() else None, slot=slot, origin='draft', force=True)
         self.emit({
             'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
             'action': 'review_draft', 'ok': True, 'can_undo': False,
-            'reason': 'started', 'message': '正在审阅当前草稿',
+            'reason': 'started', 'message': '正在生成思路建议',
         })
+
+    @staticmethod
+    def _parse_polish_output(raw: str) -> tuple[str, str, str]:
+        """Parse polisher output strictly into (status, misread, rewritten).
+
+        Manual polish never skips: empty output returns 'empty', and only a present
+        `---PHRASING---` with non-empty rewritten text is allowed to auto-append.
+        """
+        txt = (raw or '').strip()
+        if not txt:
+            return 'empty', '', ''
+        m = re.search(r'(?m)^-{2,}\s*PHRASING\s*-{2,}\s*$', txt, re.I)
+        if not m:
+            return 'invalid', '', ''
+        before = txt[:m.start()].strip()
+        after = txt[m.end():].strip()
+        if not after:
+            return 'invalid', '', ''
+        misread_lines = [ln.strip() for ln in before.splitlines() if ln.strip()]
+        misread = misread_lines[0] if misread_lines else ''
+        return 'rewrite', misread[:160], after
+
+    def handle_polish_draft(self, msg: dict) -> None:
+        cid = self._conv_id()
+        slot = self._slot()
+        req_id = str(msg.get('request_id') or '').strip() or uuid.uuid4().hex[:12]
+
+        def _rcpt(ok_val: bool, reason_val: str, message_val: str, *, session_id: str = cid) -> None:
+            r: dict = {
+                'type': 'receipt', 'session_id': session_id, 'receipt_id': '', 'opinion_id': '',
+                'action': 'polish_draft', 'ok': ok_val, 'can_undo': False,
+                'reason': reason_val, 'message': message_val, 'request_id': req_id,
+            }
+            self.emit(r)
+
+        if self._is_remote_mirror_active():
+            m_sid = str(((self._mirror_view or {}).get('session') or {}).get('id') or '')
+            _rcpt(False, 'remote_mirror', '当前为远端只读镜像，暂不支持润色', session_id=m_sid)
+            return
+        if not self.session.get('bound') or cid == 'unbound':
+            _rcpt(False, 'unbound', '请先切到 Codex 或 AGY 对话后再润色原话')
+            return
+        if self.paused:
+            _rcpt(False, 'paused', '另想当前已暂停，恢复后再润色原话')
+            return
+        if slot.mention_active:
+            _rcpt(False, 'mention_active', '当前正在直接向另想提问，无需润色')
+            return
+        draft = slot.last_editor_text
+        if not draft.strip():
+            _rcpt(False, 'empty_draft', '输入框为空，暂无可润色内容')
+            return
+        slot.last_activity_at = time.monotonic()
+        if slot.polish_task is not None and not slot.polish_task.done():
+            slot.polish_task.cancel()
+        slot.polish_req_id = req_id
+        _rcpt(True, 'started', '正在理清原话…')
+        task = asyncio.create_task(self._run_polish(slot.session_gen, draft, req_id, slot=slot))
+        slot.polish_task = task
+
+        def _finish(t: asyncio.Task) -> None:
+            if slot.polish_task is t:
+                slot.polish_task = None
+            if not t.cancelled() and (exc := t.exception()) is not None:
+                trace_log.log_event(
+                    'core', 'polish', 'polish_error',
+                    session_id=cid, turn_id=slot.tail.turn_id,
+                    data={'request_id': req_id, **_log_error_fields(exc)},
+                )
+
+        task.add_done_callback(_finish)
+
+    async def _run_polish(self, gen: int, draft_at_start: str, req_id: str, *, slot: SessionSlot | None = None) -> None:
+        s = slot or self._slot()
+        cid = s.session_id or self._conv_id()
+        source_platform = s.platform or self.session.get('platform', '')
+        turn_id = s.tail.turn_id
+        start_branch_epoch = s.branch_epoch
+
+        def _emit_polish(ok_val: bool, reason_val: str, message_val: str) -> None:
+            if s.polish_req_id != req_id or gen != s.session_gen:
+                return
+            self.emit({
+                'type': 'receipt', 'session_id': cid, 'receipt_id': '', 'opinion_id': '',
+                'action': 'polish_draft', 'ok': ok_val, 'can_undo': False,
+                'reason': reason_val, 'message': message_val, 'request_id': req_id,
+            })
+
+        exec_provider, model, effort = self._resolve_task_route('polish', s)
+        is_custom_exec = self._is_custom_provider(exec_provider)
+        if is_custom_exec:
+            custom_cfg = self.custom_apis.get(self._custom_api_id(exec_provider))
+            if not custom_cfg or not custom_cfg.get('base_url'):
+                _emit_polish(False, 'custom_api_missing', '未配置有效的第三方接口')
+                return
+        if not cid or cid == 'unbound' or not model or source_platform not in ('Codex', 'AGY') or (exec_provider not in ('Codex', 'AGY') and not is_custom_exec):
+            _emit_polish(False, 'unbound', '当前无可用润色模型')
+            return
+        pool_plat = self._pool_platform(exec_provider)
+        primary_custom_id = self._custom_api_id(exec_provider) if pool_plat == 'Custom' else ''
+        locked_acc: str | None = (
+            self._resolve_account(
+                pool_plat, s, primary_id=primary_custom_id,
+                required_model=str(model or '') if pool_plat == 'Custom' else '',
+            )
+            if pool_plat else None
+        )
+        locked_cdx_profile: str | None = locked_acc if pool_plat == 'Codex' else None
+        locked_agy_profile: str | None = (locked_acc or 'default') if pool_plat == 'AGY' else None
+        locked_custom_id: str = str(locked_acc or '') if pool_plat == 'Custom' else ''
+        if pool_plat == 'Custom' and locked_custom_id:
+            exec_provider = f'Custom:{locked_custom_id}'
+        tried_accounts: set[str] = set()
+        if pool_plat and self.account_pools[pool_plat]['mode'] == 'rotate' and locked_acc is None:
+            reason = self._pool_unavailable_reason(pool_plat, str(model or '') if pool_plat == 'Custom' else '')
+            _emit_polish(False, 'pool_exhausted', f'润色暂未完成：{reason}')
+            return
+
+        snap, facts = self._packet_context(s, cid, source_platform)
+
+        def _prepare(prof_p: str | None, agy_p: str | None, ep_p: str):
+            tr_obj, rot, _max_dt = self._resolve_observe_track(
+                s, mode='polish', exec_provider=ep_p, model=model,
+                source_platform=source_platform, codex_profile=prof_p, agy_profile=agy_p,
+            )
+            pkt_txt, st_sc, _ = self._build_observe_packet(
+                s=s, cid=cid, snap=snap, mode='polish', rotate=rot,
+                turn_id=turn_id, facts=facts, active_ops=[], all_disc=[], new_disc=[],
+                editor_text=draft_at_start, runtime_tail='', force_delta=True,
+                subagent_summary='', track_surge_cursor=tr_obj.surge_cursor,
+            )
+            return tr_obj, rot, pkt_txt, st_sc
+
+        track, rotate, pkt, staged_sc = _prepare(locked_cdx_profile, locked_agy_profile, exec_provider)
+        if not pkt.strip():
+            _emit_polish(False, 'empty_packet', '输入框为空，暂无可润色内容')
+            return
+        t0 = time.perf_counter()
+        trace_log.log_event(
+            'core', 'polish', 'polish_start',
+            session_id=cid, turn_id=turn_id,
+            data={
+                'request_id': req_id, 'exec_provider': exec_provider, 'model': model,
+                'effort': effort or 'follow', 'rotate': rotate,
+                'draft_len': len(draft_at_start), 'packet_len': len(pkt),
+            },
+        )
+        try:
+            while True:
+                ch = None
+                chunks: list[str] = []
+                ttft_s: float | None = None
+
+                def _on_delta(chunk: str) -> None:
+                    nonlocal ttft_s
+                    if ttft_s is None and chunk.strip():
+                        ttft_s = time.perf_counter() - t0
+                    chunks.append(chunk)
+
+                try:
+                    ch = await self._prepare_observe_channel(
+                        gen, s, track, exec_provider=exec_provider, rotate=rotate,
+                        model=model, effort=effort, obs_contract=POLISH_CONTRACT,
+                        turn_id=turn_id, codex_profile=locked_cdx_profile, agy_profile=locked_agy_profile,
+                    )
+                    if ch is None:
+                        _emit_polish(False, 'channel_unavailable', '润色通道暂不可用')
+                        return
+                    turn_res = await self._invoke_observe_channel(
+                        track, ch=ch, model=model, text_in=pkt, on_delta=_on_delta, images=[], effort=effort,
+                    )
+                    if gen != s.session_gen or s.polish_req_id != req_id:
+                        return
+                    tr = turn_res if isinstance(turn_res, dict) else {}
+                    rolled_back = (s.branch_epoch != start_branch_epoch)
+                    if not rolled_back:
+                        track.surge_cursor.commit(staged_sc)
+                        track.turns += 1
+                        track.bytes += len(pkt.encode('utf-8'))
+                        track.turn_id = turn_id
+                    raw_out = str(tr['text']) if 'text' in tr and tr['text'] is not None else ''.join(chunks)
+                    status, misread, rewritten = self._parse_polish_output(raw_out)
+                    total_ms = round((time.perf_counter() - t0) * 1000, 1)
+                    ttft_ms = round((ttft_s * 1000), 1) if ttft_s is not None else total_ms
+                    tool_cnt = int(tr.get('tool_call_count') or 0)
+                    trace_log.log_event(
+                        'core', 'polish', 'polish_done',
+                        session_id=cid, turn_id=turn_id,
+                        data={
+                            'request_id': req_id, 'exec_provider': exec_provider, 'model': model,
+                            'effort': effort or 'follow', 'status': status,
+                            'draft_len': len(draft_at_start), 'rewritten_len': len(rewritten),
+                            'ttft_ms': ttft_ms, 'total_ms': total_ms, 'tool_call_count': tool_cnt,
+                        },
+                    )
+                    if rolled_back or not self._is_fg(cid):
+                        _emit_polish(False, 'session_changed', '会话已变化，未自动追加')
+                        return
+                    if s.last_editor_text != draft_at_start:
+                        _emit_polish(False, 'draft_changed', '草稿已继续编辑，未自动追加')
+                        return
+                    if status == 'empty':
+                        _emit_polish(False, 'empty_response', '润色结果为空，未自动追加，请重试')
+                        return
+                    if status != 'rewrite' or not rewritten.strip():
+                        _emit_polish(False, 'invalid_format', '润色结果格式异常，未自动追加，请重试')
+                        return
+                    rid = uuid.uuid4().hex[:12]
+                    self.receipts[rid] = ''
+                    if len(self.receipts) > 512:
+                        self.receipts.pop(next(iter(self.receipts)), None)
+                    _emit_polish(True, 'appending', misread or '已生成完整改写，正在追加')
+                    self.emit({
+                        'type': 'exec_adopt', 'session_id': cid, 'receipt_id': rid,
+                        'opinion_id': '', 'revision': '', 'text': rewritten,
+                        'mode': 'append', 'source': 'polish',
+                        'expected_draft_text': draft_at_start,
+                        'client_req_id': req_id,
+                    })
+                    return
+                except Exception as e:
+                    if (
+                        gen == s.session_gen
+                        and pool_plat
+                        and self.account_pools[pool_plat]['mode'] == 'rotate'
+                        and _is_quota_or_rate_limit_error(e, exec_provider)
+                    ):
+                        cur_acc = locked_cdx_profile if pool_plat == 'Codex' else (locked_agy_profile if pool_plat == 'AGY' else locked_custom_id)
+                        cd_dur = _cooldown_seconds_for_error(e, exec_provider, self.codex_cooldown_s)
+                        cooled = self._mark_account_cooldown(pool_plat, cur_acc, duration_s=cd_dur)
+                        tried_accounts.add(cooled)
+                        await self._reset_channel(exec_provider, codex_profile=locked_cdx_profile, agy_profile=locked_agy_profile, expected_ch=ch)
+                        self._reset_track(track, tid=None, turn_id='')
+                        next_acc = self._resolve_account(
+                            pool_plat, s, primary_id=primary_custom_id, exclude=tried_accounts,
+                            required_model=str(model or '') if pool_plat == 'Custom' else '',
+                        )
+                        if next_acc:
+                            if pool_plat == 'Codex':
+                                locked_cdx_profile = next_acc
+                            elif pool_plat == 'AGY':
+                                locked_agy_profile = next_acc
+                            else:
+                                locked_custom_id = next_acc
+                                exec_provider = f'Custom:{next_acc}'
+                            track, rotate, pkt, staged_sc = _prepare(locked_cdx_profile, locked_agy_profile, exec_provider)
+                            continue
+                        reason = self._pool_unavailable_reason(pool_plat, str(model or '') if pool_plat == 'Custom' else '')
+                        _emit_polish(False, 'pool_exhausted', f'润色暂未完成：{reason}')
+                        return
+                    raise
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            label, reset_thread, reset_channel = _classify_channel_error(e, provider=exec_provider)
+            trace_log.log_event(
+                'core', 'polish', 'polish_error',
+                session_id=cid, turn_id=turn_id,
+                data={'request_id': req_id, 'exec_provider': exec_provider, **_log_error_fields(e, provider=exec_provider, label=label)},
+            )
+            if reset_thread:
+                self._reset_track(track, tid=None, turn_id='')
+            if reset_channel:
+                await self._reset_channel(exec_provider, locked_cdx_profile, locked_agy_profile)
+            _emit_polish(False, 'error', f'润色暂未完成：{label}')
 
     def handle_undo(self, msg: dict) -> None:
         rid = str(msg.get('receipt_id') or '')
@@ -2720,83 +3390,70 @@ class CompanionEngine:
 
     def maybe_nudge(self, conv_id: str, turn_id: str, rec: dict, should_nudge: bool, main_active: bool,
                     *, skip_reason: str = '', trace_id: str = '', origin: str = 'main', platform: str = '',
+                    source_track: str = '',
                     enqueued_tool_count: int | None = None, observe_elapsed_ms: float | None = None,
                     tools_advanced_during_observe: int | None = None) -> bool:
         oid = str((rec or {}).get('opinion_id') or '')
         rev = str((rec or {}).get('revision') or '')
         level = 'hard' if (rec or {}).get('priority') == 'risk' else 'soft'
         summary = str((rec or {}).get('summary') or '')
-        evidence = str((rec or {}).get('body') or '')[:600]
+        evidence = str((rec or {}).get('body') or '')
+        eff_track = nudge_hook.norm_source_track(source_track or (rec or {}).get('source_track'))
+        track_kv = {'source_track': eff_track} if eff_track else {}
         if self.quiet:
             trace_log.log_event(
                 'core', 'nudge', 'nudge_decision',
                 session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
-                data={'result': 'skipped_quiet', 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence, 'evicted': []},
+                data={'result': 'skipped_quiet', 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence, 'evicted': [], **track_kv},
             )
             return False
         if not main_active or not rec:
             trace_log.log_event(
                 'core', 'nudge', 'nudge_decision',
                 session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
-                data={'result': skip_reason or 'skipped_not_in_progress', 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence, 'evicted': []},
-            )
-            return False
-        cur_fp = nudge_hook._item_fp(oid, level, summary, evidence)
-        cd_key = (conv_id, turn_id, oid)
-        prev_cd = self._nudge_cooldown.get(cd_key)
-        now_cd = time.monotonic()
-        if (
-            prev_cd is not None
-            and prev_cd[2] != cur_fp
-            and (now_cd - prev_cd[0]) < NUDGE_COOLDOWN_S
-            and not (prev_cd[1] == 'soft' and level == 'hard')
-        ):
-            trace_log.log_event(
-                'core', 'nudge', 'nudge_decision',
-                session_id=conv_id, turn_id=turn_id, opinion_id=oid, trace_id=trace_id,
-                data={
-                    'result': 'skipped_cooldown', 'origin': origin, 'level': level,
-                    'summary': summary, 'evidence': evidence, 'evicted': [],
-                    'cooldown_elapsed_s': round(now_cd - prev_cd[0], 2),
-                },
+                data={'result': skip_reason or 'skipped_not_in_progress', 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence, 'evicted': [], **track_kv},
             )
             return False
         res = nudge_hook.write_nudge_detailed(
             conv_id, turn_id, oid, summary, evidence,
             nudge_dir=self.nudge_dir, level=level,
             revision=rev, platform=platform,
+            source_track=eff_track,
+            ref_id=str((rec or {}).get('ref_id') or ''),
             enqueued_tool_count=enqueued_tool_count,
             observe_elapsed_ms=observe_elapsed_ms,
         )
-        if res['ok'] and res['result'] in ('enqueued', 'updated_in_queue'):
-            self._nudge_cooldown[cd_key] = (now_cd, level, res['fp'])
-            if len(self._nudge_cooldown) > 256:
-                oldest_key = min(self._nudge_cooldown, key=lambda k: self._nudge_cooldown[k][0])
-                self._nudge_cooldown.pop(oldest_key, None)
+        if res['ok']:
+            rec['nudge_queued'] = True
         evicted_items = list(res.get('evicted_items') or ())
         status_changed = False
         for ei in evicted_items:
             e_oid = str(ei.get('opinion_id') or '')
             e_rev = str(ei.get('revision') or '')
             e_tid = str(ei.get('turn_id') or turn_id)
+            e_track = nudge_hook.norm_source_track(ei.get('source_track'))
+            e_track_kv = {'source_track': e_track} if e_track else {}
             if e_oid and e_rev and self.store.apply_nudge_status(conv_id, e_oid, e_rev, 'evicted', turn_id=e_tid):
                 status_changed = True
+                if (e_rec := self.store._items.get(conv_id, {}).get(e_oid)) is not None:
+                    e_rec.pop('nudge_queued', None)
                 trace_log.log_event(
                     'core', 'nudge', 'nudge_status_updated',
                     session_id=conv_id, turn_id=e_tid, opinion_id=e_oid,
-                    data={'revision': e_rev, 'phase': 'evicted', 'platform': platform},
+                    data={'revision': e_rev, 'phase': 'evicted', 'platform': platform, **e_track_kv},
                 )
             if e_oid:
                 trace_log.log_event(
                     'core', 'nudge', 'nudge_outcome',
                     session_id=conv_id, turn_id=e_tid, opinion_id=e_oid, trace_id=trace_id,
-                    data={'outcome': 'never_delivered', 'reason': 'evicted', 'revision': e_rev, 'platform': platform},
+                    data={'outcome': 'never_delivered', 'reason': 'evicted', 'revision': e_rev, 'platform': platform, **e_track_kv},
                 )
         if status_changed and self._is_fg(conv_id):
             self.emit(self.snapshot_state())
         ev_data = {
             'result': res['result'], 'origin': origin, 'level': level, 'summary': summary, 'evidence': evidence,
             'evicted': res['evicted'], 'queue_size': res['queue_size'], 'fp': res['fp'],
+            **track_kv,
         }
         if enqueued_tool_count is not None:
             ev_data['enqueued_tool_count'] = int(enqueued_tool_count)
@@ -2830,7 +3487,13 @@ class CompanionEngine:
             tid = str(it.get('turn_id') or '')
             if self.store.apply_nudge_status(cid, oid, rev, phase, turn_id=tid):
                 changed = True
-                rcpt_data: dict = {'revision': rev, 'phase': phase, 'platform': item_plat}
+                if (q_rec := self.store._items.get(cid, {}).get(oid)) is not None:
+                    q_rec.pop('nudge_queued', None)
+                src_track = nudge_hook.norm_source_track(
+                    it.get('source_track') or (self.store._items.get(cid, {}).get(oid) or {}).get('source_track')
+                )
+                track_kv = {'source_track': src_track} if src_track else {}
+                rcpt_data: dict = {'revision': rev, 'phase': phase, 'platform': item_plat, **track_kv}
                 if it.get('queue_wait_ms') is not None:
                     rcpt_data['queue_wait_ms'] = it['queue_wait_ms']
                 if it.get('enqueued_tool_count') is not None:
@@ -2846,6 +3509,7 @@ class CompanionEngine:
                         'level': str(it.get('level') or ''),
                         'revision': rev,
                         'turn_id': tid,
+                        'source_track': src_track,
                         'received': False,
                     }
                     if len(slot.sent_nudge_meta) > 64:
@@ -2854,7 +3518,7 @@ class CompanionEngine:
                     trace_log.log_event(
                         'core', 'nudge', 'nudge_outcome',
                         session_id=cid, turn_id=tid, opinion_id=oid,
-                        data={'outcome': 'never_delivered', 'reason': str(it.get('reason') or phase), 'phase': phase, 'revision': rev, 'platform': item_plat},
+                        data={'outcome': 'never_delivered', 'reason': str(it.get('reason') or phase), 'phase': phase, 'revision': rev, 'platform': item_plat, **track_kv},
                     )
                 trace_log.log_event(
                     'core', 'nudge', 'nudge_status_updated',
@@ -2868,7 +3532,7 @@ class CompanionEngine:
         return changed
 
     def _sync_nudge_progress(self, slot: SessionSlot) -> bool:
-        """Advance nudge_status to 'received' ONLY when a native receipt row confirms the opinion_id."""
+        """Advance nudge_status to 'received' ONLY when a native receipt row confirms the opinion_id (incremental scan)."""
         cid = slot.session_id
         if not cid or not slot.sent_nudge_meta:
             return False
@@ -2878,16 +3542,44 @@ class CompanionEngine:
         unreceived = {oid: meta for oid, meta in slot.sent_nudge_meta.items() if not meta.get('received')}
         if not unreceived:
             return False
-        snap = self._load_native_snapshot(slot, cid, platform)
-        if snap is None:
+        rec_p = Path(slot.record_path)
+        full_p = rec_p.with_name('transcript_full.jsonl')
+        scan_p = full_p if full_p.is_file() else rec_p
+        scan_key = str(scan_p)
+        try:
+            file_size = scan_p.stat().st_size
+        except OSError:
             return False
-        confirmed_ids: set[str] = set()
-        for ev in snap.events:
-            if ev.kind == '回执' and ev.detail.startswith('ids='):
-                for tok in ev.detail[4:].split(','):
-                    t = tok.strip()
-                    if t:
-                        confirmed_ids.add(t)
+        if slot._receipt_scan_path != scan_key or file_size < slot._receipt_scan_offset:
+            slot._receipt_scan_path = scan_key
+            slot._receipt_scan_offset = 0
+            slot._receipt_scan_ids.clear()
+        if file_size > slot._receipt_scan_offset:
+            try:
+                with scan_p.open('rb') as f:
+                    f.seek(slot._receipt_scan_offset)
+                    chunk = f.read()
+                last_nl = chunk.rfind(b'\n')
+                if last_nl >= 0:
+                    complete = chunk[: last_nl + 1]
+                    slot._receipt_scan_offset += len(complete)
+                    for raw_ln in complete.splitlines():
+                        if b'SecondLook' not in raw_ln:
+                            continue
+                        try:
+                            row = json.loads(raw_ln.decode('utf-8', errors='replace'))
+                        except ValueError:
+                            continue
+                        if not isinstance(row, dict) or row.get('type') != 'SYSTEM_MESSAGE':
+                            continue
+                        ev, _ = agy_native._parse_system_message(row, '', '', None, '', '', 0)
+                        if ev is not None and ev.kind == '回执':
+                            for tok in ev.receipt_ids:
+                                if tok:
+                                    slot._receipt_scan_ids.add(tok)
+            except OSError:
+                return False
+        confirmed_ids = slot._receipt_scan_ids
         if not confirmed_ids:
             return False
         changed = False
@@ -2899,10 +3591,11 @@ class CompanionEngine:
             meta['received'] = True
             if rev and self.store.apply_nudge_status(cid, oid, rev, 'received', turn_id=tid):
                 changed = True
+                m_track = nudge_hook.norm_source_track(meta.get('source_track'))
                 trace_log.log_event(
                     'core', 'nudge', 'nudge_status_updated',
                     session_id=cid, turn_id=tid, opinion_id=oid,
-                    data={'revision': rev, 'phase': 'received', 'platform': platform},
+                    data={'revision': rev, 'phase': 'received', 'platform': platform, **({'source_track': m_track} if m_track else {})},
                 )
         if changed:
             slot.last_activity_at = time.monotonic()
@@ -2923,6 +3616,11 @@ class CompanionEngine:
     def _tail_sig(self) -> tuple[int, int, int, int, int, int, int, int]:
         return self._tail_sig_for(self._slot().tail)
 
+    @staticmethod
+    def _mode_running(s: SessionSlot, mode: str) -> bool:
+        t = s.obs_tasks.get(mode)
+        return t is not None and not t.done()
+
     def _spawn_observe(
         self,
         editor_text: str | None,
@@ -2931,25 +3629,58 @@ class CompanionEngine:
         *,
         urgent: bool = False,
         since_last_realtime_s: float | None = None,
+        modes: tuple[str, ...] | None = None,
+        force: bool = False,
     ) -> None:
         s = slot or self._slot()
         cid = s.session_id or self._conv_id()
         platform = s.platform or self.session.get('platform', '')
         model = s.model or self.active_model
-        if s.obs_running:
-            trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'obs_running'})
-            return
         if self.paused:
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'paused'})
             return
         if not platform or not model:
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'unbound'})
             return
-        s.obs_running = True
-        s.obs_task = asyncio.create_task(self._run_observe(
-            s.session_gen, editor_text, slot=s, origin=origin,
-            urgent=urgent, since_last_realtime_s=since_last_realtime_s,
-        ))
+        is_exec = s.tail.in_progress and not s.mention_active
+        if modes is not None:
+            target_modes = modes
+        elif origin == 'draft' or (origin is None and (editor_text or '').strip()):
+            target_modes = ('draft',)
+        elif is_exec:
+            target_modes = ('realtime', 'handin')
+        else:
+            target_modes = ('handin',)
+        for m in target_modes:
+            if self._mode_running(s, m):
+                trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'obs_running', 'mode': m})
+                if is_exec and m == 'handin':
+                    s.handin_mid_dirty = True
+                if m == 'draft':
+                    s.draft_mid_dirty = True
+                continue
+            if m == 'draft':
+                s.draft_mid_dirty = False
+            m_origin = 'draft' if m == 'draft' else 'main'
+            m_editor = (
+                editor_text if editor_text is not None else (s.last_editor_text if s.last_editor_text.strip() else None)
+            ) if m == 'draft' else None
+            task = asyncio.create_task(self._run_observe(
+                s.session_gen, m_editor, slot=s, origin=m_origin,
+                urgent=urgent, since_last_realtime_s=since_last_realtime_s, mode=m, force=force,
+            ))
+            s.obs_tasks[m] = task
+
+            def _make_finish(mode_key: str):
+                def finish(t: asyncio.Task) -> None:
+                    if s.obs_tasks.get(mode_key) is t:
+                        s.obs_tasks.pop(mode_key, None)
+                    if not t.cancelled() and (exc := t.exception()) is not None:
+                        trace_log.log_event('core', 'observe', 'observe_error', session_id=cid, turn_id=s.tail.turn_id,
+                                            data={'mode': mode_key, **_log_error_fields(exc)})
+                return finish
+
+            task.add_done_callback(_make_finish(m))
 
     def _check_file_stat(self, slot: SessionSlot) -> bool:
         if not slot.record_path:
@@ -2961,6 +3692,145 @@ class CompanionEngine:
             return False
         if cur != slot.last_stat:
             slot.last_stat = cur
+            return True
+        return False
+
+    def _check_codex_db_stat(self, slot: SessionSlot) -> bool:
+        cid = slot.session_id
+        if not cid or cid == 'unbound':
+            return False
+        prof = str(slot.profile or '.codex').strip() or '.codex'
+        db_p = Path.home() / prof / 'thread_history_1.sqlite'
+        parts: list[tuple[str, int, int]] = []
+        for cand in (db_p, Path(str(db_p) + '-wal')):
+            try:
+                if cand.is_file():
+                    st = cand.stat()
+                    parts.append((cand.name, int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                continue
+        cur = tuple(parts) if parts else None
+        if cur is None:
+            return False
+        if slot._last_codex_db_stat is None:
+            slot._last_codex_db_stat = cur
+            return False
+        if cur != slot._last_codex_db_stat:
+            slot._last_codex_db_stat = cur
+            return True
+        return False
+
+    @staticmethod
+    def _draft_idea_sig(snap: surge_models.NativeSnapshot | None) -> tuple[int, int] | None:
+        if snap is None:
+            return None
+        idea_evs = [ev for ev in snap.events if ev.kind in surge_compiler._DRAFT_IDEA_KINDS]
+        return (len(idea_evs), idea_evs[-1].seq if idea_evs else 0)
+
+    def _handle_branch_rollback(
+        self,
+        slot: SessionSlot,
+        cid: str,
+        platform: str,
+        *,
+        prev_anchors: tuple[tuple[str, str], ...],
+        cur_anchors: tuple[tuple[str, str], ...],
+        keep_count: int,
+    ) -> None:
+        invalidated_tids = {tid for tid, _ in prev_anchors[keep_count:]}
+        slot.branch_epoch += 1
+        slot.last_draft_idea_sig = None
+        cur_task = asyncio.current_task()
+        for t in list(slot.obs_tasks.values()):
+            if t is not cur_task and not t.done():
+                t.cancel()
+        removed_oids = self.store.purge_turns(cid, invalidated_tids)
+        removed_set = set(removed_oids)
+        for oid in removed_oids:
+            slot.sent_nudge_meta.pop(oid, None)
+        if removed_set:
+            self._seen_risks = {
+                k for k in self._seen_risks
+                if not (k[0] == cid and k[1] in removed_set)
+            }
+        nudge_hook.purge_turns(
+            cid, invalidated_tids, nudge_dir=self.nudge_dir,
+            platform=platform, opinion_ids=removed_oids,
+        )
+        for tr in list(slot.route_tracks.values()):
+            if tr.tid:
+                self._schedule_close_tid(tr.provider, tr.tid)
+            self._reset_track(tr, tid=None, turn_id='')
+        for tk_ui, old_ctid in list(slot.consult_threads.items()):
+            meta = slot.consult_meta.get(tk_ui)
+            prov = meta[0] if isinstance(meta, tuple) and meta else ''
+            self._schedule_close_tid(prov, old_ctid)
+        slot.consult_threads.clear()
+        slot.consult_meta.clear()
+        slot.consult_cursors.clear()
+        slot.handin_pending = False
+        slot.handin_since = 0.0
+        slot.handin_done_sig = ('', -1, -1)
+        slot.handin_mid_dirty = False
+        slot.draft_mid_dirty = False
+        if slot.polish_task is not None and not slot.polish_task.done():
+            slot.polish_task.cancel()
+        slot.polish_task = None
+        slot.polish_req_id = ''
+        slot.last_realtime_done_at = 0.0
+        slot.focus_errors.clear()
+        slot._focus_text = ''
+        slot.native_cache.clear()
+        slot._receipt_scan_offset = 0
+        slot._receipt_scan_ids.clear()
+        trace_log.log_event(
+            'core', 'collector', 'branch_rollback_detected',
+            session_id=cid, turn_id=slot.tail.turn_id,
+            data={
+                'platform': platform,
+                'keep_count': keep_count,
+                'prev_turns': len(prev_anchors),
+                'cur_turns': len(cur_anchors),
+                'invalidated_turns': sorted(invalidated_tids),
+                'purged_opinions': removed_oids,
+                'branch_epoch': slot.branch_epoch,
+            },
+        )
+        if self._is_fg(cid):
+            self.emit(self.snapshot_state())
+
+    def _sync_branch_state(
+        self,
+        slot: SessionSlot,
+        cid: str,
+        platform: str,
+        snap: surge_models.NativeSnapshot | None = None,
+        *,
+        force_rollback: bool = False,
+    ) -> bool:
+        # Single source of truth: compare only native snap.turn_anchors (never mix incompatible fallback formats).
+        cur_anchors = snap.turn_anchors if (snap is not None and snap.turn_anchors) else ()
+        if not cur_anchors:
+            if not force_rollback or not slot.branch_anchors:
+                return False
+            prev_anchors = slot.branch_anchors
+            slot.branch_anchors = ()
+            self._handle_branch_rollback(
+                slot, cid, platform,
+                prev_anchors=prev_anchors, cur_anchors=(), keep_count=0,
+            )
+            return True
+        prev_anchors = slot.branch_anchors
+        rolled_back, keep_count = surge_models.detect_branch_rollback(prev_anchors, cur_anchors)
+        if force_rollback and not rolled_back and prev_anchors:
+            rolled_back = True
+            keep_count = min(len(prev_anchors), len(cur_anchors))
+        slot.branch_anchors = cur_anchors
+        if rolled_back:
+            self._handle_branch_rollback(
+                slot, cid, platform,
+                prev_anchors=prev_anchors, cur_anchors=cur_anchors, keep_count=keep_count,
+            )
             return True
         return False
 
@@ -2999,20 +3869,61 @@ class CompanionEngine:
             if not slot.record_path or platform not in ('Codex', 'AGY'):
                 continue
             file_changed = self._check_file_stat(slot)
+            codex_db_changed = (platform == 'Codex' and self._check_codex_db_stat(slot))
             if rcpt_changed or file_changed:
                 self._sync_nudge_progress(slot)
-            if file_changed:
-                before = self._tail_sig_for(slot.tail)
-                prev_tid = slot.tail.turn_id
-                prev_err_cnt = len(slot.tail.error_lines)
-                prev_in_progress = slot.tail.in_progress
-                prev_edit_idx = slot.tail.last_edit_idx
-                prev_tool_len = len(slot.tail.tool_events)
-                prev_tool_seq = slot.last_tool_update_seq
-                collector.tail_session(platform, slot.record_path, slot.tail)
+            did_rollback = False
+            snap_check: surge_models.NativeSnapshot | None = None
+            before = after = self._tail_sig_for(slot.tail)
+            prev_tid = slot.tail.turn_id
+            prev_err_cnt = len(slot.tail.error_lines)
+            prev_in_progress = slot.tail.in_progress
+            prev_edit_idx = slot.tail.last_edit_idx
+            prev_tool_len = len(slot.tail.tool_events)
+            cid_slot = slot.session_id or self._conv_id()
+            if file_changed or codex_db_changed:
+                prev_compaction_count = slot.tail.compaction_count
+                prev_rb_epoch = slot.tail.rollback_epoch
+                if file_changed:
+                    collector.tail_session(platform, slot.record_path, slot.tail)
+                if slot.tail.compaction_count > prev_compaction_count:
+                    slot.post_compaction_pending = True
                 slot.last_tool_update_seq = slot.tail._tool_update_seq
                 after = self._tail_sig_for(slot.tail)
-                cid_slot = slot.session_id or self._conv_id()
+                snap_check = self._load_native_snapshot(slot, cid_slot, platform)
+                did_rollback = self._sync_branch_state(
+                    slot, cid_slot, platform, snap_check,
+                    force_rollback=(slot.tail.rollback_epoch != prev_rb_epoch),
+                )
+                cur_idea_sig = self._draft_idea_sig(snap_check)
+                if did_rollback:
+                    slot.last_draft_idea_sig = cur_idea_sig
+                    slot.draft_mid_dirty = True
+                elif cur_idea_sig is not None and snap_check is not None:
+                    idea_changed = False
+                    if slot.last_draft_idea_sig is None:
+                        if before[0] == 0 or (snap_check.events and snap_check.events[-1].kind in surge_compiler._DRAFT_IDEA_KINDS):
+                            idea_changed = True
+                    elif cur_idea_sig != slot.last_draft_idea_sig:
+                        idea_changed = True
+                    slot.last_draft_idea_sig = cur_idea_sig
+                    if idea_changed:
+                        slot.draft_mid_dirty = True
+                if did_rollback and snap_check is not None and not file_changed:
+                    slot.tail.turn_id = snap_check.turn_id
+                    slot.tail.user_messages = [
+                        '\n'.join(v for _k, v in um.parts if v).strip()
+                        for um in snap_check.user_msgs
+                    ]
+                    after = self._tail_sig_for(slot.tail)
+                if did_rollback:
+                    slot.last_activity_at = now
+                    slot.main_dirty = True
+                    slot.dirty_high_signal = True
+                    slot.dirty_urgent = True
+                    self._mark_dirty(slot)
+            if file_changed:
+                stopped_now = False
                 cur_handin_sig = (slot.tail.turn_id, len(slot.tail.assistant_finals), slot.tail.last_edit_idx)
                 if slot.tail.in_progress:
                     slot.handin_pending = False
@@ -3032,25 +3943,16 @@ class CompanionEngine:
                             slot.handin_since = now
                 if slot.tail.turn_id != prev_tid:
                     slot.last_realtime_done_at = 0.0
-                    if slot.tail.turn_id and self.store.demote_stale_risks(cid_slot, slot.tail.turn_id):
-                        trace_log.log_event(
-                            'core', 'observe', 'stale_risks_demoted',
-                            session_id=cid_slot, turn_id=slot.tail.turn_id,
-                            data={'prev_turn_id': prev_tid},
-                        )
                     if self._is_fg(cid_slot):
                         self.emit(self.snapshot_state())
-                if (slot.active_turn_id is not None
-                        and slot.tail.turn_id != prev_tid
-                        and slot.tail.turn_id != slot.active_turn_id
-                        and slot.tail.in_progress):
-                    for ck in [k for k in self._nudge_cooldown if k[0] == cid_slot and k[1] != slot.tail.turn_id]:
-                        self._nudge_cooldown.pop(ck, None)
-                    nudge_hook.clear_session_nudges(cid_slot, nudge_dir=self.nudge_dir, platform=platform, keep_carryover=True)
-                    trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid_slot, turn_id=slot.tail.turn_id, data={'reason': 'new_turn', 'prev_turn_id': prev_tid, 'platform': platform})
                 if after != before or prev_in_progress != slot.tail.in_progress:
                     slot.last_activity_at = now
                     new_tools = slot.tail.tool_events[prev_tool_len:]
+                    if slot.tail.last_edit_idx > prev_edit_idx or any(
+                        any(k in (str(ev.get('name') or '') + ' ' + str(ev.get('summary') or '')).lower() for k in collector._EDIT_KEYWORDS)
+                        for ev in new_tools
+                    ):
+                        slot.last_edit_at = now
                     new_fail_idxs = list(slot.tail._dirty_fail_tool_idxs)
                     slot.tail._dirty_fail_tool_idxs.clear()
                     has_exec_fail = any(
@@ -3062,11 +3964,21 @@ class CompanionEngine:
                         str(ev.get('name') or '').strip().lower() in _FASTLANE_PLAN_TOOLS
                         for ev in new_tools
                     )
+                    has_post_action = (
+                        (after[2] > before[2])
+                        or (after[3] > before[3])
+                        or (after[4] > before[4])
+                    )
+                    compaction_fastlane = False
+                    if slot.post_compaction_pending and has_post_action:
+                        slot.post_compaction_pending = False
+                        compaction_fastlane = True
                     is_urgent = (
                         after[1] > before[1]
                         or not slot.tail.in_progress
                         or has_exec_fail
                         or has_plan_handoff
+                        or compaction_fastlane
                         or any(_is_structured_tool_failure(ev) or _is_high_risk_tool_event(ev) for ev in new_tools)
                     )
                     is_high_signal = (
@@ -3103,16 +4015,28 @@ class CompanionEngine:
                             'in_progress': slot.tail.in_progress,
                             'image_count': len(slot.tail.image_items),
                             'urgent': is_urgent,
+                            **({'compaction_fastlane': True} if compaction_fastlane else {}),
                         },
                     )
                     slot.main_dirty = True
+                    if (
+                        snap_check is None
+                        and (
+                            after[1] > before[1]
+                            or after[2] > before[2]
+                            or after[3] > before[3]
+                            or slot.tail.turn_id != prev_tid
+                            or (prev_in_progress and not slot.tail.in_progress)
+                        )
+                    ):
+                        slot.draft_mid_dirty = True
                     self._mark_dirty(slot)
-            cur_disc_total = len(self._flat_discussions(slot.session_id or self._conv_id()))
-            if cur_disc_total > slot.sent_disc_total:
-                if cur_disc_total > slot.seen_disc_total:
-                    slot.seen_disc_total = cur_disc_total
-                    slot.last_activity_at = now
+            cur_disc_total = len(self._effective_discussions(slot.session_id or self._conv_id()))
+            if slot.ask_inflight == 0 and cur_disc_total > max(slot.sent_disc_total, slot.seen_disc_total):
+                slot.seen_disc_total = cur_disc_total
+                slot.last_activity_at = now
                 slot.main_dirty = True
+                slot.draft_mid_dirty = True
                 slot.dirty_high_signal = True
                 slot.dirty_urgent = True
                 self._mark_dirty(slot)
@@ -3151,12 +4075,18 @@ class CompanionEngine:
             )
             handin_waiting = slot.handin_pending and (now - slot.handin_since < HANDIN_DEBOUNCE_S)
             handin_ready = slot.handin_pending and not handin_waiting
-            has_main_track = (slot.active_tid is not None) or any(
-                k[0] == 'main' and tr.tid is not None for k, tr in slot.route_tracks.items()
+            want_exec = slot.tail.in_progress and not slot.mention_active
+            main_gate_busy = self._mode_running(slot, 'realtime' if want_exec else 'handin')
+            draft_gate_busy = self._mode_running(slot, 'draft')
+            has_main_track = any(
+                k[0] in ('realtime', 'handin') and tr.tid is not None for k, tr in slot.route_tracks.items()
             )
-            if (slot.obs_dirty and not slot.obs_running and (
-                    slot.editor_dirty
-                    or (not handin_waiting and (
+            want_main_fire = (
+                not slot.editor_dirty or slot.main_dirty
+            )
+            if (slot.obs_dirty and (
+                    (slot.editor_dirty and not slot.main_dirty and not draft_gate_busy)
+                    or (want_main_fire and not main_gate_busy and not handin_waiting and (
                         handin_ready
                         or not has_main_track
                         or slot.active_turn_id != slot.tail.turn_id
@@ -3170,7 +4100,9 @@ class CompanionEngine:
                     slot.dirty_urgent = False
                     slot.subagent_urgent = False
                     slot.subagent_urgent_since = 0.0
-                    if slot.editor_dirty and slot.last_editor_text.strip():
+                    if not want_exec:
+                        slot.handin_mid_dirty = False
+                    if slot.editor_dirty:
                         slot.obs_dirty = True
                         slot.dirty_since = now
                     else:
@@ -3178,12 +4110,12 @@ class CompanionEngine:
                         slot.obs_dirty = False
                         slot.dirty_since = 0.0
                     self._spawn_observe(None, slot=slot, origin='main', urgent=urgent_flag, since_last_realtime_s=since_last)
-                elif slot.editor_dirty and slot.last_editor_text.strip():
+                elif slot.editor_dirty:
                     slot.editor_dirty = False
                     slot.obs_dirty = False
                     slot.dirty_since = 0.0
                     slot.dirty_urgent = False
-                    self._spawn_observe(slot.last_editor_text, slot=slot, origin='draft', urgent=urgent_flag, since_last_realtime_s=since_last)
+                    self._spawn_observe(slot.last_editor_text if slot.last_editor_text.strip() else None, slot=slot, origin='draft', urgent=urgent_flag, since_last_realtime_s=since_last, force=True)
                 else:
                     slot.editor_dirty = False
                     slot.obs_dirty = False
@@ -3191,9 +4123,16 @@ class CompanionEngine:
                     slot.dirty_urgent = False
                     slot.subagent_urgent = False
                     slot.subagent_urgent_since = 0.0
+                    if not want_exec:
+                        slot.handin_mid_dirty = False
                     self._spawn_observe(None, slot=slot, origin='main', urgent=urgent_flag, since_last_realtime_s=since_last)
+            elif (slot.handin_mid_dirty
+                    and want_exec
+                    and not self._mode_running(slot, 'handin')):
+                slot.handin_mid_dirty = False
+                self._spawn_observe(None, slot=slot, origin='main', modes=('handin',))
             elif (slot.subagent_urgent
-                    and not slot.obs_running
+                    and not main_gate_busy
                     and (now - slot.subagent_urgent_since >= SUBAGENT_URGENT_MERGE_S)
                     and (slot.last_subagent_wake_at <= 0.0 or now - slot.last_subagent_wake_at >= SUBAGENT_URGENT_MIN_INTERVAL_S)):
                 slot.subagent_urgent = False
@@ -3201,8 +4140,17 @@ class CompanionEngine:
                 slot.last_subagent_wake_at = now
                 since_last = round(now - slot.last_realtime_done_at, 2) if slot.last_realtime_done_at > 0 else None
                 self._spawn_observe(None, slot=slot, origin='main', urgent=True, since_last_realtime_s=since_last)
+            if (slot.draft_mid_dirty
+                    and not self._mode_running(slot, 'draft')
+                    and not handin_waiting
+                    and not slot.mention_active):
+                slot.draft_mid_dirty = False
+                self._spawn_observe(slot.last_editor_text if slot.last_editor_text.strip() else None, slot=slot, origin='draft', modes=('draft',))
         self._retire_idle_sessions(now)
         self._export_mirror_live()
+        cur_cid = self._conv_id()
+        if self._last_emitted_fleet_sig is not None and self._window_fleet_sig(cur_cid) != self._last_emitted_fleet_sig:
+            self.emit(self.snapshot_state())
 
     def _retire_idle_sessions(self, now: float | None = None) -> list[str]:
         """Evict background session slots idle past SESSION_IDLE_RETIRE_S while keeping shared channels alive."""
@@ -3211,21 +4159,25 @@ class CompanionEngine:
         for sid, slot in list(self.slots.items()):
             if self.session.get('bound') and self._is_fg(sid):
                 continue
-            if slot.obs_running or slot.active_ops > 0 or slot.obs_dirty or slot.handin_pending:
+            if slot.obs_running or slot.active_ops > 0 or slot.obs_dirty or slot.handin_pending or slot.handin_mid_dirty or slot.draft_mid_dirty or (slot.polish_task is not None and not slot.polish_task.done()):
                 continue
             idle_s = cur - slot.last_activity_at
             if idle_s < SESSION_IDLE_RETIRE_S:
                 continue
             slot.session_gen += 1
+            for old_tr in slot.route_tracks.values():
+                self._schedule_close_tid(old_tr.provider, old_tr.tid)
+            for tk_ui, old_ctid in list(slot.consult_threads.items()):
+                meta = slot.consult_meta.get(tk_ui)
+                prov = meta[0] if isinstance(meta, tuple) and meta else ''
+                self._schedule_close_tid(prov, old_ctid)
             self.slots.pop(sid, None)
-            self.store.purge_conversation(sid)
+            self.store.retire_conversation(sid)
             self.discussions.pop(sid, None)
             self._loaded_disc_cids.discard(sid)
             self._delete_discussions_file(sid)
             self._seen_risks = {k for k in self._seen_risks if k[0] != sid}
-            for ck in [k for k in self._nudge_cooldown if k[0] == sid]:
-                self._nudge_cooldown.pop(ck, None)
-            nudge_hook.clear_session_nudges(sid, nudge_dir=self.nudge_dir, platform=slot.platform)
+            nudge_hook.clear_session_nudges(sid, nudge_dir=self.nudge_dir, platform=slot.platform, clear_sent=True)
             trace_log.log_event(
                 'core', 'binding', 'session_retired',
                 session_id=sid, turn_id=slot.tail.turn_id,
@@ -3261,7 +4213,6 @@ class CompanionEngine:
                 cwd=found.get('cwd'),
                 profile=found.get('profile'),
                 record_path=found.get('path'),
-                focus_label='',
                 auto_discovered=True,
             )
             self._check_file_stat(slot)
@@ -3279,6 +4230,7 @@ class CompanionEngine:
                     continue
             if not slot.tail.in_progress:
                 slot.handin_done_sig = (slot.tail.turn_id, len(slot.tail.assistant_finals), slot.tail.last_edit_idx)
+            slot.last_draft_idea_sig = self._draft_idea_sig(self._load_native_snapshot(slot, sid, slot.platform))
             self.slots[sid] = slot
             self._load_discussions_if_needed(sid, slot)
             added.append(sid)
@@ -3299,7 +4251,6 @@ class CompanionEngine:
         prev_ime = self._ime_composing
         prev_slot = self._slot()
         prev_has = bool(prev_slot.last_editor_text.strip())
-        prev_ghost = _is_ghost_eligible(prev_slot.last_editor_text, prev_ime)
         prev_mention_active = prev_slot.mention_active
         self._ime_composing = bool(msg.get('ime_composing', False))
         if platform in ('Codex', 'AGY') and (title or (platform == 'AGY' and session_id)):
@@ -3334,7 +4285,6 @@ class CompanionEngine:
                         cwd=found['cwd'],
                         profile=found['profile'],
                         record_path=found['path'],
-                        focus_label='',
                     )
                     self.slots[new_id] = slot
                     newly_created = True
@@ -3346,7 +4296,9 @@ class CompanionEngine:
                     slot.record_path = found['path']
                     if slot.auto_discovered:
                         slot.auto_discovered = False
-                        promoted_from_bg = slot.active_tid is None
+                        promoted_from_bg = not any(
+                            k[0] in ('realtime', 'handin') and tr.tid is not None for k, tr in slot.route_tracks.items()
+                        )
                 self.session = {'id': new_id, 'title': found['title'], 'platform': platform, 'bound': True}
                 self._load_discussions_if_needed(new_id, slot)
                 ev_name = 'session_bound' if not prev_id else 'session_switched'
@@ -3428,15 +4380,6 @@ class CompanionEngine:
             slot.draft_seq += 1
             # Auto completion and auto draft observation are disabled; keep explicit draft route for manual review.
             slot.editor_dirty = False
-            trace_log.log_event(
-                'core', 'binding', 'draft_changed',
-                session_id=slot.session_id, turn_id=slot.tail.turn_id,
-                data={
-                    'draft_text': text, 'draft_len': len(text),
-                    'ime_composing': self._ime_composing,
-                    'ghost_eligible': _is_ghost_eligible(text, self._ime_composing),
-                },
-            )
         if not switched:
             cur_has = bool(slot.last_editor_text.strip())
             if (cur_has, self._ime_composing, slot.mention_active) != (prev_has, prev_ime, prev_mention_active):
@@ -3444,8 +4387,11 @@ class CompanionEngine:
         if newly_created or promoted_from_bg:
             self._check_file_stat(slot)
             collector.tail_session(slot.platform, slot.record_path, slot.tail)
+            slot.last_draft_idea_sig = self._draft_idea_sig(self._load_native_snapshot(slot, slot.session_id, slot.platform))
             slot.main_dirty = True
-            if not slot.obs_running:
+            slot.draft_mid_dirty = True
+            target_mode = 'realtime' if (slot.tail.in_progress and not slot.mention_active) else 'handin'
+            if not self._mode_running(slot, target_mode):
                 slot.main_dirty = False
                 if slot.editor_dirty and slot.last_editor_text.strip():
                     slot.obs_dirty = True
@@ -3456,10 +4402,13 @@ class CompanionEngine:
                 self._spawn_observe(None, slot=slot, origin='main')
 
     async def _ensure_codex(self, profile: str | None = None) -> CodexChannel:
-        ch = self.codex_channels.get(profile)
+        eff = self._norm_codex_key(profile)
+        ch = self.codex_channels.get(eff)
+        if ch is None and eff == '.codex':
+            ch = self.codex_channels.get(None)
         if ch is None:
-            ch = CodexChannel(profile)
-            self.codex_channels[profile] = ch
+            ch = CodexChannel(eff)
+            self.codex_channels[eff] = ch
         return ch
 
     async def _ensure_agy(self, profile: str = 'default') -> AgyChannel:
@@ -3500,143 +4449,188 @@ class CompanionEngine:
             return await self._ensure_agy(aprof)
         return None
 
-    @staticmethod
-    def _mirror_track_tid(
-        s: SessionSlot,
-        track: ThreadTrack,
-        tid: str | None,
-        *,
-        is_draft: bool,
-        multi_track: bool,
-    ) -> None:
-        track.tid = tid
-        if not multi_track:
-            if is_draft:
-                s.draft_tid = tid
-            else:
-                s.active_tid = tid
+    def _schedule_close_channel_thread(self, ch, tid: str | None) -> None:
+        if not tid or ch is None or not hasattr(ch, 'close_thread'):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(ch.close_thread(tid))
+        self._bg_tasks.add(task)
+        task.add_done_callback(lambda t: (self._bg_tasks.discard(t), None if t.cancelled() else t.exception()))
+
+    def _schedule_close_tid(self, provider: str, tid: str | None) -> None:
+        if not tid:
+            return
+        prov = str(provider or '')
+        if prov == 'Codex':
+            for ch in list(self.codex_channels.values()):
+                if tid in getattr(ch, '_open_threads', ()):
+                    self._schedule_close_channel_thread(ch, tid)
+                    break
+        elif prov == 'AGY':
+            for ch in list(self.agy_channels.values()):
+                if tid in getattr(ch, '_open_sessions', ()):
+                    self._schedule_close_channel_thread(ch, tid)
+                    break
+        elif self._is_custom_provider(prov):
+            ch = self.custom_channels.get(self._custom_api_id(prov))
+            if ch is not None:
+                self._schedule_close_channel_thread(ch, tid)
 
     @staticmethod
-    def _mirror_track_reset(
-        s: SessionSlot,
-        track: ThreadTrack,
-        *,
-        tid: str | None,
-        turn_id: str,
-        is_draft: bool,
-        multi_track: bool,
-    ) -> None:
+    def _reset_track(track: ThreadTrack, *, tid: str | None, turn_id: str) -> None:
         track.tid = tid
         track.turn_id = turn_id
         track.turns = 0
         track.bytes = 0
         track.surge_cursor = surge_models.TrackCursor()
-        if not multi_track:
-            if is_draft:
-                s.draft_tid = tid
-                s.draft_turn_id = turn_id
-                s.draft_turns = 0
-                s.draft_bytes = 0
-            else:
-                s.active_tid = tid
-                s.active_turn_id = turn_id
-                s.turn_turns = 0
-                s.turn_bytes = 0
 
     def _resolve_observe_track(
         self,
         s: SessionSlot,
         *,
-        is_draft: bool,
+        mode: str,
         exec_provider: str,
         model: str,
         source_platform: str,
         codex_profile: str | None = None,
         agy_profile: str | None = None,
-    ) -> tuple[ThreadTrack, bool, bool, int]:
-        track_group = 'draft' if is_draft else 'main'
+    ) -> tuple[ThreadTrack, bool, int]:
         track_model_key = str(model or '')
         eff_cdx_prof = codex_profile if codex_profile is not None else (self._resolve_codex_profile(s) if exec_provider == 'Codex' else None)
         eff_agy_prof = agy_profile if agy_profile is not None else (self._resolve_account('AGY', s) if exec_provider == 'AGY' else None)
+        norm_agy = (locator.agy_account(eff_agy_prof) or 'default') if exec_provider == 'AGY' else ''
+        norm_cdx = self._norm_codex_key(eff_cdx_prof) if exec_provider == 'Codex' else ''
         if exec_provider == 'AGY':
             sp = locator.split_agy_model(track_model_key, force_low=False)
             if sp:
                 track_model_key = sp[0]
-            if eff_agy_prof and eff_agy_prof != 'default':
-                track_model_key = f'{track_model_key}@{eff_agy_prof}'
-        elif exec_provider == 'Codex' and eff_cdx_prof and (
-            source_platform != 'Codex' or eff_cdx_prof != (s.profile or None)
-        ):
-            track_model_key = f'{track_model_key}@{eff_cdx_prof}'
-        track_key = (track_group, exec_provider, track_model_key)
+            if norm_agy and norm_agy != 'default':
+                track_model_key = f'{track_model_key}@{norm_agy}'
+        elif exec_provider == 'Codex' and norm_cdx and norm_cdx != '.codex':
+            track_model_key = f'{track_model_key}@{norm_cdx}'
+        track_key = (mode, exec_provider, track_model_key)
         track = s.route_tracks.get(track_key)
-        same_group_keys = [k for k in s.route_tracks if k[0] == track_group]
         if track is None:
             track = ThreadTrack(provider=exec_provider, model=track_model_key)
-            if not same_group_keys and exec_provider == source_platform:
-                if is_draft:
-                    track.tid, track.turn_id, track.turns, track.bytes = s.draft_tid, s.draft_turn_id, s.draft_turns, s.draft_bytes
-                else:
-                    track.tid, track.turn_id, track.turns, track.bytes = s.active_tid, s.active_turn_id, s.turn_turns, s.turn_bytes
             s.route_tracks[track_key] = track
-            same_group_keys.append(track_key)
-        elif len(same_group_keys) == 1 and exec_provider == source_platform:
-            # Mirror external single-track resets/mutations (e.g. slot.active_tid = None or forced test counters).
-            slot_tid = s.draft_tid if is_draft else s.active_tid
-            if slot_tid is None:
-                track.tid = None
-            elif track.tid is None:
-                track.tid = slot_tid
-            track.turns = s.draft_turns if is_draft else s.turn_turns
-            track.bytes = s.draft_bytes if is_draft else s.turn_bytes
-        multi_track = (len(same_group_keys) > 1) or (exec_provider != source_platform)
+        if exec_provider == 'Codex':
+            track.account_id = norm_cdx
+        elif exec_provider == 'AGY':
+            track.account_id = norm_agy
+        elif self._is_custom_provider(exec_provider):
+            track.account_id = self._custom_api_id(exec_provider)
         max_delta_turns = _max_delta_turns(exec_provider)
-        rotate = track.tid is None or track.turns >= max_delta_turns or track.bytes >= MAX_THREAD_BYTES
-        return track, multi_track, rotate, max_delta_turns
+        rotate = self._track_needs_rotate(track, exec_provider)
+        return track, rotate, max_delta_turns
 
-    @staticmethod
+    def _build_cross_window_context(self, s: SessionSlot, cid: str) -> str:
+        def _norm_p(p: str, base: str = '') -> str:
+            raw = str(p or '').strip()
+            if not raw:
+                return ''
+            if os.path.isabs(raw):
+                return os.path.normcase(os.path.normpath(raw)).replace('\\', '/')
+            base_s = str(base or '').strip()
+            if not base_s or not os.path.isabs(base_s):
+                return ''
+            return os.path.normcase(os.path.normpath(os.path.join(base_s, raw))).replace('\\', '/')
+
+        def _norm_files(files, base: str) -> set[str]:
+            out: set[str] = set()
+            for f in files:
+                nf = _norm_p(f, base)
+                if nf:
+                    out.add(nf)
+            return out
+
+        cur_cwd_raw = s.cwd or ''
+        cur_files = _norm_files(collector._extract_turn_edited_files(s.tail), cur_cwd_raw)
+
+        sections: list[str] = []
+
+        # Block 1: real-time concurrent file edits across other active windows
+        if cur_files:
+            now_mono = time.monotonic()
+            conflicts: list[str] = []
+            for other_cid, other_slot in self.slots.items():
+                if other_cid == cid:
+                    continue
+                if not other_slot.tail.in_progress and (other_slot.last_edit_at <= 0.0 or now_mono - other_slot.last_edit_at > 1800):
+                    continue
+                other_files = _norm_files(collector._extract_turn_edited_files(other_slot.tail), other_slot.cwd or '')
+                if not other_files:
+                    continue
+                ov = sorted(cur_files & other_files)
+                if not ov:
+                    continue
+                label = other_slot.title or other_cid[:8]
+                state_txt = '进行中' if other_slot.tail.in_progress else '近期刚改'
+                conflicts.append(f'- 窗口「{label}」（{state_txt}）也涉及：{", ".join(ov[:4])}')
+                if len(conflicts) >= 3:
+                    break
+            if conflicts:
+                sections.append('【并发编辑提醒（实况）】\n' + '\n'.join(conflicts))
+
+        # Block 2: recent risk history from other windows on same file or project
+        if self._recent_risk_history:
+            now_wall = time.time()
+            cur_proj_root = _norm_p(str(s.resolved_doc_root or ''))
+            cur_cwd = _norm_p(cur_cwd_raw)
+            seen_summaries: set[str] = set()
+            lessons: list[str] = []
+            for item in reversed(self._recent_risk_history):
+                ts = float(item.get('ts') or 0.0)
+                if ts > 0 and (now_wall - ts > 86400):
+                    continue
+                item_sid = str(item.get('session_id') or '')
+                if item_sid and item_sid == cid:
+                    continue
+                item_cwd_raw = str(item.get('cwd') or '')
+                item_files = _norm_files(item.get('files') or (), item_cwd_raw)
+                item_proj_root = _norm_p(str(item.get('project_root') or ''))
+                item_cwd = _norm_p(item_cwd_raw)
+                file_hit = bool(cur_files and item_files and (cur_files & item_files))
+                root_hit = False
+                if cur_proj_root and item_proj_root:
+                    root_hit = (cur_proj_root == item_proj_root)
+                elif not cur_proj_root and not item_proj_root and cur_cwd and item_cwd:
+                    root_hit = (cur_cwd == item_cwd)
+                if not (file_hit or root_hit):
+                    continue
+                summ = ' '.join(str(item.get('summary') or '').split())[:120]
+                if not summ or summ in seen_summaries:
+                    continue
+                seen_summaries.add(summ)
+                hhmm = time.strftime('%H:%M', time.localtime(ts)) if ts > 0 else '--:--'
+                lessons.append(f'- [{hhmm}] {summ}')
+                if len(lessons) >= 3:
+                    break
+            if lessons:
+                sections.append('【同项目近期踩雷前科（仅供查旧案，非实时编辑状态）】\n' + '\n'.join(lessons))
+
+        return '\n\n'.join(sections)
+
     def _build_observe_runtime_tail(
+        self,
         s: SessionSlot,
         route: RouteSpec,
-        facts: dict,
-        pending_ai_ids: list[str],
-        *,
-        multi_track: bool,
-    ) -> tuple[str, bool, bool]:
+        cid: str = '',
+    ) -> str:
+        eff_cid = cid or s.session_id or self._conv_id()
         if route.mode == 'realtime':
-            return '【本次去向】主AI执行中轻拍（不输出 ---PHRASING---）', False, False
-        if route.mode != 'handin':
-            return '【本次去向】面向用户', False, False
-        cross_turn_drift, _ = collector.detect_cross_turn_drift(s.tail)
-        cn_regex_hit, _ = collector.detect_cn_regex_turn(s.tail)
-        tail_notes: list[str] = []
-        if pending_ai_ids:
-            tail_notes.append(
-                f"存在未解决的执行期轻拍：{', '.join(pending_ai_ids[:5])}；"
-                "若主AI仍未修妥请用 UPDATE <opinion_id>: 升级为面向用户并在文末附第一人称 ---PHRASING---，"
-                "若原始问题已实质修妥请 RETRACT <opinion_id> resolved，若仅已过时不再适用请 RETRACT <opinion_id> obsolete"
+            head = '【本次去向】主AI执行中轻拍（不输出 ---PHRASING---）'
+            xw = self._build_cross_window_context(s, eff_cid)
+            return f'{head}\n\n{xw}' if xw else head
+        if route.mode == 'handin':
+            return (
+                '【本次去向】主AI执行中轻拍（仅面向主AI，不输出 ---PHRASING---）'
+                if (s.tail.in_progress and not s.mention_active)
+                else '【本次去向】主AI下一轮跨轮提醒（仅面向主AI，不输出 ---PHRASING---）'
             )
-        if cross_turn_drift:
-            tail_notes.append(
-                '检测到同一规则/符号已连续多轮反复修补；本步请先暂放单测回执与局部措辞核对，'
-                '优先退后一步审视：当前底层做法本身是否已触顶或走偏、是否存在明显更省事的替代路线；'
-                '若确属正当推进则按常规核查或保持 SILENT'
-            )
-        elif cn_regex_hit:
-            tail_notes.append(
-                '检测到本轮新增或扩写了含多条中文词表/分支的正则规则；'
-                '请重点核对这是在解析固定协议/格式，还是在用硬编码正则盲猜开放自然语言语义；'
-                '若属后者直接指出替代思路，若属正当固定格式解析则保持 SILENT 或按常规核查'
-            )
-        elif facts.get('has_turn_edit') and facts.get('claimed_pass'):
-            tail_notes.append('本轮改码并宣称通过，请重点核对测试/实检证据与改码后是否重跑')
-        if not multi_track and not cross_turn_drift and not cn_regex_hit:
-            tail_notes.append('交卷先审方向是否偏离用户有效目标或擅加未要求门槛，无偏航再核质检与旧卡')
-        runtime_tail = (
-            f"【本次去向】面向用户（{'；'.join(tail_notes)}）"
-            if tail_notes else '【本次去向】面向用户'
-        )
-        return runtime_tail, bool(cross_turn_drift), bool(cn_regex_hit)
+        return '【本次去向】面向用户（独立第三者思路、方向拆弹与关键取舍，不向主AI发轻拍）'
 
     async def _prepare_observe_channel(
         self,
@@ -3645,8 +4639,6 @@ class CompanionEngine:
         track: ThreadTrack,
         *,
         exec_provider: str,
-        is_draft: bool,
-        multi_track: bool,
         rotate: bool,
         model: str,
         effort: str | None,
@@ -3659,18 +4651,21 @@ class CompanionEngine:
         if ch is None or gen != s.session_gen:
             return None
         if rotate:
+            old_tid = track.tid
             tid = await ch.open_thread(model, obs_contract, effort=effort)
-            self._mirror_track_reset(s, track, tid=tid, turn_id=turn_id, is_draft=is_draft, multi_track=multi_track)
+            self._reset_track(track, tid=tid, turn_id=turn_id)
+            if old_tid and old_tid != tid:
+                if old_tid in getattr(ch, '_open_threads', ()) and hasattr(ch, 'close_thread'):
+                    await ch.close_thread(old_tid)
+                else:
+                    self._schedule_close_tid(exec_provider, old_tid)
         return ch
 
     async def _invoke_observe_channel(
         self,
-        s: SessionSlot,
         track: ThreadTrack,
         *,
         ch,
-        is_draft: bool,
-        multi_track: bool,
         model: str,
         text_in: str,
         on_delta,
@@ -3679,7 +4674,7 @@ class CompanionEngine:
     ):
         turn_res = await ch.run_turn(track.tid, model, text_in, on_delta, effort=effort, images=images)
         if isinstance(turn_res, dict) and (new_tid := (turn_res.get('tid') or turn_res.get('sid'))) and new_tid != track.tid:
-            self._mirror_track_tid(s, track, new_tid, is_draft=is_draft, multi_track=multi_track)
+            track.tid = new_tid
         return turn_res
 
     @staticmethod
@@ -3715,7 +4710,14 @@ class CompanionEngine:
         return facts
 
     @staticmethod
-    def _resolve_project_north_star(s: SessionSlot, cid: str, facts: dict, extra_goal: str = '') -> str:
+    def _resolve_project_north_star(
+        s: SessionSlot,
+        cid: str,
+        facts: dict,
+        extra_goal: str = '',
+        *,
+        include_project_memory: bool = True,
+    ) -> str:
         """Assemble project north star from exact-conversation pin, extra goal, NORTH_STAR.md, and project memory."""
         parts: list[str] = []
         seen_norm: set[str] = set()
@@ -3745,13 +4747,17 @@ class CompanionEngine:
                     pass
         _add(extra_goal)
         _add(str((facts or {}).get('north_star') or ''))
-        _add(str((facts or {}).get('project_memory') or ''))
+        if include_project_memory:
+            _add(str((facts or {}).get('project_memory') or ''))
         return '\n\n'.join(parts)
 
     def _load_native_snapshot(self, s: SessionSlot, cid: str, source_platform: str) -> surge_models.NativeSnapshot | None:
         loader = _NATIVE_SOURCE_LOADERS.get(source_platform)
         if loader is None:
             return None
+        kw = {}
+        if source_platform == 'Codex':
+            kw['fallback_profiles'] = locator.list_codex_accounts()
         return loader(
             cid=cid,
             record_path=s.record_path,
@@ -3760,14 +4766,20 @@ class CompanionEngine:
             model=s.model,
             fallback_turn_id=s.tail.turn_id,
             cache=s.native_cache,
+            **kw,
         )
 
-    def _build_observe_packet_surge_or_fallback(
+    def _packet_context(self, s: SessionSlot, cid: str, platform: str) -> tuple[surge_models.NativeSnapshot | None, dict]:
+        snap = self._load_native_snapshot(s, cid, platform)
+        facts = collector.collect_facts(s.cwd, s.tail)
+        return snap, self._backfill_sticky_doc_root(s, facts)
+
+    def _build_observe_packet(
         self,
         *,
         s: SessionSlot,
         cid: str,
-        source_platform: str,
+        snap: surge_models.NativeSnapshot | None,
         mode: str,
         rotate: bool,
         turn_id: str,
@@ -3776,272 +4788,65 @@ class CompanionEngine:
         all_disc: list[dict],
         new_disc: list[dict],
         editor_text: str | None,
-        global_probes: str,
         runtime_tail: str,
         force_delta: bool,
-        turn_boundary: str,
         subagent_summary: str,
-        staged_cursor: collector.PacketCursor,
         track_surge_cursor: surge_models.TrackCursor,
-    ) -> tuple[str, surge_models.TrackCursor, object | None, bool, bool]:
-        """Build packet via official native surge compiler (with C1 tail anchor) or fall back safely to collector."""
+    ) -> tuple[str, surge_models.TrackCursor, bool]:
+        """Build packet exclusively via the native surge compiler (no collector fallback)."""
+        if snap is None:
+            if mode not in ('draft', 'polish', 'consult'):
+                return '', track_surge_cursor.clone(), False
+            user_msgs = [surge_models.UserMessage.from_text(f'U{i:03d}', str(txt).strip()) for i, txt in enumerate(s.tail.user_messages, start=1)]
+            fallback_events: list[surge_models.SurgeEvent] = []
+            if mode == 'polish' and s.tail.assistant_finals:
+                last_ai_txt = str(s.tail.assistant_finals[-1] or '').strip()
+                if last_ai_txt:
+                    fallback_events.append(surge_models.SurgeEvent(
+                        seq=1, ts='', kind='交卷', handle='final',
+                        turn_id=turn_id or s.tail.turn_id or mode,
+                        u_num=(user_msgs[-1].label if user_msgs else 'U000'),
+                        title=last_ai_txt,
+                    ))
+            snap = surge_models.NativeSnapshot(
+                platform=s.platform or '',
+                sig=(f'{mode}-empty', cid, len(user_msgs)),
+                env=surge_models.EnvContext(cwd=s.cwd or '', model=s.model or ''),
+                events=fallback_events,
+                user_msgs=user_msgs,
+                turn_id=turn_id or s.tail.turn_id or mode,
+                u_num=(user_msgs[-1].label if user_msgs else 'U000'),
+                default_u_num='U000',
+            )
         rejected = self.store.rejected.get(cid)
-        snap = self._load_native_snapshot(s, cid, source_platform)
-        if snap is not None:
-            proj_ns = self._resolve_project_north_star(s, cid, facts, extra_goal=snap.extra_north_star)
-            eff_u_num = snap.u_num or snap.default_u_num
-            eff_tid = turn_id or snap.turn_id or eff_u_num
-            pkt_obj, staged_sc = surge_compiler.compile_beat(
-                mode=mode,
-                events=snap.events,
-                env=snap.env,
-                user_messages=snap.user_msgs,
-                project_north_star=proj_ns,
-                cursor=track_surge_cursor,
-                rotate=rotate,
-                cur_turn_id=eff_tid,
-                cur_u_num=eff_u_num,
-                active_opinions=active_ops,
-                start_label=(snap.user_msgs[0][0] if snap.user_msgs else snap.default_u_num),
-                rejected_directions=rejected,
-                recent_discussions=(all_disc if rotate else new_disc),
-                editor_text=editor_text,
-                subagent_summary=subagent_summary,
-                runtime_tail=runtime_tail,
-                force_emit=force_delta,
-                allow_empty_delta=(mode in ('realtime', 'handin', 'draft', 'consult')),
-            )
-            return pkt_obj.text, staged_sc, snap.pull_handle, True, bool(pkt_obj.need_full_tail)
-
-        # Safe fallback for synthetic unit-test logs or not-yet-flushed Codex threads
-        base_pkt = (
-            collector.build_initial_packet(
-                s.tail, facts, rejected, (editor_text or '') if mode == 'draft' else '',
-                active_opinions=active_ops, recent_discussions=all_disc, global_probes=global_probes,
-                runtime_tail=runtime_tail, cursor=staged_cursor, subagent_summary=subagent_summary,
-                include_origin_anchor=False,
-            )
-            if rotate else
-            collector.build_delta_packet(
-                s.tail, facts, rejected, editor_text if mode == 'draft' else None,
-                active_opinions=active_ops, new_discussions=new_disc, global_probes=global_probes,
-                runtime_tail=runtime_tail, force_emit=force_delta, turn_boundary=turn_boundary,
-                cursor=staged_cursor, subagent_summary=subagent_summary, include_origin_anchor=False,
-            )
+        proj_ns = self._resolve_project_north_star(
+            s, cid, facts,
+            extra_goal=snap.extra_north_star,
+            include_project_memory=(mode != 'polish'),
         )
-        staged_sc = track_surge_cursor.clone()
-        user_pairs = [(f'U{i:03d}', str(txt).strip()) for i, txt in enumerate(s.tail.user_messages, start=1)]
-        proj_ns = self._resolve_project_north_star(s, cid, facts)
-        tail_state = surge_compiler.compute_tail_state(staged_sc, user_pairs, proj_ns, turn_id, rotate)
-        if not base_pkt.strip() and not tail_state['ns_changed'] and not tail_state['last_u_changed']:
-            return '', staged_sc, None, False, False
-        tail_txt = surge_compiler.render_tail_anchor(
-            staged_sc,
-            tail_state,
-            user_messages=user_pairs,
+        eff_u_num = snap.u_num or snap.default_u_num
+        eff_tid = turn_id or snap.turn_id or eff_u_num
+        pkt_obj, staged_sc = surge_compiler.compile_beat(
+            mode=mode,
+            events=snap.events,
+            env=snap.env,
+            user_messages=snap.user_msgs,
             project_north_star=proj_ns,
-            cur_turn_id=turn_id,
-            cur_u_num=tail_state['last_u_lbl'] or 'U000',
-            start_label='U001',
+            cursor=track_surge_cursor,
+            rotate=rotate,
+            cur_turn_id=eff_tid,
+            cur_u_num=eff_u_num,
+            active_opinions=active_ops,
+            start_label=(snap.user_msgs[0].label if snap.user_msgs else snap.default_u_num),
+            rejected_directions=rejected,
+            recent_discussions=(all_disc if rotate else new_disc),
+            editor_text=editor_text,
+            subagent_summary=subagent_summary,
+            runtime_tail=runtime_tail,
+            force_emit=force_delta,
+            allow_empty_delta=(mode in ('realtime', 'handin', 'draft', 'consult')),
         )
-        full_out = f'{base_pkt}\n\n{tail_txt}' if base_pkt.strip() else tail_txt
-        return full_out, staged_sc, None, False, bool(tail_state['need_full_tail'])
-
-    async def _run_need_read_followup(
-        self,
-        *,
-        gen: int,
-        s: SessionSlot,
-        cid: str,
-        turn_id: str,
-        trace_id: str,
-        facts: dict,
-        track: ThreadTrack,
-        ch,
-        is_draft: bool,
-        multi_track: bool,
-        model: str,
-        effort: str | None,
-        on_delta,
-        parser: StreamParser,
-        raw_chunks: list[str],
-        tr: dict,
-        parsed: ParseResult,
-        sent_bytes: int,
-        obs_t0: float,
-        native_puller=None,
-        parser_ref: list | None = None,
-    ) -> tuple[bool, dict, StreamParser, str, ParseResult, int, int, dict, bool]:
-        prior_retract_ids = list(parsed.retract_ids)
-        prior_retract_reasons = dict(parsed.retract_reasons)
-        nr_req = parsed.need_read or {}
-
-        # Native multi-handle lossless pull loop (zero hard cap on distinct new handles)
-        if nr_req.get('kind') == 'handles' and native_puller is not None:
-            already_pulled: set[str] = set()
-            all_pulled_handles: list[str] = []
-            total_pulled_bytes = 0
-            repeated_dup_count = 0
-            rounds = 0
-            extra_turns = 0
-            cur_parsed = parsed
-            merged_tr = dict(tr)
-            tail = ''
-            stale_turn = False
-            suppressed = False
-
-            while cur_parsed.action == 'need_read' and cur_parsed.need_read and cur_parsed.need_read.get('kind') == 'handles':
-                if gen != s.session_gen:
-                    return True, merged_tr, parser, '', cur_parsed, sent_bytes, extra_turns, {'used': True, 'kind': 'handles', 'rounds': rounds, 'handles': all_pulled_handles, 'total_bytes': total_pulled_bytes, 'suppressed': suppressed}, False
-                req_handles = list(cur_parsed.need_read.get('handles') or [])
-                new_handles = [h for h in req_handles if h not in already_pulled]
-                allow_more = True
-                if not new_handles:
-                    repeated_dup_count += 1
-                    if repeated_dup_count >= 2:
-                        suppressed = True
-                        cur_parsed = ParseResult(
-                            action='silent', focus=cur_parsed.focus, need_read_suppressed=True,
-                            retract_ids=list(prior_retract_ids), retract_reasons=dict(prior_retract_reasons),
-                        )
-                        break
-                    allow_more = False
-                    follow_text = (
-                        f'上述句柄（{", ".join(req_handles)}）的完整原件已在上文提供，不再重复下钻；'
-                        '请直接基于已有证据输出最终裁决。'
-                    )
-                else:
-                    blocks: list[str] = []
-                    for h in new_handles:
-                        already_pulled.add(h)
-                        all_pulled_handles.append(h)
-                        try:
-                            pr = native_puller(h)
-                        except Exception as exc:
-                            pr = {'ok': False, 'handle': h, 'error': f'{type(exc).__name__}: {exc}'}
-                        if isinstance(pr, dict) and pr.get('ok'):
-                            p_bytes = int(pr.get('bytes') or len(str(pr.get('content') or '').encode('utf-8')))
-                            total_pulled_bytes += p_bytes
-                            src_lbl = str(pr.get('source') or pr.get('item_type') or 'native')
-                            blocks.append(f"【按需下钻原件回传：{pr.get('handle', h)}（{p_bytes:,} 字节，来源：{src_lbl}）】\n{pr.get('content', '')}")
-                        else:
-                            err_s = str((pr or {}).get('error') or '未找到') if isinstance(pr, dict) else '未找到'
-                            blocks.append(f'【按需下钻失败：{h}】\n{err_s}')
-                    follow_text = (
-                        '\n\n'.join(blocks)
-                        + '\n\n请基于以上完整原件继续判断；如还需核实其他尚未读取的句柄，'
-                        '可继续单行输出 `NEED_READ <handle>`，否则请直接输出最终裁决。'
-                    )
-
-                rounds += 1
-                raw_chunks.append('\n---NEED_READ_FOLLOWUP---\n')
-                parser = StreamParser(allow_need_read=allow_more)
-                if parser_ref is not None:
-                    parser_ref[0] = parser
-                turn_res_next = await self._invoke_observe_channel(
-                    s, track, ch=ch,
-                    is_draft=is_draft, multi_track=multi_track, model=model, text_in=follow_text,
-                    on_delta=on_delta, images=(), effort=effort,
-                )
-                if gen != s.session_gen:
-                    return True, merged_tr, parser, '', cur_parsed, sent_bytes, extra_turns, {'used': True, 'kind': 'handles', 'rounds': rounds, 'handles': all_pulled_handles, 'total_bytes': total_pulled_bytes, 'suppressed': suppressed}, False
-                tr_n = turn_res_next if isinstance(turn_res_next, dict) else {}
-                merged_usage = _merge_turn_usage(merged_tr.get('usage'), tr_n.get('usage'))
-                merged_tr = dict(tr_n)
-                merged_tr['usage'] = merged_usage
-                merged_tr['total'] = time.perf_counter() - obs_t0
-                sent_bytes += len(follow_text.encode('utf-8'))
-                extra_turns += 1
-                tail, cur_parsed = parser.finish()
-                for rid in prior_retract_ids:
-                    if rid not in cur_parsed.retract_ids:
-                        cur_parsed.retract_ids.insert(0, rid)
-                for rk, rv in prior_retract_reasons.items():
-                    cur_parsed.retract_reasons.setdefault(rk, rv)
-                suppressed = suppressed or bool(cur_parsed.need_read_suppressed)
-                stale_turn = bool(turn_id and s.tail.turn_id and turn_id != s.tail.turn_id)
-                if stale_turn:
-                    break
-
-            need_read_meta = {
-                'used': True,
-                'ok': bool(all_pulled_handles),
-                'kind': 'handles',
-                'rounds': rounds,
-                'handles': all_pulled_handles,
-                'total_bytes': total_pulled_bytes,
-                'suppressed': suppressed,
-            }
-            trace_log.log_event(
-                'core', 'observe', 'need_read_resolved',
-                session_id=cid, turn_id=turn_id, trace_id=trace_id,
-                data=need_read_meta,
-            )
-            return False, merged_tr, parser, tail, cur_parsed, sent_bytes, extra_turns, need_read_meta, stale_turn
-
-        # Legacy local whitelisted file-slice NEED_READ path
-        doc_root = facts.get('_project_doc_root')
-        extra_roots = (doc_root,) if isinstance(doc_root, Path) else ()
-        nr_slice = collector.safe_read_file_slice(
-            str(nr_req.get('path') or ''),
-            int(nr_req.get('start') or 0),
-            int(nr_req.get('end') or 0),
-            repo_root=s.cwd or None,
-            touched_paths=facts.get('_touched_paths'),
-            extra_allowed_roots=extra_roots,
-        )
-        need_read_meta = {
-            'used': True,
-            'ok': bool(nr_slice.get('ok')),
-            'reason': str(nr_slice.get('reason') or ''),
-            'path': str(nr_slice.get('path') or nr_req.get('path') or ''),
-            'start': int(nr_slice.get('start') or nr_req.get('start') or 0),
-            'end': int(nr_slice.get('end') or nr_req.get('end') or 0),
-            'line_count': int(nr_slice.get('line_count') or 0),
-            'read_ms': float(nr_slice.get('read_ms') or 0.0),
-            'suppressed': False,
-        }
-        trace_log.log_event(
-            'core', 'observe', 'need_read_resolved',
-            session_id=cid, turn_id=turn_id, trace_id=trace_id,
-            data=need_read_meta,
-        )
-        if nr_slice.get('ok'):
-            follow_text = (
-                f"【补件结果（本地白名单只读切片，{nr_slice['path']}:{nr_slice['start']}-{nr_slice['end']} / 共 {nr_slice['total_lines']} 行）】\n"
-                f"{nr_slice['snippet']}\n\n"
-                "请立即基于已有上下文与上述补件给出最终裁决（本周期禁止再次输出 NEED_READ）。"
-            )
-        else:
-            follow_text = (
-                f"【补件结果（未放行/读取失败：{nr_slice.get('reason') or 'unknown'}）】\n"
-                "请立即基于当前已有证据谨慎给出最终裁决，不得编造未见代码（本周期禁止再次输出 NEED_READ）。"
-            )
-        raw_chunks.append('\n---NEED_READ_FOLLOWUP---\n')
-        turn_res2 = await self._invoke_observe_channel(
-            s, track, ch=ch,
-            is_draft=is_draft, multi_track=multi_track, model=model, text_in=follow_text,
-            on_delta=on_delta, images=(), effort=effort,
-        )
-        if gen != s.session_gen:
-            return True, tr, parser, '', parsed, sent_bytes, 0, need_read_meta, False
-        tr2 = turn_res2 if isinstance(turn_res2, dict) else {}
-        u1 = tr.get('usage') if isinstance(tr.get('usage'), dict) else {}
-        merged_usage = _merge_turn_usage(u1, tr2.get('usage'))
-        merged_tr = dict(tr2)
-        merged_tr['usage'] = merged_usage
-        if isinstance(merged_tr.get('total'), (int, float)) or isinstance(u1, dict):
-            merged_tr['total'] = time.perf_counter() - obs_t0
-        sent_bytes += len(follow_text.encode('utf-8'))
-        tail, parsed2 = parser.finish()
-        for rid in prior_retract_ids:
-            if rid not in parsed2.retract_ids:
-                parsed2.retract_ids.insert(0, rid)
-        for rk, rv in prior_retract_reasons.items():
-            parsed2.retract_reasons.setdefault(rk, rv)
-        need_read_meta['suppressed'] = bool(parsed2.need_read_suppressed)
-        stale_turn = bool(turn_id and s.tail.turn_id and turn_id != s.tail.turn_id)
-        return False, merged_tr, parser, tail, parsed2, sent_bytes, 1, need_read_meta, stale_turn
+        return pkt_obj.text, staged_sc, bool(pkt_obj.need_full_tail)
 
     def _apply_observe_outcome(
         self,
@@ -4064,10 +4869,8 @@ class CompanionEngine:
         handin_sig: tuple,
         track: ThreadTrack,
         is_draft: bool,
-        multi_track: bool,
         pkt: str,
         all_disc: list,
-        global_probes: str,
         new_images: list,
         raw_chunks: list[str],
         tr: dict,
@@ -4078,15 +4881,15 @@ class CompanionEngine:
         start_tool_count: int,
         obs_t0: float,
         stale_turn: bool,
-        need_read_meta: dict | None,
         codex_profile: str = '',
     ) -> None:
         tools_adv_obs = max(0, len(s.tail.tool_events) - start_tool_count)
         if stale_turn:
+            denied_recs: list[dict] = []
             retracted_ids: list[str] = []
             rec = None
         else:
-            if tail and self._is_fg(cid):
+            if tail and eff_audience == 'user' and self._is_fg(cid):
                 self.emit({
                     'type': 'stream', 'opinion_id': stream_oid, 'track': 'observe', 'thread_id': None,
                     'delta': tail, 'done': False, 'priority': parsed.priority, 'stance': parsed.stance,
@@ -4095,28 +4898,45 @@ class CompanionEngine:
             pending_retracts = list(parsed.retract_ids)
             if not pending_retracts and parsed.action == 'retract' and parsed.target_id:
                 pending_retracts = [parsed.target_id]
-            retracted_ids = [rid for rid in pending_retracts if self.store.retract(cid, rid)]
+            denied_recs = []
+            for rid in pending_retracts:
+                explicit_tok = str(parsed.retract_reasons.get(str(rid)) or '').lower()
+                deny_rec = self.store.retract(
+                    cid, rid, source_track=route.mode,
+                    reason=explicit_tok or 'unspecified', turn_id=turn_id,
+                )
+                if deny_rec is not None:
+                    denied_recs.append(deny_rec)
+            retracted_ids = [str(d['ref_id']) for d in denied_recs]
             if parsed.action == 'opinion':
-                rec = self.store.apply(cid, turn_id, 'observe', parsed, oid=oid, origin=eff_origin, audience=eff_audience)
+                rec = self.store.apply(cid, turn_id, 'observe', parsed, oid=oid, origin=eff_origin, audience=eff_audience, source_track=route.mode)
             else:
                 rec = None
-            if rec and eff_audience == 'user':
-                if route.mode == 'handin' and rec.get('priority') == 'risk' and not self.quiet and not s.mention_active:
+            exec_live_nudge_window = bool(route.allow_nudge and s.tail.in_progress and not s.mention_active)
+            if rec and route.mode == 'handin' and not exec_live_nudge_window:
+                if not self.quiet and not s.mention_active:
+                    co_level = 'hard' if rec.get('priority') == 'risk' else 'soft'
+                    co_anchor_idx = (len(s.branch_anchors) - 1) if s.branch_anchors else None
+                    co_anchor_fp = s.branch_anchors[-1][1] if s.branch_anchors else ''
                     co_res = nudge_hook.write_nudge_detailed(
-                        cid, turn_id, rec['opinion_id'], rec['summary'], rec['body'][:600],
-                        ttl_seconds=600, nudge_dir=self.nudge_dir, level='hard',
+                        cid, turn_id, rec['opinion_id'], rec['summary'], rec['body'],
+                        ttl_seconds=600, nudge_dir=self.nudge_dir, level=co_level,
                         revision=rec['revision'], platform=source_platform, carry_over=True,
+                        source_track=route.mode, ref_id=str(rec.get('ref_id') or ''),
                         enqueued_tool_count=len(s.tail.tool_events), observe_elapsed_ms=None,
+                        origin_anchor_idx=co_anchor_idx, origin_anchor_fp=co_anchor_fp,
                     )
+                    if co_res['ok']:
+                        rec['nudge_queued'] = True
                     trace_log.log_event(
                         'core', 'nudge', 'carryover_enqueued',
                         session_id=cid, turn_id=turn_id, opinion_id=rec['opinion_id'], trace_id=trace_id,
-                        data={'result': co_res['result'], 'revision': rec['revision'], 'platform': source_platform},
+                        data={'result': co_res['result'], 'level': co_level, 'revision': rec['revision'], 'platform': source_platform, 'source_track': route.mode},
                     )
-                else:
-                    nudge_hook.remove_nudge(cid, rec['opinion_id'], nudge_dir=self.nudge_dir, platform=source_platform)
-                if route.mode == 'handin' and str(rec['opinion_id']) in s.sent_nudge_meta:
-                    inj_meta_up = s.sent_nudge_meta.pop(str(rec['opinion_id']), None)
+                ref_oid = str(rec.get('ref_id') or rec['opinion_id'])
+                if route.mode == 'handin' and ref_oid in s.sent_nudge_meta:
+                    inj_meta_up = s.sent_nudge_meta.pop(ref_oid, None)
+                    up_track = nudge_hook.norm_source_track((inj_meta_up or {}).get('source_track'))
                     trace_log.log_event(
                         'core', 'nudge', 'nudge_outcome',
                         session_id=cid, turn_id=turn_id, opinion_id=str(rec['opinion_id']), trace_id=trace_id,
@@ -4125,35 +4945,24 @@ class CompanionEngine:
                             'was_received': bool((inj_meta_up or {}).get('received')),
                             'revision': rec['revision'],
                             'platform': source_platform,
+                            **({'source_track': up_track} if up_track else {}),
                         },
                     )
-            if rec and rec.get('priority') == 'risk':
-                self._record_recent_risk(s.cwd or '', set(collector._extract_turn_edited_files(s.tail)), str(rec.get('summary') or ''))
-            pruned = self.store.prune_stale_observe(cid, turn_id) if turn_id else []
-            for poid in pruned:
-                nudge_hook.remove_nudge(cid, poid, nudge_dir=self.nudge_dir, platform=source_platform)
-                inj_meta_pr = s.sent_nudge_meta.pop(str(poid), None)
-                if inj_meta_pr is not None:
-                    trace_log.log_event(
-                        'core', 'nudge', 'nudge_outcome',
-                        session_id=cid, turn_id=turn_id, opinion_id=str(poid), trace_id=trace_id,
-                        data={
-                            'outcome': 'unresolved_turn_end',
-                            'was_received': bool(inj_meta_pr.get('received')),
-                            'platform': source_platform,
-                        },
-                    )
-            if pruned:
-                trace_log.log_event(
-                    'core', 'observe', 'stale_opinions_pruned',
-                    session_id=cid, turn_id=turn_id, trace_id=trace_id,
-                    data={'opinion_ids': pruned},
+            if not is_draft and rec and rec.get('priority') == 'risk':
+                self._record_recent_risk(
+                    s.cwd or '',
+                    set(collector._extract_turn_edited_files(s.tail)),
+                    str(rec.get('summary') or ''),
+                    session_id=cid,
+                    project_root=str(s.resolved_doc_root or ''),
                 )
             self.store.mark_done(cid, turn_id, pkt)
-            if route.mode == 'handin':
-                s.handin_pending = False
-                s.handin_since = 0.0
+            if handin_forced:
                 s.handin_done_sig = handin_sig
+                cur_sig = (s.tail.turn_id, len(s.tail.assistant_finals), s.tail.last_edit_idx)
+                if cur_sig == handin_sig:
+                    s.handin_pending = False
+                    s.handin_since = 0.0
         track.sent_disc_total = len(all_disc)
         if not is_draft:
             s.sent_disc_total = max(s.sent_disc_total, len(all_disc))
@@ -4162,35 +4971,32 @@ class CompanionEngine:
         track.turns += 1 + extra_turns
         track.bytes += sent_bytes
         track.turn_id = turn_id
-        if not multi_track:
-            if is_draft:
-                s.draft_turns += 1 + extra_turns
-                s.draft_bytes += sent_bytes
-                s.draft_turn_id = turn_id
-            else:
-                s.turn_turns += 1 + extra_turns
-                s.turn_bytes += sent_bytes
-                if not stale_turn:
-                    s.active_turn_id = turn_id
         ttft_ms = round(float(tr['ttft']) * 1000, 1) if isinstance(tr.get('ttft'), (int, float)) else None
         total_ms = round((float(tr['total']) if isinstance(tr.get('total'), (int, float)) else (time.perf_counter() - obs_t0)) * 1000, 1)
+        raw_out_str = ''.join(raw_chunks)
+        tool_call_count = int(tr.get('tool_call_count') or 0)
+        empty_after_tools = (tool_call_count > 0 and not raw_out_str.strip())
         obs_done_data = {
             'model': model, 'effort': effort or 'follow', 'platform': source_platform, 'exec_provider': exec_provider, 'origin': eff_origin, 'audience': eff_audience,
             **({'codex_profile': codex_profile} if exec_provider == 'Codex' and codex_profile else {}),
             'mode': route.mode, 'handin_forced': handin_forced,
             'cwd': s.cwd or '',
+            **({'project_root': str(s.resolved_doc_root)} if s.resolved_doc_root else {}),
             'files': sorted(set(collector._extract_turn_edited_files(s.tail))),
-            'global_probes_len': len(global_probes),
             'ttft_ms': ttft_ms, 'total_ms': total_ms,
             'usage': tr.get('usage') or {},
+            'tool_call_count': tool_call_count,
             'image_count': int(tr.get('image_count', len(new_images))),
             'image_fallback': bool(tr.get('image_fallback', False)),
             'transient_retry': bool(tr.get('transient_retry', False)),
-            'raw_output': ''.join(raw_chunks),
+            'raw_output': raw_out_str,
+            **({'empty_after_tools': True} if empty_after_tools else {}),
             'action': parsed.action, 'focus': parsed.focus,
             'priority': parsed.priority, 'stance': parsed.stance,
             'nudge': parsed.nudge, 'target_id': parsed.target_id,
+            'ref_id': str(rec.get('ref_id') or '') if rec else '',
             'retracted_ids': retracted_ids,
+            'deny_records': [{'id': d['opinion_id'], 'ref_id': d['ref_id'], 'reason': d['reason']} for d in denied_recs],
             'quotes': parsed.quotes,
             'draft_phrasing': rec['draft_phrasing'] if rec else ('' if not route.allow_phrasing else parsed.draft_phrasing),
             'suggested_append': rec['suggested_append'] if rec else ('' if not route.allow_phrasing else parsed.suggested_append),
@@ -4202,8 +5008,19 @@ class CompanionEngine:
         if stale_turn:
             obs_done_data['stale_turn'] = True
             obs_done_data['current_turn_id'] = s.tail.turn_id
-        if need_read_meta is not None:
-            obs_done_data['need_read'] = need_read_meta
+        if empty_after_tools:
+            trace_log.log_event(
+                'core', 'observe', 'observe_empty_after_tools',
+                session_id=cid, turn_id=turn_id, trace_id=trace_id,
+                data={
+                    'mode': route.mode,
+                    'exec_provider': exec_provider,
+                    'model': model,
+                    'tool_call_count': tool_call_count,
+                    'total_ms': total_ms,
+                    'usage': tr.get('usage') or {},
+                },
+            )
         trace_log.log_event(
             'core', 'observe', 'observe_done',
             session_id=cid, turn_id=turn_id,
@@ -4220,22 +5037,21 @@ class CompanionEngine:
                     data={
                         'result': 'skipped_turn_changed',
                         'origin': eff_origin,
+                        **({'source_track': route.mode} if route.mode else {}),
                         'level': 'hard' if parsed.priority == 'risk' else 'soft',
-                        'summary': parsed.summary[:120],
-                        'evidence': parsed.body[:600],
+                        'summary': parsed.summary,
+                        'evidence': parsed.body,
                         'evicted': [],
                         'current_turn_id': s.tail.turn_id,
                         'tools_advanced_during_observe': tools_adv_obs,
                     },
                 )
         else:
-            first_reason = 'self_corrected'
-            for idx_r, rid in enumerate(retracted_ids):
-                for ck in [k for k in self._nudge_cooldown if k[0] == cid and k[2] == str(rid)]:
-                    self._nudge_cooldown.pop(ck, None)
-                removed = nudge_hook.remove_nudge(cid, rid, nudge_dir=self.nudge_dir, platform=source_platform)
-                inj_meta = s.sent_nudge_meta.pop(str(rid), None)
-                explicit_tok = str(parsed.retract_reasons.get(str(rid)) or '').lower()
+            first_reason = 'unspecified'
+            for idx_r, deny_rec in enumerate(denied_recs):
+                rid = str(deny_rec['ref_id'])
+                d_id = str(deny_rec['opinion_id'])
+                explicit_tok = str(deny_rec.get('reason') or '').lower()
                 if explicit_tok in ('resolved', 'self_corrected'):
                     retract_kind, event_reason = 'resolved', 'self_corrected'
                 elif explicit_tok in ('obsolete', 'superseded'):
@@ -4243,47 +5059,61 @@ class CompanionEngine:
                 elif rec is not None:
                     retract_kind, event_reason = 'superseded', 'obsolete'
                 else:
-                    retract_kind, event_reason = 'unspecified', 'self_corrected'
+                    retract_kind, event_reason = 'unspecified', 'unspecified'
                 if idx_r == 0:
                     first_reason = event_reason
+                deny_q = nudge_hook.append_nudge_deny(
+                    cid, turn_id, d_id, rid,
+                    source_track=route.mode, reason=retract_kind,
+                    nudge_dir=self.nudge_dir, platform=source_platform,
+                )
+                inj_meta = s.sent_nudge_meta.get(rid)
                 ret_data: dict = {
+                    'deny_id': d_id,
+                    'source_track': route.mode,
                     'reason': event_reason,
                     'retract_kind': retract_kind,
                     'was_injected': inj_meta is not None,
                     'was_received': bool((inj_meta or {}).get('received')),
+                    'deny_appended_to_queue': bool(deny_q.get('ok')),
                 }
                 if inj_meta is not None:
                     ret_data['tools_after_inject'] = max(0, len(s.tail.tool_events) - int(inj_meta.get('tool_count_at_sent', 0)))
                     ret_data['seconds_after_inject'] = round(max(0.0, time.time() - float(inj_meta.get('sent_at', time.time()))), 2)
+                    ret_track = nudge_hook.norm_source_track(inj_meta.get('source_track'))
+                    outcome_lbl = (
+                        'resolved_after_nudge' if retract_kind == 'resolved'
+                        else ('obsolete_after_nudge' if retract_kind in ('obsolete', 'superseded') else 'retracted_unspecified')
+                    )
                     trace_log.log_event(
                         'core', 'nudge', 'nudge_outcome',
-                        session_id=cid, turn_id=turn_id, opinion_id=str(rid), trace_id=trace_id,
+                        session_id=cid, turn_id=turn_id, opinion_id=rid, trace_id=trace_id,
                         data={
-                            'outcome': 'resolved_after_nudge' if event_reason == 'self_corrected' else 'obsolete_after_nudge',
+                            'deny_id': d_id,
+                            'outcome': outcome_lbl,
                             'retract_kind': retract_kind,
                             'was_received': bool(inj_meta.get('received')),
                             'tools_after_inject': ret_data['tools_after_inject'],
                             'seconds_after_inject': ret_data['seconds_after_inject'],
                             'platform': source_platform,
+                            **({'source_track': ret_track} if ret_track else {}),
                         },
                     )
-                trace_log.log_event('core', 'observe', 'opinion_retracted', session_id=cid, turn_id=turn_id, opinion_id=str(rid), trace_id=trace_id, data=ret_data)
-                trace_log.log_event('core', 'nudge', 'nudge_cleared', session_id=cid, turn_id=turn_id, opinion_id=str(rid), trace_id=trace_id, data={'reason': 'retract', 'retract_kind': retract_kind, 'removed_from_queue': removed})
-            if retracted_ids and not rec:
+                trace_log.log_event('core', 'observe', 'opinion_retracted', session_id=cid, turn_id=turn_id, opinion_id=rid, trace_id=trace_id, data=ret_data)
+            if retracted_ids and not rec and eff_audience == 'user':
                 s.last_event = {
                     'kind': 'retracted', 'opinion_id': retracted_ids[0], 'reason': first_reason, 'ts': time.time(),
                 }
         if not stale_turn and rec:
-            s.last_event = {
-                'kind': 'opinion', 'opinion_id': rec['opinion_id'], 'stance': rec['stance'],
-                'priority': rec['priority'], 'audience': rec.get('audience', 'user'), 'ts': time.time(),
-            }
+            if eff_audience == 'user':
+                s.last_event = {
+                    'kind': 'opinion', 'opinion_id': rec['opinion_id'], 'stance': rec['stance'],
+                    'priority': rec['priority'], 'audience': rec.get('audience', 'user'), 'ts': time.time(),
+                }
             if self.quiet:
                 skip_reason, main_active = 'skipped_quiet', False
             elif eff_origin != 'main':
                 skip_reason, main_active = 'skipped_origin_draft', False
-            elif eff_audience != 'ai':
-                skip_reason, main_active = 'skipped_audience_user', False
             elif not route.allow_nudge:
                 skip_reason, main_active = f'skipped_mode_{route.mode}', False
             elif not s.tail.in_progress:
@@ -4295,12 +5125,15 @@ class CompanionEngine:
             self.maybe_nudge(
                 cid, turn_id, rec, parsed.nudge, main_active,
                 skip_reason=skip_reason, trace_id=trace_id, origin=eff_origin, platform=source_platform,
+                source_track=route.mode,
                 enqueued_tool_count=len(s.tail.tool_events), observe_elapsed_ms=total_ms,
                 tools_advanced_during_observe=tools_adv_obs,
             )
-        if not stale_turn and parsed.focus:
-            s.focus_label = parsed.focus
-        if self._is_fg(cid):
+        if not stale_turn:
+            s.focus_errors.pop(route.mode, None)
+            if eff_audience == 'user' and parsed.focus:
+                s.focus_label = parsed.focus
+        if eff_audience == 'user' and self._is_fg(cid):
             self.emit({
                 'type': 'stream', 'opinion_id': stream_oid, 'track': 'observe', 'thread_id': None,
                 'delta': '', 'done': True, 'priority': parsed.priority, 'stance': parsed.stance,
@@ -4310,33 +5143,33 @@ class CompanionEngine:
     async def _run_observe(
         self, gen: int, editor_text: str | None, slot: SessionSlot | None = None,
         origin: str | None = None, *, urgent: bool = False, since_last_realtime_s: float | None = None,
+        mode: str | None = None, force: bool = False,
     ) -> None:
         s = slot or self._slot()
         cid = s.session_id or self._conv_id()
         source_platform = s.platform or self.session.get('platform', '')
         raw_origin = origin if origin in ('main', 'draft') else ('draft' if (editor_text or '').strip() else 'main')
-        route = resolve_route(raw_origin, in_progress=s.tail.in_progress, mention_active=s.mention_active)
+        route = ROUTE_TABLE[mode] if mode in ('realtime', 'handin', 'draft') else resolve_route(raw_origin, in_progress=s.tail.in_progress, mention_active=s.mention_active)
         exec_provider, model, effort = self._resolve_task_route(route.mode, s)
         eff_origin, eff_audience = route.origin, route.audience
-        handin_forced = bool(route.mode == 'handin' and (s.handin_pending or route.force_emit))
+        # Snapshot handin_forced & handin_sig once at entry to prevent TOCTOU race with concurrent stop transitions.
+        handin_forced = bool(route.mode == 'handin' and (not s.tail.in_progress or s.mention_active or s.handin_pending))
+        effective_bypass_dedup = bool(
+            handin_forced if route.mode == 'handin'
+            else (force if route.mode == 'draft' else route.bypass_dedup)
+        )
         is_custom_exec = self._is_custom_provider(exec_provider)
         if is_custom_exec:
             custom_cfg = self.custom_apis.get(self._custom_api_id(exec_provider))
             if not custom_cfg or not custom_cfg.get('base_url'):
                 trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'custom_api_missing', 'mode': route.mode, 'exec_provider': exec_provider})
-                s.obs_running = False; return
+                return
         if not cid or cid == 'unbound' or not model or source_platform not in ('Codex', 'AGY') or (exec_provider not in ('Codex', 'AGY') and not is_custom_exec):
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=s.tail.turn_id, data={'reason': 'unbound', 'mode': route.mode, 'handin_forced': handin_forced})
-            s.obs_running = False; return
-        facts = self._backfill_sticky_doc_root(s, collector.collect_facts(s.cwd, s.tail))
+            return
         turn_id, start_tool_count = s.tail.turn_id, len(s.tail.tool_events)
+        start_branch_epoch = s.branch_epoch
         handin_sig = (turn_id, len(s.tail.assistant_finals), s.tail.last_edit_idx)
-        if turn_id and self.store.demote_stale_risks(cid, turn_id):
-            trace_log.log_event('core', 'observe', 'stale_risks_demoted', session_id=cid, turn_id=turn_id, data={'stage': 'observe_start'})
-            if self._is_fg(cid):
-                self.emit(self.snapshot_state())
-        if facts.get('claim_checks'):
-            trace_log.log_event('core', 'collector', 'claim_checks', session_id=cid, turn_id=turn_id, data={'claim_checks': facts['claim_checks']})
         is_draft = route.mode == 'draft'
         pool_plat = self._pool_platform(exec_provider)
         primary_custom_id = self._custom_api_id(exec_provider) if pool_plat == 'Custom' else ''
@@ -4356,60 +5189,69 @@ class CompanionEngine:
         tried_accounts: set[str] = set()
         if pool_plat and self.account_pools[pool_plat]['mode'] == 'rotate' and locked_acc is None:
             reason = self._pool_unavailable_reason(pool_plat, str(model or '') if pool_plat == 'Custom' else '')
-            s.focus_label = f'核对暂未完成：{reason}'
-            s.obs_running = False
+            s.focus_errors[route.mode] = f'核对暂未完成：{reason}'
             return
         trace_id, oid = uuid.uuid4().hex[:12], uuid.uuid4().hex[:10]
         stream_meta = {'audience': eff_audience, 'turn_id': turn_id, 'origin': eff_origin}
-        all_disc = self._flat_discussions(cid)
-        peer_edits = [(o.title, set(collector._extract_turn_edited_files(o.tail))) for ocid, o in self.slots.items() if ocid != cid]
-        global_probes = collector.collect_global_probes(s.tail, cwd=s.cwd or '', peer_edits=peer_edits, recent_risks=self._recent_risk_history)
-        active_ops = [o for o in self.store.list_sorted(cid) if o.get('track') != 'consult' and o.get('origin') == eff_origin]
-        pending_ai_ids = [str(o.get('opinion_id') or '') for o in active_ops if o.get('audience') == 'ai' and o.get('opinion_id')] if route.mode == 'handin' else []
+        all_disc = self._effective_discussions(cid)
+        snap, facts = self._packet_context(s, cid, source_platform)
+        if self._sync_branch_state(s, cid, source_platform, snap):
+            s.main_dirty = True
+            s.dirty_high_signal = True
+            s.dirty_urgent = True
+            self._mark_dirty(s)
+            trace_log.log_event(
+                'core', 'observe', 'observe_skipped',
+                session_id=cid, turn_id=turn_id, trace_id=trace_id,
+                data={'reason': 'branch_rollback_detected', 'mode': route.mode, 'branch_epoch': s.branch_epoch},
+            )
+            return
+        if snap is None and route.mode != 'draft':
+            trace_log.log_event(
+                'core', 'observe', 'observe_skipped',
+                session_id=cid, turn_id=turn_id, trace_id=trace_id,
+                data={
+                    'reason': 'native_snapshot_unavailable', 'origin': eff_origin,
+                    'audience': eff_audience, 'mode': route.mode,
+                    'handin_forced': handin_forced, 'exec_provider': exec_provider,
+                },
+            )
+            if handin_forced:
+                s.focus_errors[route.mode] = '交卷未完成：未能读取当前会话的原生记录'
+                if self._is_fg(cid):
+                    self.emit(self.snapshot_state())
+            return
+        user_count = len(s.tail.user_messages)
+        active_ops = self.store.list_ledger(cid, origin=eff_origin, turn_id=turn_id)
 
         def _prepare_attempt(prof_for_attempt: str | None, agy_for_attempt: str | None = None, exec_prov_for_attempt: str | None = None):
             eff_ep = exec_prov_for_attempt or exec_provider
-            tr_obj, m_track, rot, max_dt = self._resolve_observe_track(
-                s, is_draft=is_draft, exec_provider=eff_ep, model=model,
+            tr_obj, rot, max_dt = self._resolve_observe_track(
+                s, mode=route.mode, exec_provider=eff_ep, model=model,
                 source_platform=source_platform, codex_profile=prof_for_attempt, agy_profile=agy_for_attempt,
             )
-            use_tc = m_track or is_draft
-            t_cur = tr_obj.cursor if use_tc else s.tail.cursor
-            st_cur = collector.PacketCursor() if rot else collector.clone_cursor(t_cur)
-            n_disc = all_disc[tr_obj.sent_disc_total if use_tc else s.sent_disc_total:]
-            i_sent = tr_obj.cursor.sent_image_count if use_tc else s.tail.cursor.sent_image_count
-            n_imgs = list(s.tail.image_items[-2:]) if rot else list(s.tail.image_items[i_sent:])
-            r_tail, ct_drift, cn_rx = self._build_observe_runtime_tail(s, route, facts, pending_ai_ids, multi_track=m_track)
-            u_hi_c = bool(route.mode == 'handin' and (m_track or rot))
-            if route.mode == 'draft':
-                o_con = DRAFT_OBSERVE_CONTRACT
-            elif u_hi_c:
-                o_con = HANDIN_OBSERVE_CONTRACT
-            else:
-                o_con = OBSERVE_CONTRACT
-            if route.mode == 'handin' and not u_hi_c:
-                hs_note = (
-                    '【阶段切换】主 AI 已交卷，本拍受众已切换为用户本人（解除“不输出 ---PHRASING---”限制）。'
-                    '请站在用户验收结果的视角直白汇报交付可信度与关键差距；只要需要主 AI 返工、补充、核实或换路，'
-                    '务必在文末另起一行 ---PHRASING--- 后以用户第一人称附一句可直接发送给主 AI 的简短措辞。'
-                )
-                r_tail = f'{r_tail}\n{hs_note}' if r_tail else hs_note
-            f_delta = bool(pending_ai_ids) or (route.mode == 'handin' and route.bypass_dedup)
-            t_bound = (f'【已进入新轮次 {turn_id}（上一轮 {tr_obj.turn_id} 已结束，以下仅围绕本轮新进展核查，勿翻旧账）】' if (not rot and tr_obj.turn_id and tr_obj.turn_id != turn_id) else '')
+            n_disc = all_disc[tr_obj.sent_disc_total:]
+            n_imgs: list[dict] = []
+            r_tail = self._build_observe_runtime_tail(s, route, cid)
+            o_con = {
+                'realtime': OBSERVE_CONTRACT,
+                'handin': HANDIN_OBSERVE_CONTRACT,
+                'draft': DRAFT_OBSERVE_CONTRACT,
+            }[route.mode]
+            f_delta = bool((handin_forced and route.bypass_dedup) or (route.mode == 'draft' and force))
             sa_sum = collector.format_subagent_delta(s.subagent_tracker, initial=rot, commit=False) if not is_draft else ''
-            p_txt, st_sc, n_pull, u_surge, n_ft = self._build_observe_packet_surge_or_fallback(
-                s=s, cid=cid, source_platform=source_platform, mode=route.mode, rotate=rot,
+            p_txt, st_sc, n_ft = self._build_observe_packet(
+                s=s, cid=cid, snap=snap, mode=route.mode, rotate=rot,
                 turn_id=turn_id, facts=facts, active_ops=active_ops, all_disc=all_disc, new_disc=n_disc,
-                editor_text=editor_text if eff_origin == 'draft' else None, global_probes=global_probes,
-                runtime_tail=r_tail, force_delta=f_delta, turn_boundary=t_bound,
-                subagent_summary=sa_sum, staged_cursor=st_cur, track_surge_cursor=tr_obj.surge_cursor,
+                editor_text=editor_text if eff_origin == 'draft' else None,
+                runtime_tail=r_tail, force_delta=f_delta,
+                subagent_summary=sa_sum, track_surge_cursor=tr_obj.surge_cursor,
             )
-            return (tr_obj, m_track, rot, max_dt, use_tc, t_cur, st_cur, n_disc, n_imgs, u_hi_c, o_con, sa_sum, p_txt, st_sc, n_pull, u_surge, n_ft, ct_drift, cn_rx)
+            return (tr_obj, rot, max_dt, n_disc, n_imgs, o_con, sa_sum, p_txt, st_sc, n_ft)
 
-        (track, multi_track, rotate, max_delta_turns, use_track_cursor, target_cursor, staged_cursor,
-         new_disc, new_images, use_handin_contract, obs_contract, subagent_summary,
-         pkt, staged_surge_cursor, native_puller, used_surge, need_full_tail,
-         cross_turn_drift, cn_regex_hit) = _prepare_attempt(locked_cdx_profile, locked_agy_profile, exec_provider)
+        (track, rotate, max_delta_turns,
+         new_disc, new_images, obs_contract, subagent_summary,
+         pkt, staged_surge_cursor, need_full_tail) = _prepare_attempt(locked_cdx_profile, locked_agy_profile, exec_provider)
         if not pkt.strip():
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'empty_packet', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'exec_provider': exec_provider})
             track.sent_disc_total = len(all_disc)
@@ -4417,44 +5259,47 @@ class CompanionEngine:
                 s.sent_disc_total = max(s.sent_disc_total, len(all_disc))
                 if turn_id and track.tid is not None:
                     s.active_turn_id = turn_id
-            s.obs_running = False; return
-        if not route.bypass_dedup and self.store.has_done(cid, turn_id, pkt):
+            return
+        if not effective_bypass_dedup and self.store.has_done(cid, turn_id, pkt):
             trace_log.log_event('core', 'observe', 'observe_skipped', session_id=cid, turn_id=turn_id, data={'reason': 'dedup_has_done', 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'exec_provider': exec_provider})
             track.sent_disc_total = len(all_disc)
-            if not is_draft and not multi_track:
-                s.sent_disc_total = len(all_disc)
-            s.obs_running = False; return
-        start_data = {'platform': source_platform, 'exec_provider': exec_provider, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'max_delta_turns': max_delta_turns, 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'handin_direction_contract': use_handin_contract, 'surge_native': used_surge, 'need_full_tail': need_full_tail, 'turn_boundary': bool(route.mode != 'draft' and not rotate and track.turn_id and track.turn_id != turn_id), 'urgent': urgent, 'since_last_realtime_s': since_last_realtime_s, 'packet_len': len(pkt), 'packet': pkt, 'global_probes_len': len(global_probes), 'cross_turn_drift': bool(cross_turn_drift), 'cn_regex_hit': bool(cn_regex_hit), 'project_memory_len': len(facts.get('project_memory') or ''), 'subagent_summary_len': len(subagent_summary), 'image_count': len(new_images), 'active_opinion_count': len(active_ops), 'new_disc_count': len(new_disc)}
+            if not is_draft:
+                s.sent_disc_total = max(s.sent_disc_total, len(all_disc))
+            return
+        start_data = {'platform': source_platform, 'exec_provider': exec_provider, 'model': model, 'effort': effort or 'follow', 'rotate': rotate, 'max_delta_turns': max_delta_turns, 'origin': eff_origin, 'audience': eff_audience, 'mode': route.mode, 'handin_forced': handin_forced, 'handin_direction_contract': (route.mode == 'handin'), 'surge_native': (snap is not None), 'need_full_tail': need_full_tail, 'turn_boundary': bool(route.mode != 'draft' and not rotate and track.turn_id and track.turn_id != turn_id), 'urgent': urgent, 'since_last_realtime_s': since_last_realtime_s, 'packet_len': len(pkt), 'packet': pkt, 'project_memory_len': len(facts.get('project_memory') or ''), 'subagent_summary_len': len(subagent_summary), 'image_count': len(new_images), 'active_opinion_count': len(active_ops), 'new_disc_count': len(new_disc)}
         if exec_provider == 'Codex':
             start_data['codex_profile'] = locked_cdx_label
         trace_log.log_event('core', 'observe', 'observe_start', session_id=cid, turn_id=turn_id, trace_id=trace_id, data=start_data)
-        self._begin_op(s)
-        if self._is_fg(cid):
-            self.emit(self.snapshot_state())
         obs_t0, ran_model_call = time.perf_counter(), False
         parser_ref = [StreamParser()]
-        _stream_oid = lambda: parser_ref[0].target_id or oid
+        _stream_oid = lambda: oid
+        self._begin_op(s)
         try:
+            if self._is_fg(cid):
+                self.emit(self.snapshot_state())
             while True:
+                ch = None
                 parser, pushed_focus, raw_chunks = StreamParser(), '', []
                 parser_ref[0] = parser
                 def _on_delta(chunk: str) -> None:
                     nonlocal pushed_focus
-                    if gen != s.session_gen: return
+                    if gen != s.session_gen or s.branch_epoch != start_branch_epoch: return
                     cur_p = parser_ref[0]
                     raw_chunks.append(chunk); out = cur_p.feed(chunk)
                     if turn_id and s.tail.turn_id and turn_id != s.tail.turn_id: return
                     if cur_p.focus and cur_p.focus != pushed_focus:
-                        pushed_focus = cur_p.focus; s.focus_label = cur_p.focus
-                        if self._is_fg(cid): self.emit(self.snapshot_state())
-                    if out and self._is_fg(cid):
+                        pushed_focus = cur_p.focus
+                        if eff_audience == 'user':
+                            s.focus_label = cur_p.focus
+                            if self._is_fg(cid): self.emit(self.snapshot_state())
+                    if out and eff_audience == 'user' and self._is_fg(cid):
                         self.emit({'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None, 'delta': out, 'done': False, 'priority': cur_p.priority, 'stance': cur_p.stance, **stream_meta})
                 try:
-                    ch = await self._prepare_observe_channel(gen, s, track, exec_provider=exec_provider, is_draft=is_draft, multi_track=multi_track, rotate=rotate, model=model, effort=effort, obs_contract=obs_contract, turn_id=turn_id, codex_profile=locked_cdx_profile, agy_profile=locked_agy_profile)
+                    ch = await self._prepare_observe_channel(gen, s, track, exec_provider=exec_provider, rotate=rotate, model=model, effort=effort, obs_contract=obs_contract, turn_id=turn_id, codex_profile=locked_cdx_profile, agy_profile=locked_agy_profile)
                     if ch is None: return
                     text_in = pkt
                     ran_model_call = True
-                    turn_res = await self._invoke_observe_channel(s, track, ch=ch, is_draft=is_draft, multi_track=multi_track, model=model, text_in=text_in, on_delta=_on_delta, images=new_images, effort=effort)
+                    turn_res = await self._invoke_observe_channel(track, ch=ch, model=model, text_in=text_in, on_delta=_on_delta, images=new_images, effort=effort)
                     if gen != s.session_gen: return
                     if pool_plat == 'Codex':
                         self._account_last_used['Codex'] = locked_cdx_label
@@ -4463,23 +5308,20 @@ class CompanionEngine:
                     elif pool_plat == 'Custom':
                         self._account_last_used['Custom'] = locked_custom_id
                     tr = turn_res if isinstance(turn_res, dict) else {}
-                    collector.commit_cursor(target_cursor, staged_cursor)
-                    track.surge_cursor.commit(staged_surge_cursor)
-                    if not use_track_cursor:
-                        collector.sync_cursor_from_tail(track.cursor, s.tail)
-                    if subagent_summary and not is_draft:
-                        collector.format_subagent_delta(s.subagent_tracker, initial=rotate, commit=True)
+                    rolled_back = (s.branch_epoch != start_branch_epoch)
+                    stale_turn = (
+                        rolled_back
+                        or len(s.tail.user_messages) != user_count
+                        or bool(turn_id and s.tail.turn_id and turn_id != s.tail.turn_id)
+                    )
+                    # Commit delivered cursor on normal turn advance (never on branch rollback).
+                    if not rolled_back:
+                        track.surge_cursor.commit(staged_surge_cursor)
+                        if subagent_summary and not is_draft:
+                            collector.format_subagent_delta(s.subagent_tracker, initial=rotate, commit=True)
                     tail, parsed = parser.finish()
-                    stale_turn, sent_bytes, extra_turns, need_read_meta = bool(turn_id and s.tail.turn_id and turn_id != s.tail.turn_id), len(text_in.encode('utf-8')), 0, None
-                    if parsed.action == 'need_read' and parsed.need_read and not stale_turn:
-                        allow_next = (parsed.need_read.get('kind') == 'handles' and native_puller is not None)
-                        parser = StreamParser(allow_need_read=allow_next)
-                        parser_ref[0] = parser
-                        aborted, tr, parser, tail, parsed, sent_bytes, extra_turns, need_read_meta, stale_turn = await self._run_need_read_followup(gen=gen, s=s, cid=cid, turn_id=turn_id, trace_id=trace_id, facts=facts, track=track, ch=ch, is_draft=is_draft, multi_track=multi_track, model=model, effort=effort, on_delta=_on_delta, parser=parser, raw_chunks=raw_chunks, tr=tr, parsed=parsed, sent_bytes=sent_bytes, obs_t0=obs_t0, native_puller=native_puller, parser_ref=parser_ref)
-                        if aborted: return
-                    elif parsed.action == 'need_read':
-                        parsed, tail = ParseResult(action='silent', focus=parsed.focus, need_read_suppressed=True), ''
-                    self._apply_observe_outcome(s=s, cid=cid, turn_id=turn_id, trace_id=trace_id, oid=oid, stream_oid=_stream_oid(), stream_meta=stream_meta, route=route, source_platform=source_platform, exec_provider=exec_provider, model=model, effort=effort, eff_origin=eff_origin, eff_audience=eff_audience, handin_forced=handin_forced, handin_sig=handin_sig, track=track, is_draft=is_draft, multi_track=multi_track, pkt=pkt, all_disc=all_disc, global_probes=global_probes, new_images=new_images, raw_chunks=raw_chunks, tr=tr, tail=tail, parsed=parsed, sent_bytes=sent_bytes, extra_turns=extra_turns, start_tool_count=start_tool_count, obs_t0=obs_t0, stale_turn=stale_turn, need_read_meta=need_read_meta, codex_profile=locked_cdx_label)
+                    sent_bytes, extra_turns = len(text_in.encode('utf-8')), 0
+                    self._apply_observe_outcome(s=s, cid=cid, turn_id=turn_id, trace_id=trace_id, oid=oid, stream_oid=_stream_oid(), stream_meta=stream_meta, route=route, source_platform=source_platform, exec_provider=exec_provider, model=model, effort=effort, eff_origin=eff_origin, eff_audience=eff_audience, handin_forced=handin_forced, handin_sig=handin_sig, track=track, is_draft=is_draft, pkt=pkt, all_disc=all_disc, new_images=new_images, raw_chunks=raw_chunks, tr=tr, tail=tail, parsed=parsed, sent_bytes=sent_bytes, extra_turns=extra_turns, start_tool_count=start_tool_count, obs_t0=obs_t0, stale_turn=stale_turn, codex_profile=locked_cdx_label)
                     break
                 except Exception as e:
                     if (
@@ -4492,8 +5334,8 @@ class CompanionEngine:
                         cd_dur = _cooldown_seconds_for_error(e, exec_provider, self.codex_cooldown_s)
                         cooled = self._mark_account_cooldown(pool_plat, cur_acc, duration_s=cd_dur)
                         tried_accounts.add(cooled)
-                        await self._reset_channel(exec_provider, codex_profile=locked_cdx_profile, agy_profile=locked_agy_profile)
-                        self._mirror_track_reset(s, track, tid=None, turn_id='', is_draft=is_draft, multi_track=multi_track)
+                        await self._reset_channel(exec_provider, codex_profile=locked_cdx_profile, agy_profile=locked_agy_profile, expected_ch=ch)
+                        self._reset_track(track, tid=None, turn_id='')
                         next_acc = self._resolve_account(
                             pool_plat, s, primary_id=primary_custom_id, exclude=tried_accounts,
                             required_model=str(model or '') if pool_plat == 'Custom' else '',
@@ -4517,10 +5359,9 @@ class CompanionEngine:
                             else:
                                 locked_custom_id = next_acc
                                 exec_provider = f'Custom:{next_acc}'
-                            (track, multi_track, rotate, max_delta_turns, use_track_cursor, target_cursor, staged_cursor,
-                             new_disc, new_images, use_handin_contract, obs_contract, subagent_summary,
-                             pkt, staged_surge_cursor, native_puller, used_surge, need_full_tail,
-                             cross_turn_drift, cn_regex_hit) = _prepare_attempt(locked_cdx_profile, locked_agy_profile, exec_provider)
+                            (track, rotate, max_delta_turns,
+                             new_disc, new_images, obs_contract, subagent_summary,
+                             pkt, staged_surge_cursor, need_full_tail) = _prepare_attempt(locked_cdx_profile, locked_agy_profile, exec_provider)
                             continue
                         trace_log.log_event(
                             'core', 'account_pool',
@@ -4528,11 +5369,11 @@ class CompanionEngine:
                             session_id=cid, turn_id=turn_id, trace_id=trace_id,
                             data={'platform': pool_plat, 'tried_profiles': sorted(tried_accounts), 'mode': route.mode},
                         )
-                        if route.mode == 'handin':
+                        if handin_forced and (s.tail.turn_id, len(s.tail.assistant_finals), s.tail.last_edit_idx) == handin_sig:
                             s.handin_pending = False; s.handin_since = 0.0
                         reason = self._pool_unavailable_reason(pool_plat, str(model or '') if pool_plat == 'Custom' else '')
-                        s.focus_label = f'核对暂未完成：{reason}'
-                        if self._is_fg(cid):
+                        s.focus_errors[route.mode] = f'核对暂未完成：{reason}'
+                        if eff_audience == 'user' and self._is_fg(cid):
                             self.emit({'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None, 'delta': '', 'done': True, **stream_meta})
                         break
                     raise
@@ -4540,44 +5381,54 @@ class CompanionEngine:
             trace_log.log_event('core', 'observe', 'observe_cancelled', session_id=cid, turn_id=turn_id, trace_id=trace_id, data={'elapsed_ms': round((time.perf_counter() - obs_t0) * 1000, 1)}); return
         except Exception as e:
             cdx_profile = locked_cdx_label if exec_provider == 'Codex' else None
-            trace_log.log_event('core', 'observe', 'observe_error', session_id=cid, turn_id=turn_id, trace_id=trace_id, data={'error_type': type(e).__name__, 'error': str(e)[:400], 'elapsed_ms': round((time.perf_counter() - obs_t0) * 1000, 1), 'exec_provider': exec_provider, **({'codex_profile': cdx_profile} if exec_provider == 'Codex' else {})})
+            label, reset_thread, reset_channel = _classify_channel_error(e, provider=exec_provider, codex_profile=cdx_profile)
+            trace_log.log_event('core', 'observe', 'observe_error', session_id=cid, turn_id=turn_id, trace_id=trace_id, data={**_log_error_fields(e, provider=exec_provider, label=label), 'elapsed_ms': round((time.perf_counter() - obs_t0) * 1000, 1), 'exec_provider': exec_provider, **({'codex_profile': cdx_profile} if exec_provider == 'Codex' else {})})
             if gen == s.session_gen:
-                if route.mode == 'handin': s.handin_pending = False; s.handin_since = 0.0
-                label, reset_thread, reset_channel = _classify_channel_error(e, provider=exec_provider, codex_profile=cdx_profile)
+                if handin_forced and (s.tail.turn_id, len(s.tail.assistant_finals), s.tail.last_edit_idx) == handin_sig:
+                    s.handin_pending = False; s.handin_since = 0.0
                 if reset_thread:
-                    self._mirror_track_reset(s, track, tid=None, turn_id='', is_draft=is_draft, multi_track=multi_track)
+                    old_tid = track.tid
+                    self._reset_track(track, tid=None, turn_id='')
+                    if not reset_channel and old_tid and (cur_ch := locals().get('ch')) is not None and hasattr(cur_ch, 'close_thread'):
+                        await cur_ch.close_thread(old_tid)
                 if reset_channel:
-                    await self._reset_channel(exec_provider, locked_cdx_profile, locked_agy_profile)
-                s.focus_label = f'核对暂未完成：{label}'
-                if self._is_fg(cid): self.emit({'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None, 'delta': '', 'done': True, **stream_meta})
+                    if getattr(e, 'already_reset', False):
+                        eff_acc = (
+                            self._norm_codex_key(locked_cdx_profile) if exec_provider == 'Codex'
+                            else ((locator.agy_account(locked_agy_profile) or 'default') if exec_provider == 'AGY'
+                                  else (self._custom_api_id(exec_provider) if self._is_custom_provider(exec_provider) else ''))
+                        )
+                        self._invalidate_channel_threads(exec_provider, eff_acc)
+                    else:
+                        await self._reset_channel(exec_provider, locked_cdx_profile, locked_agy_profile, expected_ch=ch)
+                s.focus_errors[route.mode] = f'核对暂未完成：{label}'
+                if eff_audience == 'user' and self._is_fg(cid): self.emit({'type': 'stream', 'opinion_id': _stream_oid(), 'track': 'observe', 'thread_id': None, 'delta': '', 'done': True, **stream_meta})
         finally:
             if gen == s.session_gen:
-                if ran_model_call and route.mode in ('realtime', 'handin'): s.last_realtime_done_at = time.monotonic()
-                s.obs_running = False; self._end_op(s)
+                if ran_model_call and (route.mode == 'realtime' or handin_forced):
+                    s.last_realtime_done_at = time.monotonic()
+                self._end_op(s)
                 if self._is_fg(cid): self.emit(self.snapshot_state())
                 elif self._background_risk_sig(self._conv_id()) != self._last_emitted_bg_sig:
-                    snap = self.snapshot_state()
-                    trace_log.log_event('core', 'observe', 'background_risks_changed', session_id=self._conv_id(), data={'background_risks': snap['status']['background_risks']})
-                    self.emit(snap)
+                    ui_snap = self.snapshot_state()
+                    trace_log.log_event('core', 'observe', 'background_risks_changed', session_id=self._conv_id(), data={'background_risks': ui_snap['status']['background_risks']})
+                    self.emit(ui_snap)
 
     async def handle_ask(self, msg: dict) -> None:
         prompt = str(msg.get('prompt') or '').strip()
         if not prompt:
             return
-        if self._is_remote_mirror_active():
-            tid_ui = str(msg.get('thread_id') or uuid.uuid4().hex[:10])
-            oid = uuid.uuid4().hex[:10]
-            self.emit({
-                'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
-                'delta': '当前为公司端只读镜像，实时同步公司另想提醒；暂不支持跨机追问。',
-                'done': True, 'priority': 'normal', 'stance': 'aligned',
-            })
-            return
+        is_mirror = self._is_remote_mirror_active()
+        mirror_sess = (self._mirror_view.get('session') or {}) if is_mirror else {}
         angle = str(msg.get('angle') or 'free')
         source = str(msg.get('source') or '')
         extra_meta = {'prompt': prompt, **({'source': source} if source else {})}
-        slot = self._slot()
-        cid = slot.session_id or self._conv_id()
+        if is_mirror:
+            cid = str(mirror_sess.get('id') or '').strip()
+            slot = self._mirror_slot(cid)
+        else:
+            slot = self._slot()
+            cid = slot.session_id or self._conv_id()
         self._load_discussions_if_needed(cid, slot)
         tid_ui = str(msg.get('thread_id') or uuid.uuid4().hex[:10])
         disc = self.discussions.setdefault(cid, {}).setdefault(tid_ui, [])
@@ -4588,8 +5439,15 @@ class CompanionEngine:
         dgen = slot.disc_gen
         def _ask_valid() -> bool:
             return gen == slot.session_gen and dgen == slot.disc_gen
-        source_platform = slot.platform or self.session.get('platform', '')
-        exec_provider, model, effort = self._resolve_task_route('consult', slot)
+        def _ask_is_fg() -> bool:
+            if is_mirror:
+                return self._is_remote_mirror_active() and str((self._mirror_view.get('session') or {}).get('id') or '').strip() == cid
+            return self._is_fg(cid)
+        source_platform = (str(mirror_sess.get('platform') or '') if is_mirror else (slot.platform or self.session.get('platform', '')))
+        route_slot = slot
+        if is_mirror and not slot.platform and source_platform in ('Codex', 'AGY'):
+            route_slot = SessionSlot(session_id=cid, platform=source_platform, title=str(mirror_sess.get('title') or ''))
+        exec_provider, model, effort = self._resolve_task_route('consult', route_slot)
         ask_pool_plat = self._pool_platform(exec_provider)
         ask_primary_custom_id = self._custom_api_id(exec_provider) if ask_pool_plat == 'Custom' else ''
         locked_ask_acc: str | None = (
@@ -4627,13 +5485,13 @@ class CompanionEngine:
                 session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
                 data={'source': source, 'angle': angle, 'prompt': prompt, 'error_type': 'custom_api_missing' if is_custom_ask else 'unbound', 'error': msg_txt},
             )
-            if self._is_fg(cid):
+            if _ask_is_fg():
                 self.emit(self.snapshot_state())
             return
         self._begin_op(slot)
         slot.ask_inflight += 1
         self._set_ask_inflight(+1, cid)
-        if self._is_fg(cid):
+        if _ask_is_fg():
             self.emit(self.snapshot_state())
         buf: list[str] = []
         pending_out = ''
@@ -4672,69 +5530,102 @@ class CompanionEngine:
             if ask_pool_plat and self.account_pools[ask_pool_plat]['mode'] == 'rotate' and locked_ask_acc is None:
                 raise RuntimeError(self._pool_unavailable_reason(ask_pool_plat, str(model or '') if ask_pool_plat == 'Custom' else ''))
             while True:
+                ch = None
+                in_append = False
                 buf.clear()
                 pending_out = ''
-                if ask_pool_plat == 'Codex' and locked_cdx_ask and (source_platform != 'Codex' or locked_cdx_ask != (slot.profile or None)):
-                    consult_key_model = f'{model or ""}@{locked_cdx_ask}'
-                elif ask_pool_plat == 'AGY' and locked_agy_ask and locked_agy_ask != 'default':
-                    consult_key_model = f'{model or ""}@{locked_agy_ask}'
-                else:
-                    consult_key_model = str(model or '')
-                consult_key = (exec_provider, consult_key_model)
+                consult_key_model = str(model or '')
+                ask_eff_acc = (
+                    self._norm_codex_key(locked_cdx_ask) if ask_pool_plat == 'Codex'
+                    else ((locator.agy_account(locked_agy_ask) or 'default') if ask_pool_plat == 'AGY' else locked_custom_ask_id)
+                )
+                consult_key = (exec_provider, consult_key_model, ask_eff_acc)
                 ctid = slot.consult_threads.get(tid_ui)
-                if ctid is not None and slot.consult_meta.get(tid_ui) not in (None, consult_key):
+                prev_meta = slot.consult_meta.get(tid_ui)
+                if ctid is not None and prev_meta is not None and prev_meta != consult_key:
+                    old_ctid = slot.consult_threads.pop(tid_ui, None)
+                    slot.consult_meta.pop(tid_ui, None)
+                    slot.consult_cursors.pop(tid_ui, None)
+                    if old_ctid:
+                        self._schedule_close_tid(prev_meta[0], old_ctid)
                     ctid = None
                 ask_images: list[dict] = []
-                def _on_delta(chunk: str) -> None:
+                ask_phase = 'initial'
+
+                def _emit_consult_text(text: str) -> None:
                     nonlocal pending_out
-                    if not _ask_valid():
+                    if not text:
                         return
-                    buf.append(chunk)
-                    pending_out += chunk
+                    buf.append(text)
+                    pending_out += text
                     if out := _flush_consult(False):
-                        if self._is_fg(cid):
+                        if _ask_is_fg():
                             self.emit({
                                 'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
                                 'delta': out, 'done': False, 'priority': 'normal', 'stance': consult_stance,
                             })
 
-                def _build_consult_query(*, is_initial: bool) -> tuple[str, collector.PacketCursor, surge_models.TrackCursor, list[dict]]:
-                    facts_q = self._backfill_sticky_doc_root(slot, collector.collect_facts(slot.cwd, slot.tail))
-                    active_ops_q = self.store.list_sorted(cid)
+                def _on_delta(chunk: str) -> None:
+                    if not _ask_valid():
+                        return
+                    _emit_consult_text(chunk)
+
+                def _build_consult_query(*, is_initial: bool) -> tuple[str, surge_models.TrackCursor, list[dict]]:
+                    if is_mirror:
+                        m_lines = [
+                            f"【远端镜像会话上下文】\n标题：{mirror_sess.get('title') or ''}",
+                            f"当前焦点：{mirror_sess.get('focus_label') or ''}",
+                        ]
+                        m_ops = mirror_sess.get('opinions') or []
+                        if m_ops:
+                            m_lines.append('当前意见：')
+                            for op in m_ops:
+                                if isinstance(op, dict):
+                                    m_lines.append(f"- {op.get('summary') or ''}\n  {op.get('body') or ''}")
+                        ctx_m = '\n'.join(m_lines)
+                        if is_initial:
+                            return f"【视角】{angle}\n\n{ctx_m}\n\n【用户提问】\n{prompt}", surge_models.TrackCursor(), []
+                        return f"【视角】{angle}\n\n{ctx_m}\n\n【用户追问】\n{prompt}", surge_models.TrackCursor(), []
+                    snap_q, facts_q = self._packet_context(slot, cid, source_platform)
                     if is_initial:
-                        staged_c = collector.PacketCursor()
                         staged_sc = surge_models.TrackCursor()
-                        imgs_q = list(slot.tail.image_items[-2:])
                     else:
-                        prev_c, prev_sc = slot.consult_cursors.get(tid_ui) or (collector.PacketCursor(), surge_models.TrackCursor())
-                        staged_c = collector.clone_cursor(prev_c)
+                        prev_sc = slot.consult_cursors.get(tid_ui) or surge_models.TrackCursor()
                         staged_sc = prev_sc.clone()
-                        imgs_q = list(slot.tail.image_items[staged_c.sent_image_count:])
-                    ctx_q, staged_sc, _np, _us, _nft = self._build_observe_packet_surge_or_fallback(
-                        s=slot, cid=cid, source_platform=source_platform, mode='consult', rotate=is_initial,
+                    active_ops_q = self.store.list_sorted(cid)
+                    no_snap_note = '【注：当前会话暂无可读原生记录，以下仅基于已有北极星与用户提问作答】' if snap_q is None else ''
+                    ctx_q, staged_sc, _nft = self._build_observe_packet(
+                        s=slot, cid=cid, snap=snap_q, mode='consult', rotate=is_initial,
                         turn_id=slot.tail.turn_id, facts=facts_q, active_ops=active_ops_q,
-                        all_disc=[], new_disc=[], editor_text=None, global_probes='',
-                        runtime_tail='', force_delta=is_initial, turn_boundary='', subagent_summary='',
-                        staged_cursor=staged_c, track_surge_cursor=staged_sc,
+                        all_disc=[], new_disc=[], editor_text=None,
+                        runtime_tail=no_snap_note, force_delta=is_initial, subagent_summary='',
+                        track_surge_cursor=staged_sc,
                     )
                     if is_initial:
-                        return f"【视角】{angle}\n\n{ctx_q}\n\n【用户提问】\n{prompt}", staged_c, staged_sc, imgs_q
+                        return f"【视角】{angle}\n\n{ctx_q}\n\n【用户提问】\n{prompt}", staged_sc, []
                     if ctx_q.strip():
-                        return f"【视角】{angle}\n\n【自上次询问以来的最新进展】\n{ctx_q}\n\n【用户追问】\n{prompt}", staged_c, staged_sc, imgs_q
-                    return f"【视角】{angle}\n\n【用户追问】\n{prompt}", staged_c, staged_sc, imgs_q
+                        return f"【视角】{angle}\n\n【自上次询问以来的最新进展】\n{ctx_q}\n\n【用户追问】\n{prompt}", staged_sc, []
+                    return f"【视角】{angle}\n\n【用户追问】\n{prompt}", staged_sc, []
 
                 try:
                     ch = await self._ensure_channel(exec_provider, slot, codex_profile=locked_cdx_ask, agy_profile=locked_agy_ask)
                     if ch is None:
                         raise RuntimeError('自定义 API 未配置或已被删除')
                     is_init_q = ctid is None
+                    full_q, staged_sc_q, ask_images = _build_consult_query(is_initial=is_init_q)
                     if is_init_q:
                         ctid = await ch.open_thread(model, CONSULT_CONTRACT, effort=effort)
                         if _ask_valid():
                             slot.consult_threads[tid_ui] = ctid
                             slot.consult_meta[tid_ui] = consult_key
-                    full_q, staged_c_q, staged_sc_q, ask_images = _build_consult_query(is_initial=is_init_q)
-                    ask_res = await ch.run_turn(ctid, model, full_q, _on_delta, effort=effort, images=ask_images)
+                    turn_kw = {'effort': effort, 'images': ask_images}
+                    if isinstance(ch, CodexChannel):
+                        turn_kw['idle_timeout_s'] = CODEX_ASK_IDLE_TIMEOUT_S
+                    elif isinstance(ch, AgyChannel):
+                        turn_kw['idle_timeout_s'] = AGY_ASK_IDLE_TIMEOUT_S
+                    ask_res = await ch.run_turn(ctid, model, full_q, _on_delta, **turn_kw)
+                    ar_merged = dict(ask_res) if isinstance(ask_res, dict) else {}
+                    ask_res = ar_merged
                     if ask_pool_plat == 'Codex':
                         self._account_last_used['Codex'] = locked_cdx_ask_label
                     elif ask_pool_plat == 'AGY':
@@ -4753,7 +5644,7 @@ class CompanionEngine:
                         cd_dur_ask = _cooldown_seconds_for_error(e_ask, exec_provider, self.codex_cooldown_s)
                         cooled = self._mark_account_cooldown(ask_pool_plat, cur_ask_acc, duration_s=cd_dur_ask)
                         tried_ask_profiles.add(cooled)
-                        await self._reset_channel(exec_provider, codex_profile=locked_cdx_ask, agy_profile=locked_agy_ask)
+                        await self._reset_channel(exec_provider, codex_profile=locked_cdx_ask, agy_profile=locked_agy_ask, expected_ch=ch)
                         slot.consult_threads.pop(tid_ui, None)
                         slot.consult_meta.pop(tid_ui, None)
                         slot.consult_cursors.pop(tid_ui, None)
@@ -4795,9 +5686,9 @@ class CompanionEngine:
             if (new_tid := (ar.get('tid') or ar.get('sid'))) and new_tid != ctid:
                 slot.consult_threads[tid_ui] = new_tid
                 slot.consult_meta[tid_ui] = consult_key
-            slot.consult_cursors[tid_ui] = (staged_c_q, staged_sc_q)
+            slot.consult_cursors[tid_ui] = staged_sc_q
             if tail := _flush_consult(True):
-                if self._is_fg(cid):
+                if _ask_is_fg():
                     self.emit({
                         'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
                         'delta': tail, 'done': False, 'priority': 'normal', 'stance': consult_stance,
@@ -4829,16 +5720,17 @@ class CompanionEngine:
                     'model': model or '', 'effort': effort or 'follow', 'platform': source_platform, 'exec_provider': exec_provider,
                     **({'codex_profile': locked_cdx_ask_label} if exec_provider == 'Codex' else {}),
                     'linked_opinion_id': linked_oid or '', 'draft_phrasing': eff_phrasing, 'suggested_append': eff_phrasing,
-                    'ttft_ms': ttft_ms, 'total_ms': total_ms, 'usage': ar.get('usage') or {},
+                    'ttft_ms': ttft_ms, 'total_ms': total_ms, 'usage': ar.get('usage') or {}, 'tool_call_count': int(ar.get('tool_call_count') or 0),
                     'image_count': int(ar.get('image_count', len(ask_images))),
                     'image_fallback': bool(ar.get('image_fallback', False)),
                     'transient_retry': bool(ar.get('transient_retry', False)),
                 },
             )
             if cid in self.slots:
+                slot.seen_disc_total = max(slot.seen_disc_total, len(self._effective_discussions(cid)))
                 slot.main_dirty = True
                 self._mark_dirty(slot)
-            if self._is_fg(cid):
+            if _ask_is_fg():
                 self.emit({
                     'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui,
                     'delta': '', 'done': True, 'priority': 'normal', 'stance': consult_stance,
@@ -4847,34 +5739,47 @@ class CompanionEngine:
             return
         except Exception as e:
             cdx_profile_err = locked_cdx_ask_label if exec_provider == 'Codex' else None
+            label, reset_thread, reset_channel = _classify_channel_error(e, provider=exec_provider, codex_profile=cdx_profile_err, max_len=160)
             trace_log.log_event(
                 'core', 'ask', 'ask_error',
                 session_id=cid, turn_id=slot.tail.turn_id, opinion_id=oid, trace_id=trace_id,
                 data={
                     'source': source, 'angle': angle, 'prompt': prompt,
-                    'error_type': type(e).__name__, 'error': str(e)[:400],
+                    **_log_error_fields(e, provider=exec_provider, label=label),
+                    'phase': ask_phase,
+                    'elapsed_ms': round((time.perf_counter() - ask_t0) * 1000, 1),
                     'exec_provider': exec_provider,
                     **({'codex_profile': cdx_profile_err} if exec_provider == 'Codex' and cdx_profile_err else {}),
                 },
             )
             if _ask_valid():
-                label, reset_thread, reset_channel = _classify_channel_error(e, provider=exec_provider, codex_profile=cdx_profile_err, max_len=160)
-                if reset_thread:
-                    slot.consult_threads.pop(tid_ui, None)
+                if reset_thread or isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+                    old_ctid = slot.consult_threads.pop(tid_ui, None)
                     slot.consult_meta.pop(tid_ui, None)
                     slot.consult_cursors.pop(tid_ui, None)
+                    if not reset_channel and old_ctid and (cur_ch := locals().get('ch')) is not None and hasattr(cur_ch, 'close_thread'):
+                        await cur_ch.close_thread(old_ctid)
                 if reset_channel:
-                    await self._reset_channel(exec_provider, locked_cdx_ask, locked_agy_ask)
-                disc.append({'role': 'assistant', 'content': f'本次讨论未完成：{label}', **extra_meta})
+                    if getattr(e, 'already_reset', False):
+                        eff_ask_acc = (
+                            self._norm_codex_key(locked_cdx_ask) if exec_provider == 'Codex'
+                            else ((locator.agy_account(locked_agy_ask) or 'default') if exec_provider == 'AGY'
+                                  else (self._custom_api_id(exec_provider) if self._is_custom_provider(exec_provider) else ''))
+                        )
+                        self._invalidate_channel_threads(exec_provider, eff_ask_acc)
+                    else:
+                        await self._reset_channel(exec_provider, locked_cdx_ask, locked_agy_ask, expected_ch=locals().get('ch'))
+                disc.append({'role': 'assistant', 'content': f'本次讨论未完成：{label}', 'error': True, **extra_meta})
                 self._save_discussions(cid)
-                if self._is_fg(cid):
+                slot.seen_disc_total = max(slot.seen_disc_total, len(self._effective_discussions(cid)))
+                if _ask_is_fg():
                     self.emit({'type': 'stream', 'opinion_id': oid, 'track': 'consult', 'thread_id': tid_ui, 'delta': '', 'done': True})
         finally:
             slot.ask_inflight = max(0, slot.ask_inflight - 1)
             self._set_ask_inflight(-1, cid)
             if gen == slot.session_gen:
                 self._end_op(slot)
-                if self._is_fg(cid):
+                if _ask_is_fg():
                     self.emit(self.snapshot_state())
                 elif self._background_risk_sig(self._conv_id()) != self._last_emitted_bg_sig:
                     snap = self.snapshot_state()
@@ -4931,10 +5836,10 @@ async def run_stdio_loop() -> None:
                 await engine.bind_snapshot(msg)
             elif mtype == 'adopt':
                 engine.handle_adopt(msg)
-            elif mtype == 'complete_accept':
-                engine.handle_complete_accept(msg)
             elif mtype == 'review_draft':
                 engine.handle_review_draft(msg)
+            elif mtype == 'polish_draft':
+                engine.handle_polish_draft(msg)
             elif mtype == 'undo':
                 engine.handle_undo(msg)
             elif mtype == 'ask':
@@ -4950,20 +5855,27 @@ async def run_stdio_loop() -> None:
                 ch.abort()
             except Exception:
                 pass
-        slot_tasks = [s.obs_task for s in engine.slots.values() if s.obs_task and not s.obs_task.done()]
+        slot_tasks = [
+            t for s in engine.slots.values()
+            for t in (*s.obs_tasks.values(), s.polish_task)
+            if t is not None and not t.done()
+        ]
         all_tasks = list(pending) + list(engine._bg_tasks) + slot_tasks
         if all_tasks:
             try:
-                await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=5.0)
+                await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=2.0)
             except asyncio.TimeoutError:
                 for t in all_tasks:
                     if not t.done():
                         t.cancel()
-        for ch in list(engine.codex_channels.values()) + list(engine.custom_channels.values()) + ([engine.agy] if engine.agy is not None else []):
+        async def _safe_close(target_ch) -> None:
             try:
-                await ch.close()
+                await target_ch.close()
             except Exception:
                 pass
+        all_chs = engine._all_channels()
+        if all_chs:
+            await asyncio.gather(*(_safe_close(ch) for ch in all_chs), return_exceptions=True)
         engine.close_mirror()
         trace_log.log_event('core', 'lifecycle', 'engine_stop', session_id=engine._conv_id(), data={'slot_count': len(engine.slots)})
 
