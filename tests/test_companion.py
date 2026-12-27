@@ -2418,6 +2418,8 @@ class EngineAsyncRegressionTests(unittest.IsolatedAsyncioTestCase):
             try:
                 with tempfile.TemporaryDirectory() as fake_home, \
                      mock.patch('channels.asyncio.create_subprocess_exec', side_effect=_fake_exec), \
+                     mock.patch('channels._find_serena', return_value='fake-serena'), \
+                     mock.patch('channels._filesystem_mcp_spec', return_value=('node', ['index.js', '--read-only'])), \
                      mock.patch.object(companion.locator, 'agy_cli_path', return_value='fake-agy'), \
                      mock.patch.object(companion.locator, 'codex_home', return_value=Path(fake_home)), \
                      mock.patch.object(companion.locator, 'codex_cli_path', return_value='fake-codex'):
