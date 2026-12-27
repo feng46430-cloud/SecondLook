@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="260" viewBox="0 0 480 260" role="img" aria-labelledby="title">
+  <title id="title">跨轮提醒递送前，核对原消息的位置和内容。匹配则继续检查递送条件，不匹配则丢弃旧提醒。</title>
+  <rect width="480" height="260" rx="16" fill="#f6f7ff"/>
+  <g fill="none" stroke="#8186b9" stroke-width="2">
+    <path d="M240 58v28m0 54v26H126q-8 0-8 8v21m122-29h114q8 0 8 8v21"/>
+    <path d="m234 80 6 6 6-6M112 189l6 6 6-6m232 0 6 6 6-6"/>
+  </g>
+  <rect x="120" y="14" width="240" height="44" rx="12" fill="#373568"/>
+  <rect x="94" y="92" width="292" height="48" rx="10" fill="#fff" stroke="#c1c6e1"/>
+  <rect x="14" y="200" width="208" height="46" rx="10" fill="#dcefff"/>
+  <rect x="258" y="200" width="208" height="46" rx="10" fill="#e8e2ff"/>
+  <g font-family="system-ui, sans-serif" font-size="20" text-anchor="middle" fill="#272746">
+    <text x="240" y="43" fill="#fff">待发送的跨轮提醒</text>
+    <text x="240" y="123">原位置和内容仍匹配吗？</text>
+    <text x="92" y="173" fill="#555581">是</text>
+    <text x="388" y="173" fill="#555581">否</text>
+    <text x="118" y="230" font-weight="bold" fill="#1c527b">继续检查递送条件</text>
+    <text x="362" y="230" font-weight="bold" fill="#4834a0">丢弃旧提醒</text>
+  </g>
+</svg>

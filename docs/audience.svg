@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="260" viewBox="0 0 480 260" role="img" aria-labelledby="title">
+  <title id="title">另想跟随同一段对话。草稿审阅和独立讨论给你，执行与交卷核查的提醒在启用步间提醒后递送给主 AI。</title>
+  <rect width="480" height="260" rx="16" fill="#f6f7ff"/>
+  <g fill="none" stroke="#8186b9" stroke-width="2">
+    <path d="M240 58v14H126q-8 0-8 8v8m122-16h114q8 0 8 8v8M118 142v53m244-53v53"/>
+    <path d="m112 82 6 6 6-6m232 0 6 6 6-6M112 189l6 6 6-6m232 0 6 6 6-6"/>
+  </g>
+  <rect x="120" y="14" width="240" height="44" rx="12" fill="#373568"/>
+  <g fill="#fff" stroke="#c1c6e1">
+    <rect x="14" y="94" width="208" height="48" rx="10"/>
+    <rect x="258" y="94" width="208" height="48" rx="10"/>
+  </g>
+  <rect x="14" y="200" width="208" height="46" rx="10" fill="#dcefff"/>
+  <rect x="258" y="200" width="208" height="46" rx="10" fill="#e8e2ff"/>
+  <rect x="286" y="151" width="152" height="30" fill="#f6f7ff"/>
+  <g font-family="system-ui, sans-serif" font-size="20" text-anchor="middle" fill="#272746">
+    <text x="240" y="43" fill="#fff">另想跟随当前对话</text>
+    <text x="118" y="125">草稿审阅与独立讨论</text>
+    <text x="362" y="125">执行与交卷核查</text>
+    <text x="362" y="172" font-size="18" fill="#555581">启用步间提醒后</text>
+    <text x="118" y="230" font-weight="bold" fill="#1c527b">你在浮窗里查看</text>
+    <text x="362" y="230" font-weight="bold" fill="#4834a0">主 AI 收到提醒</text>
+  </g>
+</svg>
