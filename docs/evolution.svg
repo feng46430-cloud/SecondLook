@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="494" viewBox="0 0 480 494" role="img" aria-labelledby="title desc">
+  <title id="title">另想的工程演进，2026 年 12 月 22 日至 27 日</title>
+  <desc id="desc">按日期列出五次设计决策。先排查权限和重复上下文，重新评估成本与质量，再处理并发意见冲突，最后删除自动补全并分开两种受众。</desc>
+  <rect width="480" height="494" rx="12" fill="#101d32"/>
+  <path d="M106 56V440" stroke="#597595" stroke-width="2"/>
+  <path d="M22 108H458M22 202H458M22 296H458M22 390H458" stroke="#354861" stroke-dasharray="3 5"/>
+  <g fill="#101d32" stroke="#77dbc7" stroke-width="3">
+    <circle cx="106" cy="58" r="7"/>
+    <circle cx="106" cy="152" r="7"/>
+    <circle cx="106" cy="246" r="7"/>
+    <circle cx="106" cy="340" r="7"/>
+    <circle cx="106" cy="434" r="7" fill="#77dbc7"/>
+  </g>
+  <g font-family="system-ui, sans-serif" font-size="20">
+    <g font-family="Consolas, monospace" font-weight="bold" fill="#77dbc7">
+      <text x="22" y="65">12.22</text>
+      <text x="22" y="159">12.23</text>
+      <text x="22" y="253">12.24</text>
+      <text x="22" y="347">12.26</text>
+      <text x="22" y="441">12.27</text>
+    </g>
+    <g font-weight="bold" font-size="22" fill="#f5f8ff">
+      <text x="134" y="50">新会话首轮频繁报错</text>
+      <text x="134" y="144">先去重，保留原始证据</text>
+      <text x="134" y="238">延后重开，质量另算</text>
+      <text x="134" y="332">两路检查争用同一编号</text>
+      <text x="134" y="426">删掉自动补全，分开受众</text>
+    </g>
+    <g fill="#bfd3ed">
+      <text x="134" y="80">22 次中有 12 次遭遇权限错误</text>
+      <text x="134" y="174">新增字符减少 68.7%–71.6%</text>
+      <text x="134" y="268">热态成本降 25%，质量差异未定</text>
+      <text x="134" y="362">次日改为追加记录，保留原意见</text>
+      <text x="134" y="456">人挑选建议，主 AI 接收核查意见</text>
+    </g>
+  </g>
+</svg>
